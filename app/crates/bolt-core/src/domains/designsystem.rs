@@ -163,7 +163,7 @@ impl System {
     }
 }
 
-fn is_system_root(path: &Path) -> bool {
+pub fn is_system_root(path: &Path) -> bool {
     path.join("bin/ds.mjs").is_file()
         && util::read_json::<Value>(&path.join("package.json")).ok().and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|n| n == PACKAGE)).unwrap_or(false)
 }
@@ -182,7 +182,7 @@ fn system_root(repos: &[PathBuf]) -> Option<PathBuf> {
         .filter(|p| !is_worktree(p))
         .find(|p| name_of(p) == "design-system" && is_system_root(p))
         .cloned()
-        .or_else(|| Some(util::home().join("projects/active/design-system")).filter(|p| is_system_root(p)))
+        .or_else(|| util::find_checkout(&util::home(), "design-system", is_system_root))
 }
 
 fn release_files(root: &Path) -> Vec<(String, PathBuf)> {
@@ -225,7 +225,7 @@ fn no_system() -> Value {
     json!({
         "available": false,
         "reason": "The design system checkout was not found",
-        "fix": "Clone klappe-pm/design-system into a projects folder (for example ~/projects/active/design-system).",
+        "fix": "Clone klappe-pm/design-system into one of your project folders.",
     })
 }
 

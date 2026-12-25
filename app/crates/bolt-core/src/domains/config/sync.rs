@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How to start the engine on this Mac.
 #[derive(Debug, Clone)]
@@ -20,16 +20,22 @@ pub struct Engine {
     pub display: String,
 }
 
+/// The engine's source checkout: the `stratarcRoot` setting, else `stratarc` in one of the project folders.
+pub fn engine_checkout(home: &Path) -> Option<PathBuf> {
+    let holds = |p: &Path| p.join("stratarc/__init__.py").is_file();
+    match util::settings().get("stratarcRoot").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(set) => Some(util::expand(set)).filter(|p| holds(p)),
+        None => util::find_checkout(home, "stratarc", holds),
+    }
+}
+
 impl Engine {
     /// The installed `stratarc`, else its source checkout run with a Python new enough for it.
     pub fn find(ctx: &Ctx) -> Option<Engine> {
         if util::has_tool("stratarc") {
             return Some(Engine { program: "stratarc".into(), prefix: vec![], display: "stratarc".into() });
         }
-        let source: PathBuf = util::settings().get("stratarcRoot").and_then(|v| v.as_str()).map(util::expand).unwrap_or_else(|| ctx.home.join("projects/active/stratarc"));
-        if !source.join("stratarc/__init__.py").is_file() {
-            return None;
-        }
+        let source = engine_checkout(&ctx.home)?;
         let python = ["python3.14", "python3.13", "python3.12", "python3.11"].iter().find(|p| util::has_tool(p))?;
         let path = format!("PYTHONPATH={}", source.display());
         Some(Engine {
@@ -64,7 +70,7 @@ pub fn engine_missing() -> Value {
         "ok": false,
         "message": "Nothing ran: the stratarc engine is not installed on this Mac.",
         "reason": "The stratarc engine that renders the source into each runtime is not installed.",
-        "fix": "pipx install stratarc, or clone it to ~/projects/active/stratarc and install Python 3.11 or newer.",
+        "fix": "pipx install stratarc, or clone it into one of your project folders, and install Python 3.11 or newer.",
     })
 }
 

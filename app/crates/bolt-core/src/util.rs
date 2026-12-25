@@ -869,6 +869,17 @@ pub fn repo_roots() -> Vec<PathBuf> {
     vec![home().join("projects")].into_iter().filter(|p| p.is_dir()).collect()
 }
 
+/// The checkout called `name` directly inside one of the project folders chosen in Settings, the first that `holds`
+/// says is the real thing. `home` is the person's; for any other home (a test's) only its `projects` is looked in.
+pub fn find_checkout(home_dir: &Path, name: &str, holds: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let roots = if home_dir == home() { repo_roots() } else { vec![home_dir.join("projects")] };
+    checkout_in(&roots, name, holds)
+}
+
+fn checkout_in(roots: &[PathBuf], name: &str, holds: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    roots.iter().map(|r| r.join(name)).find(|p| holds(p))
+}
+
 /// Folders macOS guards with a permission prompt. Reading one waits until the prompt is answered, so a scan
 /// of the whole home folder passes them by. One that is itself listed in `repoRoots` is still read.
 fn is_private_folder(home: &Path, path: &Path) -> bool {
@@ -1183,6 +1194,27 @@ mod tests {
     #[test]
     fn run_times_out() {
         assert!(run("sleep", &["5"], None, 1).is_err());
+    }
+
+    #[test]
+    fn a_checkout_is_found_in_the_first_project_folder_that_really_holds_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, two, three) = (tmp.path().join("one"), tmp.path().join("two"), tmp.path().join("three"));
+        for dir in [&one, &two, &three] {
+            std::fs::create_dir_all(dir.join("tool")).unwrap();
+        }
+        let holds = |p: &Path| p.join("real").is_file();
+        let roots = [one, two.clone(), three.clone()];
+        assert_eq!(checkout_in(&roots, "tool", holds), None, "a folder with only the right name is not it");
+        std::fs::write(three.join("tool/real"), "").unwrap();
+        assert_eq!(checkout_in(&roots, "tool", holds), Some(three.join("tool")));
+        std::fs::write(two.join("tool/real"), "").unwrap();
+        assert_eq!(checkout_in(&roots, "tool", holds), Some(two.join("tool")), "the first folder wins");
+        // Another home is looked in by itself, never in the person's own folders.
+        assert_eq!(find_checkout(tmp.path(), "tool", holds), None);
+        std::fs::create_dir_all(tmp.path().join("projects/tool")).unwrap();
+        std::fs::write(tmp.path().join("projects/tool/real"), "").unwrap();
+        assert_eq!(find_checkout(tmp.path(), "tool", holds), Some(tmp.path().join("projects/tool")));
     }
 
     #[test]

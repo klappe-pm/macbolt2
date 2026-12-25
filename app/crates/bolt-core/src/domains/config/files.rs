@@ -21,7 +21,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Finds agent-runtime-config: the `agentRuntimeConfig` setting, else the usual places.
+    /// Finds agent-runtime-config: the `agentRuntimeConfig` setting, else the home folder, else the project folders.
     pub fn find() -> Option<Ctx> {
         let home = util::home();
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -32,8 +32,8 @@ impl Ctx {
             candidates.push(util::expand(p));
         }
         candidates.push(home.join("agent-runtime-config"));
-        candidates.push(home.join("projects/active/agent-runtime-config"));
-        candidates.into_iter().find(|p| p.join(MATRIX_FILE).is_file()).map(|root| Ctx { root: root.canonicalize().unwrap_or(root), home })
+        let holds = |p: &Path| p.join(MATRIX_FILE).is_file();
+        candidates.into_iter().find(|p| holds(p)).or_else(|| util::find_checkout(&home, "agent-runtime-config", holds)).map(|root| Ctx { root: root.canonicalize().unwrap_or(root), home })
     }
 
     pub fn rel(&self, relative: &str) -> PathBuf {

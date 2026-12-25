@@ -42,12 +42,13 @@ const READ_BY_DOMAINS: &[&str] = &["agentRuntimeConfig", "stratarcRoot", "modelP
 
 /// Where a central checkout is read from now: the setting when it names a folder, else the usual place.
 /// The three agent-runtime folders are resolved by their own domains (`domains::source_in_use`); the two
-/// checkouts have a fixed default under ~/projects.
+/// checkouts are shown here: the design system from the project folders, shared components from ~/projects.
 fn folder_in_use(key: &str, set: &str) -> Option<PathBuf> {
-    let chosen = |default: &str| Some(if set.trim().is_empty() { util::home().join(default) } else { util::expand(set.trim()) });
+    let chosen = |default: PathBuf| Some(if set.trim().is_empty() { default } else { util::expand(set.trim()) });
+    let projects = util::home().join("projects");
     match key {
-        "sharedComponentsRoot" => chosen("projects/shared-components"),
-        "designSystemRoot" => chosen("projects/active/design-system"),
+        "sharedComponentsRoot" => chosen(projects.join("shared-components")),
+        "designSystemRoot" => chosen(util::find_checkout(&util::home(), "design-system", crate::domains::designsystem::is_system_root).unwrap_or_else(|| projects.join("design-system"))),
         _ => crate::domains::source_in_use(key),
     }
 }
@@ -1252,7 +1253,7 @@ mod tests {
     fn central_checkouts_resolve_to_the_setting_or_the_usual_place() {
         let home = util::home();
         assert_eq!(folder_in_use("sharedComponentsRoot", "").unwrap(), home.join("projects/shared-components"));
-        assert_eq!(folder_in_use("designSystemRoot", " ").unwrap(), home.join("projects/active/design-system"));
+        assert!(folder_in_use("designSystemRoot", " ").unwrap().ends_with("design-system"));
         assert_eq!(folder_in_use("designSystemRoot", "~/ds").unwrap(), home.join("ds"));
         assert!(folder_in_use("madeUp", "").is_none());
         let tmp = tempfile::tempdir().unwrap();

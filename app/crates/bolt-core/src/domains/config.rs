@@ -47,9 +47,7 @@ pub fn engine_root() -> Option<std::path::PathBuf> {
     if util::has_tool("stratarc") {
         return util::which("stratarc");
     }
-    let home = util::home();
-    let source = util::settings().get("stratarcRoot").and_then(|v| v.as_str()).map(util::expand).unwrap_or_else(|| home.join("projects/active/stratarc"));
-    source.join("stratarc/__init__.py").is_file().then_some(source)
+    sync::engine_checkout(&util::home())
 }
 
 /// The unavailable answer, with the empty lists a screen expects beside it.
