@@ -1955,6 +1955,14 @@ mod tests {
         std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"rm -rf data","build":"tsc"}}"#).unwrap();
         let riskier = ask(&shown);
         std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"vite","build":"tsc"}}"#).unwrap();
+        // The same item, pointed at another address.
+        let mut moved = custom(&f);
+        moved.id = "s-launch-week".into();
+        for i in moved.items.iter_mut().filter(|i| i.kind == "url") {
+            i.target = "https://example.test/other".into();
+        }
+        save(moved);
+        let moved = ask(&shown);
         let mut fewer = custom(&f);
         fewer.id = "s-launch-week".into();
         fewer.items.truncate(1);
@@ -1963,7 +1971,7 @@ mod tests {
         std::env::remove_var("BOLT_DRY_RUN");
         assert_eq!(same.unwrap()["dryRun"], true);
         assert_eq!(less.unwrap()["dryRun"], true);
-        for refused in [more, riskier] {
+        for refused in [more, riskier, moved] {
             let err = refused.unwrap_err().to_string();
             assert!(err.contains("changed since its preview"), "{err}");
         }
