@@ -16,6 +16,9 @@ Security fixes from a review of the app against SECURITY.md.
 - MacBolt 2: its data folder is owner-only from the first run, also on a Mac that never had MacBolt 1.
 - MacBolt 2: it asks once per project before it runs the project's own `ds` program. Before, a project folder copied from someone else could run its code as soon as MacBolt listed it.
 - MacBolt 2: `stratarc`, the design system and `agent-runtime-config` are found in the project folders chosen in Settings, not in one built-in folder.
+- MacBolt 2: opening a space is refused when it would start something its preview did not show. Before, a space edited in between ran as it was then, even when it had become one that asks first.
+- MacBolt 2: **Stop allowing ds** on a project's page takes Allow ds back.
+- `SECURITY.md` and the website's security page describe MacBolt 2.
 - The uninstaller also removes MacBolt 2: the app, its background update job and its Claude Code hook. It asks before deleting settings, and again before deleting saved DNS keys.
 
 ### MacBolt 2

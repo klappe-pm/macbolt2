@@ -169,6 +169,8 @@ export interface Preview {
 
 export interface ActionResult {
   preview?: Preview;
+  /** What the preview would start. Sent back with the confirm, so the core refuses when that has changed since. */
+  expect?: unknown;
   dryRun?: boolean;
   done?: boolean;
   ok?: boolean;

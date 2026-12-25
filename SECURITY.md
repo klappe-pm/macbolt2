@@ -10,6 +10,8 @@ Only the latest release and the `main` branch receive security fixes.
 
 ## What MacBolt is trusted to do
 
+This section and Protections describe MacBolt, the app the web installer installs. [MacBolt 2](#macbolt-2) differs and has its own section.
+
 MacBolt runs on your Mac, as you. It needs no administrator rights, makes no network requests and collects nothing. It reads your git folders, the process list and launchd's job list, and it opens apps and terminals when you ask.
 
 Your files in `~/Library/Application Support/MacBolt` are the trust boundary. Anyone who can edit `commands.json` or `settings.json` can decide what a click runs, so protect them like any file that leads to code running as you. MacBolt keeps that folder owner-only (0700) and its files owner-only (0600), and corrects the permissions at every launch.
@@ -29,6 +31,20 @@ Your files in `~/Library/Application Support/MacBolt` are the trust boundary. An
 - **Reports stay in the project.** A report is saved only when its folder resolves inside the project and the report file is not a link, so a cloned repository cannot redirect the output into another file.
 - **Scans run nothing and read little.** Scanning reads git's own files directly and starts no git process. It skips links, hidden folders, and anything that is not a regular file or is larger than a megabyte.
 - **Tools run directly.** System tools (`lsof`, `launchctl`, `ps`, `docker`) are started with argument lists, never through a shell. The one exception is a fixed AppleScript line that opens Mission Control to add a Desktop; it contains no outside values.
+
+## MacBolt 2
+
+MacBolt 2 is the newer app in this repository's `app/` folder, and it is not the app the web installer installs. It does more than MacBolt, so some statements above do not hold for it. The bullets below are the differences.
+
+- **It uses the network.** It reads pull requests and issues through `gh`, projects and domains through `vercel` and `supabase`, and DNS through `dig`, each with the sign-in that tool already has. For Porkbun, GoDaddy, Cloudflare and Namecheap it calls their own API addresses, and only when you have saved a key. Its Settings screen runs `git fetch` in the checkout it was built from. Buttons such as Fetch, Pull and Publish contact whatever their command names. It has no telemetry, analytics or crash reports, and the window itself cannot reach the network.
+- **It works in the background.** While it is open, also with its window hidden, it reads your projects, sessions and accounts again, about every minute and more often on live screens, and shows notices. Those reads run tools such as `git`, `gh` and `ps` without a terminal window.
+- **Reading a project does not run its code.** MacBolt starts git with the repository's file-system monitor, signature check and filters switched off for these reads. A design system project's own `ds` program runs only after you choose Allow ds for that project, and you can take that back.
+- **It does run some tools you keep.** The design system, component and configuration screens run `node` or `python` programs from your own `shared-components` and `stratarc` checkouts, found in the project folders you chose. Treat those folders like installed software.
+- **Changes run directly.** A button that changes something runs its command without a terminal window. Anything marked as able to delete, overwrite or publish shows the exact command and waits for you; other changes run on the click. Activity lists what was sent and its result. Git actions you start, such as commit or pull, run that repository's own hooks and filters, as git does in a terminal.
+- **What runs is what was shown.** Opening a space or a workspace is refused when it would start something its preview did not list. A pull request is merged only at the commit you were shown.
+- **Keys stay in the Keychain.** DNS provider keys are saved in your macOS Keychain and handed to `curl` through standard input, so they do not show in the process list. The window is told only that a key exists.
+- **The Claude Code hook is optional.** If you install it, it writes each hook event to MacBolt's folder on this Mac, prompts and tool output included. The files are readable only by you and are deleted after 30 days, when MacBolt next tidies them.
+- **Automatic component updates are off until you turn them on.** They add a launch agent that runs every 30 minutes. It opens pull requests by itself only if you also turn on publishing.
 
 ## Limits worth knowing
 

@@ -207,6 +207,8 @@ How `workspaces.save` treats these keys:
 
 **Opening (`workspaces.open`).** The workspace composes other commands and does not launch anything itself:
 
+The answer to a `spaces.launch` preview also holds `expect`, the list of what it would start. Whoever confirms sends it back (the page does this for any command that answers with one), and `spaces.launch` refuses if anything it would now start is not on that list. Starting less is allowed.
+
 1. Each part is first asked for its own preview, without `confirm`: `spaces.launch {id}` for each space, then `sessions.new {setup, project?, context}` for each setup. The workspace's context is passed, so `sessions.new` chooses the folder as it always does: the given project, else the setup's folder, else the context's first project.
 2. The workspace's preview is one numbered line per part, with that part's effect and exact command. A part whose preview failed (a deleted space, no folder, a runtime that is not installed) is listed as skipped, with the reason.
 3. The preview is destructive only when a part's is. The answer carries `items`, `context` and `screen`.

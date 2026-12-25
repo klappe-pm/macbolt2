@@ -447,6 +447,8 @@ struct Part {
     cmd: &'static str,
     args: Value,
     preview: Value,
+    /// What the part's preview said it would start (`spaces.launch`), sent back when it is confirmed.
+    expect: Value,
     problem: Option<String>,
 }
 
@@ -486,7 +488,7 @@ fn parts(env: &Env, ws: &Workspace, context: Option<&Value>) -> Vec<Part> {
     let mut out = Vec::new();
     for id in &ws.spaces {
         let name = space_names.iter().find(|(s, _)| s == id).and_then(|(_, n)| n.clone()).unwrap_or_else(|| id.clone());
-        out.push(Part { kind: "space", id: id.clone(), name, cmd: "spaces.launch", args: json!({ "id": id }), preview: Value::Null, problem: None });
+        out.push(Part { kind: "space", id: id.clone(), name, cmd: "spaces.launch", args: json!({ "id": id }), preview: Value::Null, expect: Value::Null, problem: None });
     }
     for r in &ws.setups {
         let name = setup_names.iter().find(|(s, _)| s == &r.setup).map(|(_, n)| n.clone()).unwrap_or_else(|| r.setup.clone());
@@ -498,11 +500,14 @@ fn parts(env: &Env, ws: &Workspace, context: Option<&Value>) -> Vec<Part> {
         if let Some(c) = context {
             args["context"] = c.clone();
         }
-        out.push(Part { kind: "session", id: r.setup.clone(), name, cmd: "sessions.new", args, preview: Value::Null, problem: None });
+        out.push(Part { kind: "session", id: r.setup.clone(), name, cmd: "sessions.new", args, preview: Value::Null, expect: Value::Null, problem: None });
     }
     for part in &mut out {
         match (env.run)(part.cmd, &part.args) {
-            Ok(v) if v["preview"].is_object() => part.preview = v["preview"].clone(),
+            Ok(v) if v["preview"].is_object() => {
+                part.preview = v["preview"].clone();
+                part.expect = v["expect"].clone();
+            }
             Ok(_) => part.problem = Some(format!("{} did not answer with a preview", part.cmd)),
             Err(e) => part.problem = Some(format!("{e:#}")),
         }
@@ -590,6 +595,9 @@ fn open(env: &Env, args: &Value) -> Result<Value> {
         }
         let mut confirmed = part.args.clone();
         confirmed["confirm"] = json!(true);
+        if !part.expect.is_null() {
+            confirmed["expect"] = part.expect.clone();
+        }
         match (env.run)(part.cmd, &confirmed) {
             Ok(v) if v["dryRun"] == true => {
                 r["ok"] = json!(true);
@@ -678,7 +686,7 @@ mod tests {
                     let destructive = id == "s-risky";
                     match (id, confirmed) {
                         ("s-gone", _) => bail!("There is no space with the id s-gone"),
-                        (_, false) => Ok(json!({ "preview": { "effect": format!("Opens 2 things for {id} in Ghostty."), "command": "1. cd /p && npm run dev\n2. open https://example.test", "cwd": null, "destructive": destructive } })),
+                        (_, false) => Ok(json!({ "preview": { "effect": format!("Opens 2 things for {id} in Ghostty."), "command": "1. cd /p && npm run dev\n2. open https://example.test", "cwd": null, "destructive": destructive }, "expect": [id] })),
                         ("s-broken", true) => Ok(json!({ "done": true, "ok": false, "message": "Opened 0 of 1 things for Broken", "stderr": "dev: port 5173 is taken" })),
                         (_, true) => Ok(json!({ "done": true, "ok": true, "message": format!("Opened {id}: 2 things"), "steps": [{ "id": "dev", "ok": true }] })),
                     }
@@ -1016,6 +1024,11 @@ mod launch_tests {
         let now = open(&env, &json!({ "id": "w-day" })).unwrap()["preview"]["command"].as_str().unwrap().to_string();
         let out = open(&env, &json!({ "id": "w-day", "confirm": true, "expect": now })).unwrap();
         assert_eq!(out["done"], true);
+        // Each space gets back what its own preview said it would start, so it can refuse too.
+        let calls = calls.borrow();
+        let sent: Vec<&Value> = calls.iter().filter(|(c, a)| c == "spaces.launch" && a["confirm"] == true).map(|(_, a)| &a["expect"]).collect();
+        assert_eq!(sent, [&json!(["s-risky"]), &json!(["s-good"])]);
+        assert!(calls.iter().filter(|(c, _)| c == "sessions.new").all(|(_, a)| a.get("expect").is_none()));
     }
 }
 

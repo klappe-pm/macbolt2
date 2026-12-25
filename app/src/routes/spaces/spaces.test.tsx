@@ -299,6 +299,18 @@ describe("Spaces list", () => {
     expect(sent[1].args.confirm).toBe(true);
   });
 
+  it("sends back what the preview said would start, so a space changed since is refused", async () => {
+    useUi.setState({ context });
+    const expect_ = ['["dev","npm run dev",false]'];
+    const launch = (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true } : { preview: { effect: "Opens 1 thing.", command: "1. npm run dev", destructive: false }, expect: expect_ });
+    const { calls } = renderScreen(<Spaces />, { mock: { "spaces.list": list, "spaces.launch": launch }, path: "/spaces", route: "/spaces" });
+    await userEvent.click(await screen.findByRole("button", { name: "Open Launch week" }));
+    await waitFor(() => expect(calls.filter((c) => c.cmd === "spaces.launch").length).toBe(2));
+    const sent = calls.filter((c) => c.cmd === "spaces.launch");
+    expect(sent[0].args.expect).toBeUndefined();
+    expect(sent[1].args).toMatchObject({ confirm: true, expect: expect_ });
+  });
+
   it("opens in the space's own project when the header has no context", async () => {
     const { calls } = renderScreen(<Spaces />, { mock: { "spaces.list": list, "spaces.launch": answer }, path: "/spaces", route: "/spaces" });
     await userEvent.click(await screen.findByRole("button", { name: "Open Launch week" }));

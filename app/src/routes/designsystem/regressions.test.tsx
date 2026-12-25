@@ -158,6 +158,24 @@ describe("a project whose ds MacBolt may not run yet", () => {
   });
 });
 
+describe("a project whose ds MacBolt may run", () => {
+  it("offers to take that back, and only then", async () => {
+    const preview = { effect: "Stops MacBolt running ds.", command: "remove shop from the list", cwd: null, destructive: true };
+    const { calls } = renderScreen(<ProjectSummary />, { ...at(detail), mock: { "ds.get": { ...detail, dsAllowed: true }, "ds.allow": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true } : { preview }) } });
+    await userEvent.click(await screen.findByRole("button", { name: "Stop allowing ds" }));
+    expect(await screen.findByText("remove shop from the list")).toBeInTheDocument();
+    expect(calls.find((c) => c.cmd === "ds.allow")!.args).toMatchObject({ id: detail.project, on: false });
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Stop allowing ds" }));
+    await waitFor(() => expect(calls.filter((c) => c.cmd === "ds.allow" && c.args.confirm && c.args.on === false)).toHaveLength(1));
+  });
+
+  it("does not offer it for a project that was never allowed", async () => {
+    renderScreen(<ProjectSummary />, at(detail));
+    expect(await screen.findByRole("button", { name: "Check" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop allowing ds" })).not.toBeInTheDocument();
+  });
+});
+
 describe("DS-12, DS-13: the component picker for one project", () => {
   const plan: ControlPlan = {
     project: "shop", newProject: false, ok: true, before: ["billing"], after: ["billing"], added: [], refused: [], warnings: [],
