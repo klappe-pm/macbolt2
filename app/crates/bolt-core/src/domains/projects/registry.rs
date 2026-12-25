@@ -681,9 +681,9 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    const RECORD: &str = "---\nname: jobbing\nstatus: active\ntier: normal\norigin: klappe-pm/jobbing\npath: ~/projects/active/jobbing\nsandbox: inherit\nruntimes: [claude, codex, cursor]\n---\n\n# jobbing\n\nProject instruction source for `jobbing`.\n";
+    const RECORD: &str = "---\nname: jobbing\nstatus: active\ntier: normal\norigin: klappe-pm/jobbing\npath: ~/projects/main/jobbing\nsandbox: inherit\nruntimes: [claude, codex, cursor]\n---\n\n# jobbing\n\nProject instruction source for `jobbing`.\n";
     const REGISTRY: &str = "{\n  \"schemaVersion\": 1,\n  \"revision\": 12,\n  \"projects\": [\n    {\n      \"id\": \"jobbing\",\n      \"name\": \"Jobbing\",\n      \"state\": \"active\",\n      \"repository\": \"klappe-pm/jobbing\"\n    },\n    {\n      \"id\": \"old-thing\",\n      \"name\": \"Old thing\",\n      \"state\": \"archived\",\n      \"repository\": null\n    }\n  ]\n}\n";
-    const TABLE: &str = "# control-plane\n\n| project | status | tier | root | origin |\n|---|---|---|---|---|\n| jobbing | active | normal | [jobbing/](jobbing/AGENTS.md) | klappe-pm/jobbing |\n| jobbing-kevin | active | normal | [x/](x/AGENTS.md) | - |\n";
+    const TABLE: &str = "# control-plane\n\n| project | status | tier | root | origin |\n|---|---|---|---|---|\n| jobbing | active | normal | [jobbing/](jobbing/AGENTS.md) | klappe-pm/jobbing |\n| jobbing-robin | active | normal | [x/](x/AGENTS.md) | - |\n";
 
     fn when() -> chrono::DateTime<chrono::Utc> {
         chrono::Utc.with_ymd_and_hms(2026, 12, 24, 9, 30, 0).unwrap()
@@ -718,7 +718,7 @@ mod tests {
     fn reads_a_record_and_sets_one_key_without_touching_the_rest() {
         let r = parse_record(RECORD).unwrap();
         assert_eq!(r.status.as_deref(), Some("active"));
-        assert_eq!(r.path.as_deref(), Some("~/projects/active/jobbing"));
+        assert_eq!(r.path.as_deref(), Some("~/projects/main/jobbing"));
         assert_eq!(r.runtimes, ["claude", "codex", "cursor"]);
         let next = set_record_key(RECORD, "sandbox", "on").unwrap();
         assert_eq!(next, RECORD.replace("sandbox: inherit", "sandbox: on"));
@@ -732,7 +732,7 @@ mod tests {
     fn changes_only_the_named_row_of_the_table() {
         let next = set_control_plane_tier(TABLE, "jobbing", "high").unwrap();
         assert!(next.contains("| jobbing | active | high | [jobbing/]"));
-        assert!(next.contains("| jobbing-kevin | active | normal |"));
+        assert!(next.contains("| jobbing-robin | active | normal |"));
         assert!(set_control_plane_tier(TABLE, "missing", "high").is_none());
     }
 
@@ -766,7 +766,7 @@ mod tests {
         let dir = source();
         let mut wb = load(dir.path());
         wb.projects.push(RegProject { id: "lynter".into(), name: "Lynter".into(), state: "active".into(), repository: Some("klappe-pm/Lynter".into()) });
-        let jobbing = util::expand("~/projects/active/jobbing");
+        let jobbing = util::expand("~/projects/main/jobbing");
         let fork = PathBuf::from("/elsewhere/jobbing-copy");
         let lynter = PathBuf::from("/elsewhere/lynter");
         let tree = PathBuf::from("/elsewhere/lynter.worktrees/x");

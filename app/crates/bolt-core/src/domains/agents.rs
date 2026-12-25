@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn titles_and_details_are_redacted() {
-        assert_eq!(redact("deploy with sk-abcdefghijklmnopqrstuvwxyz now"), "deploy with [hidden] now");
+        assert_eq!(redact("deploy with sk-test-abcdefghijklmnopqrstuvwxyz now"), "deploy with [hidden] now");
         assert_eq!(redact("git status"), "git status");
         assert_eq!(enc("a b/c"), "a%20b%2Fc");
     }

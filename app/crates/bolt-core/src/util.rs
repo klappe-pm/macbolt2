@@ -1228,7 +1228,7 @@ mod tests {
 
     #[test]
     fn a_home_scan_passes_by_the_folders_macos_guards() {
-        let home = Path::new("/Users/someone");
+        let home = Path::new("/Users/me");
         assert!(is_private_folder(home, &home.join("Documents")));
         assert!(!is_private_folder(home, &home.join("projects")));
         assert!(!is_private_folder(home, &home.join("projects/Documents")), "only the guarded folders themselves");

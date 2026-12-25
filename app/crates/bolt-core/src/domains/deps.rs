@@ -1508,7 +1508,7 @@ mod tests {
             ] }),
             ds: json!({
                 "available": true, "latest": "0.1.12",
-                "system": { "path": "~/projects/active/design-system" },
+                "system": { "path": "~/projects/main/design-system" },
                 "projects": [
                     { "project": "/p/alpha", "projectName": "alpha", "adopted": true, "version": "0.1.10", "latest": "0.1.12", "behind": 2, "lastSync": "2026-12-01T18:00:00Z", "dsRoot": "~/p/alpha",
                       "partUsage": [{ "part": "button" }, { "part": "button" }, { "part": null }] },
@@ -1552,7 +1552,7 @@ mod tests {
         let g = graph_value(&f, &[], &[]);
         // Cores
         assert_eq!(node(&g, "core:source")["detail"], "~/agent-runtime-config · synced 2026-11-18");
-        assert_eq!(node(&g, "core:ds")["detail"], "~/projects/active/design-system · latest 0.1.12");
+        assert_eq!(node(&g, "core:ds")["detail"], "~/projects/main/design-system · latest 0.1.12");
         assert_eq!(node(&g, "core:shared")["tone"], "none");
         for c in g["cores"].as_array().unwrap() {
             assert_eq!(c["found"], true);
@@ -1858,7 +1858,7 @@ mod tests {
         assert_eq!(ds["adopted"], "0.1.10");
         assert_eq!(ds["latest"], "0.1.12");
         assert_eq!(ds["source"], "~/p/alpha/package.json");
-        assert_eq!(ds["latestSource"], "~/projects/active/design-system/releases", "the latest version is read from the design system's releases");
+        assert_eq!(ds["latestSource"], "~/projects/main/design-system/releases", "the latest version is read from the design system's releases");
         let part = row("dsParts/button");
         assert!(part["push"].is_null());
         assert_eq!(part["pushNote"], PARTS_PUSH_NOTE);

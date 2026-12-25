@@ -1008,12 +1008,12 @@ mod tests {
 
     #[test]
     fn counts_each_project_once_under_its_deepest_root() {
-        let roots = [PathBuf::from("/u/me"), PathBuf::from("/u/me/projects"), PathBuf::from("/u/me/projects/active")];
+        let roots = [PathBuf::from("/u/me"), PathBuf::from("/u/me/projects"), PathBuf::from("/u/me/projects/main")];
         let repos = [
             PathBuf::from("/u/me/dotfiles"),
             PathBuf::from("/u/me/projects/bolt"),
-            PathBuf::from("/u/me/projects/active/shop"),
-            PathBuf::from("/u/me/projects/active/blog"),
+            PathBuf::from("/u/me/projects/main/shop"),
+            PathBuf::from("/u/me/projects/main/blog"),
             PathBuf::from("/elsewhere/x"),
         ];
         assert_eq!(count_by_root(&roots, &repos), vec![1, 1, 2]);

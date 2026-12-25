@@ -75,7 +75,7 @@ describe("find", () => {
         "overview.search": { results: [], total: 0 },
         "projects.list": {
           projects: [
-            { id: "/Users/me/projects/active/resources", name: "resources", path: "/Users/me/projects/active/resources" },
+            { id: "/Users/me/projects/main/resources", name: "resources", path: "/Users/me/projects/main/resources" },
             { id: "/Users/me/projects/resources", name: "resources", path: "/Users/me/projects/resources" },
             { id: "/Users/me/projects/calc", name: "calc", path: "/Users/me/projects/calc" },
           ],
@@ -85,7 +85,7 @@ describe("find", () => {
       route: "/",
     });
     // Once under "Open a project" and once under "Set the context".
-    expect(await screen.findAllByText("~/projects/active")).toHaveLength(2);
+    expect(await screen.findAllByText("~/projects/main")).toHaveLength(2);
     expect(screen.getAllByText("~/projects")).toHaveLength(2);
     expect(parentFolder("/Users/me/projects/calc")).toBe("~/projects");
     expect(parentFolder("/opt/x/")).toBe("/opt");

@@ -925,22 +925,22 @@ pub fn start_runtime(args: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
-    const PS: &str = r#"{"Command":"\"docker-entrypoint.s…\"","CreatedAt":"2026-12-20 10:11:12 +0100 CET","ID":"3f1c2d9a7b6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a","Image":"postgres:16","Labels":"com.docker.compose.project=speakr,com.docker.compose.service=db,com.docker.compose.project.working_dir=/p/speakr,com.docker.compose.project.config_files=/p/speakr/docker-compose.yml","LocalVolumes":"1","Mounts":"speakr_pgdata","Names":"speakr-db-1","Networks":"speakr_default","Ports":"0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp","RunningFor":"4 days ago","Size":"0B","State":"running","Status":"Up 27 hours"}
-{"Command":"\"node server.js\"","CreatedAt":"2026-12-20 10:11:13 +0100 CET","ID":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","Image":"speakr-app","Labels":"com.docker.compose.project=speakr,com.docker.compose.service=app,com.docker.compose.project.working_dir=/p/speakr","Names":"speakr-app-1","Networks":"speakr_default","Ports":"0.0.0.0:8899->3000/tcp, 9229/tcp","RunningFor":"4 days ago","Size":"0B","State":"exited","Status":"Exited (137) 2 hours ago"}
+    const PS: &str = r#"{"Command":"\"docker-entrypoint.s…\"","CreatedAt":"2026-12-20 10:11:12 +0100 CET","ID":"3f1c2d9a7b6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a","Image":"postgres:16","Labels":"com.docker.compose.project=ledger,com.docker.compose.service=db,com.docker.compose.project.working_dir=/p/ledger,com.docker.compose.project.config_files=/p/ledger/docker-compose.yml","LocalVolumes":"1","Mounts":"ledger_pgdata","Names":"ledger-db-1","Networks":"ledger_default","Ports":"0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp","RunningFor":"4 days ago","Size":"0B","State":"running","Status":"Up 27 hours"}
+{"Command":"\"node server.js\"","CreatedAt":"2026-12-20 10:11:13 +0100 CET","ID":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","Image":"ledger-app","Labels":"com.docker.compose.project=ledger,com.docker.compose.service=app,com.docker.compose.project.working_dir=/p/ledger","Names":"ledger-app-1","Networks":"ledger_default","Ports":"0.0.0.0:8899->3000/tcp, 9229/tcp","RunningFor":"4 days ago","Size":"0B","State":"exited","Status":"Exited (137) 2 hours ago"}
 not json
 {"ID":"0123456789abcdef","Image":"redis:7","Labels":"","Names":"scratch","Ports":"","State":"created","Status":"Created"}
 {"ID":"feedfacefeedface","Image":"nginx:1.27","Labels":"","Names":"site-web","Ports":"0.0.0.0:8080->80/tcp","State":"running","Status":"Up 3 minutes","Size":"1.2GB (virtual 190MB)"}
 "#;
 
     fn projects() -> ProjectIndex {
-        ProjectIndex::from_paths(&["/p/speakr"])
+        ProjectIndex::from_paths(&["/p/ledger"])
     }
 
     #[test]
     fn parses_docker_ps_lines() {
         let rows = parse_docker_ps(PS, "OrbStack", &projects());
         assert_eq!(rows.len(), 4);
-        let db = rows.iter().find(|c| c.name == "speakr-db-1").unwrap();
+        let db = rows.iter().find(|c| c.name == "ledger-db-1").unwrap();
         assert!(db.running);
         assert_eq!(db.short_id, "3f1c2d9a7b6e");
         assert_eq!(db.host_ports, vec![5432]);
@@ -950,12 +950,12 @@ not json
         assert_eq!(web.url.as_deref(), Some("http://localhost:8080"));
         assert_eq!(web.size_bytes, Some(1_200_000_000));
         assert_eq!(db.size_bytes, Some(0));
-        assert_eq!(db.compose_project.as_deref(), Some("speakr"));
+        assert_eq!(db.compose_project.as_deref(), Some("ledger"));
         assert_eq!(db.compose_service.as_deref(), Some("db"));
-        assert_eq!(db.project.as_deref(), Some("/p/speakr"));
-        assert_eq!(db.project_name.as_deref(), Some("speakr"));
+        assert_eq!(db.project.as_deref(), Some("/p/ledger"));
+        assert_eq!(db.project_name.as_deref(), Some("ledger"));
         assert_eq!(db.created.as_deref(), Some("2026-12-20T10:11:12+01:00"));
-        let app = rows.iter().find(|c| c.name == "speakr-app-1").unwrap();
+        let app = rows.iter().find(|c| c.name == "ledger-app-1").unwrap();
         assert_eq!(app.state, "exited");
         assert_eq!(app.exit_code, Some(137));
         assert_eq!(app.host_ports, vec![8899]);
@@ -988,9 +988,9 @@ not json
         let rows = parse_docker_ps(PS, "OrbStack", &projects());
         let compose = compose_projects(&rows);
         assert_eq!(compose.len(), 1);
-        assert_eq!(compose[0].name, "speakr");
+        assert_eq!(compose[0].name, "ledger");
         assert_eq!((compose[0].containers, compose[0].running), (2, 1));
-        assert_eq!(compose[0].project.as_deref(), Some("/p/speakr"));
+        assert_eq!(compose[0].project.as_deref(), Some("/p/ledger"));
         let images = parse_docker_images(
             "{\"CreatedAt\":\"2026-11-01 08:00:00 +0000 UTC\",\"CreatedSince\":\"7 weeks ago\",\"ID\":\"sha256:111\",\"Repository\":\"postgres\",\"Size\":\"438MB\",\"Tag\":\"16\"}\n{\"ID\":\"sha256:222\",\"Repository\":\"busybox\",\"Size\":\"4MB\",\"Tag\":\"latest\",\"CreatedSince\":\"2 years ago\"}\n",
             &rows,
@@ -1033,8 +1033,8 @@ not json
         assert_eq!(parse_size(""), None);
         assert_eq!(parse_size("N/A"), None);
         assert!(serves_pages("nginx:1.27", Some("web"), "site-web"));
-        assert!(serves_pages("speakr-app", Some("app"), "speakr-app-1"));
-        assert!(!serves_pages("postgres:16", Some("db"), "speakr-db-1"));
+        assert!(serves_pages("ledger-app", Some("app"), "ledger-app-1"));
+        assert!(!serves_pages("postgres:16", Some("db"), "ledger-db-1"));
         assert!(!serves_pages("ghcr.io/org/pgvector:pg16", None, "vectors"));
         assert!(!serves_pages("redis:7", None, "scratch"));
         assert!(!serves_pages("custom-image", Some("cache"), "x"));
@@ -1055,9 +1055,9 @@ not json
     const INSPECT: &str = r#"[{"Id":"3f1c","Created":"2026-12-20T09:11:12.123456789Z","Image":"sha256:abcd","RestartCount":2,
       "State":{"Status":"running","Running":true,"ExitCode":0,"Error":"","StartedAt":"2026-12-23T08:00:00.5Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"healthy"}},
       "HostConfig":{"RestartPolicy":{"Name":"unless-stopped","MaximumRetryCount":0},"LogConfig":{"Type":"json-file"}},
-      "Mounts":[{"Type":"bind","Source":"/p/speakr/data","Destination":"/data","RW":true},{"Type":"volume","Name":"pg","Source":"/var/lib/docker/volumes/pg/_data","Destination":"/var/lib/postgresql/data","RW":false}],
-      "Config":{"User":"postgres","Env":["POSTGRES_PASSWORD=hunter2","PATH=/usr/local/bin:/usr/bin","PGDATA=/var/lib/postgresql/data"],"Cmd":["postgres","-c","max_connections=200"],"Entrypoint":["docker-entrypoint.sh"],"WorkingDir":"/","Labels":{"com.docker.compose.project.config_files":"/p/speakr/docker-compose.yml"}},
-      "NetworkSettings":{"Ports":{"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5432"}],"9000/tcp":null},"Networks":{"speakr_default":{"IPAddress":"172.18.0.2","Gateway":"172.18.0.1","Aliases":["db","speakr-db-1"]}}}}]"#;
+      "Mounts":[{"Type":"bind","Source":"/p/ledger/data","Destination":"/data","RW":true},{"Type":"volume","Name":"pg","Source":"/var/lib/docker/volumes/pg/_data","Destination":"/var/lib/postgresql/data","RW":false}],
+      "Config":{"User":"postgres","Env":["POSTGRES_PASSWORD=hunter2","PATH=/usr/local/bin:/usr/bin","PGDATA=/var/lib/postgresql/data"],"Cmd":["postgres","-c","max_connections=200"],"Entrypoint":["docker-entrypoint.sh"],"WorkingDir":"/","Labels":{"com.docker.compose.project.config_files":"/p/ledger/docker-compose.yml"}},
+      "NetworkSettings":{"Ports":{"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5432"}],"9000/tcp":null},"Networks":{"ledger_default":{"IPAddress":"172.18.0.2","Gateway":"172.18.0.1","Aliases":["db","ledger-db-1"]}}}}]"#;
 
     #[test]
     fn parses_inspect_without_env_values() {
@@ -1072,12 +1072,12 @@ not json
         assert_eq!(d.finished_at, None);
         assert_eq!(d.command, "postgres -c max_connections=200");
         assert_eq!(d.mounts.len(), 2);
-        assert_eq!(d.mounts[0].project.as_deref(), Some("/p/speakr"));
+        assert_eq!(d.mounts[0].project.as_deref(), Some("/p/ledger"));
         assert!(d.mounts[1].read_only);
-        assert_eq!(d.networks[0], Network { name: "speakr_default".into(), ip: "172.18.0.2".into(), gateway: "172.18.0.1".into(), aliases: "db speakr-db-1".into() });
+        assert_eq!(d.networks[0], Network { name: "ledger_default".into(), ip: "172.18.0.2".into(), gateway: "172.18.0.1".into(), aliases: "db ledger-db-1".into() });
         assert_eq!(d.ports.len(), 2);
         assert_eq!(d.ports[0], PortMap { container: "5432/tcp".into(), host_ip: "0.0.0.0".into(), host_port: "5432".into() });
-        assert_eq!(d.compose_files, "/p/speakr/docker-compose.yml");
+        assert_eq!(d.compose_files, "/p/ledger/docker-compose.yml");
         assert!(parse_inspect("Error: No such object", &projects()).is_none());
     }
 
@@ -1105,17 +1105,17 @@ not json
     #[test]
     fn changes_preview_first_and_only_touch_listed_containers() {
         let rows = parse_docker_ps(PS, "OrbStack", &projects());
-        let (v, run) = change_in(&json!({ "id": "speakr-db-1" }), Verb::Stop, "docker", Engine::Docker, &rows).unwrap().unwrap();
+        let (v, run) = change_in(&json!({ "id": "ledger-db-1" }), Verb::Stop, "docker", Engine::Docker, &rows).unwrap().unwrap();
         assert!(run.is_none());
-        assert_eq!(v["preview"]["command"], "docker stop speakr-db-1");
+        assert_eq!(v["preview"]["command"], "docker stop ledger-db-1");
         assert_eq!(v["preview"]["destructive"], true);
         let (v, _) = change_in(&json!({ "id": "aa11bb22cc33" }), Verb::Start, "docker", Engine::Docker, &rows).unwrap().unwrap();
-        assert_eq!(v["preview"]["command"], "docker start speakr-app-1");
+        assert_eq!(v["preview"]["command"], "docker start ledger-app-1");
         assert_eq!(v["preview"]["destructive"], false);
         assert!(change_in(&json!({ "id": "unknown" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
         assert!(change_in(&json!({ "id": "--all" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
-        assert!(change_in(&json!({ "id": "speakr-db-1; rm -rf /" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
-        assert!(change_in(&json!({ "id": "speakr-db-1" }), Verb::Restart, "container", Engine::Apple, &rows).is_err());
+        assert!(change_in(&json!({ "id": "ledger-db-1; rm -rf /" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
+        assert!(change_in(&json!({ "id": "ledger-db-1" }), Verb::Restart, "container", Engine::Apple, &rows).is_err());
         let v = open_in(&json!({ "id": "site-web", "context": {} }), &rows).unwrap();
         assert_eq!(v["preview"]["command"], "open http://localhost:8080");
         // Not running, or publishing no port: nothing to open.
@@ -1123,9 +1123,9 @@ not json
         assert!(open_in(&json!({ "id": "aa11bb22cc33" }), &rows).is_err());
         // A database's port is no page in the Suggested cell (`url` is None), but the person may still open a
         // published port by number: the words rule misses web UIs such as mongo-express or rabbitmq:management.
-        let db = rows.iter().find(|c| c.name == "speakr-db-1").unwrap();
+        let db = rows.iter().find(|c| c.name == "ledger-db-1").unwrap();
         assert_eq!(db.url, None);
-        let v = open_in(&json!({ "id": "speakr-db-1", "port": db.host_ports[0] }), &rows).unwrap();
+        let v = open_in(&json!({ "id": "ledger-db-1", "port": db.host_ports[0] }), &rows).unwrap();
         assert_eq!(v["preview"]["command"], format!("open http://localhost:{}", db.host_ports[0]));
         assert_eq!(v["preview"]["destructive"], false);
         // Only a port the runtime reported for that container.

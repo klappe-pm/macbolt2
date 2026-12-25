@@ -73,17 +73,17 @@ const runningDetail: RunningDetail = {
 };
 
 const db: Container = {
-  id: "3f1c2d9a7b6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a", shortId: "3f1c2d9a7b6e", name: "speakr-db-1", image: "postgres:16",
+  id: "3f1c2d9a7b6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a", shortId: "3f1c2d9a7b6e", name: "ledger-db-1", image: "postgres:16",
   state: "running", running: true, status: "Up 27 hours", exitCode: null, ports: "0.0.0.0:5432->5432/tcp", hostPorts: [5432],
-  url: null, composeProject: "speakr", composeService: "db", composeDir: "/p/speakr", project: "/p/speakr", projectName: "speakr",
-  created: "2026-12-20T10:11:12+01:00", runningFor: "4 days ago", networks: "speakr_default", size: "0B", sizeBytes: 0, engine: "OrbStack",
+  url: null, composeProject: "ledger", composeService: "db", composeDir: "/p/ledger", project: "/p/ledger", projectName: "ledger",
+  created: "2026-12-20T10:11:12+01:00", runningFor: "4 days ago", networks: "ledger_default", size: "0B", sizeBytes: 0, engine: "OrbStack",
 };
 const web: Container = {
-  ...db, id: "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface", shortId: "feedfacefeed", name: "speakr-web-1", image: "nginx:1.27",
+  ...db, id: "feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface", shortId: "feedfacefeed", name: "ledger-web-1", image: "nginx:1.27",
   status: "Up 3 minutes", ports: "0.0.0.0:8080->80/tcp", hostPorts: [8080], url: "http://localhost:8080", composeService: "web", size: "1.2GB (virtual 190MB)", sizeBytes: 1_200_000_000,
 };
 const crashed: Container = {
-  ...db, id: "aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900", shortId: "aa11bb22cc33", name: "speakr-app-1", image: "speakr-app",
+  ...db, id: "aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900", shortId: "aa11bb22cc33", name: "ledger-app-1", image: "ledger-app",
   state: "exited", running: false, status: "Exited (1) 2 hours ago", exitCode: 1, ports: "", hostPorts: [], url: null, composeService: "app",
 };
 const containersList: ContainersList = {
@@ -91,7 +91,7 @@ const containersList: ContainersList = {
   counts: { containers: 3, running: 2, images: 1, composeProjects: 1 },
   containers: [db, crashed, web],
   images: [{ id: "sha256:111", repository: "postgres", tag: "16", size: "438MB", sizeBytes: 438_000_000, created: "2026-11-01T08:00:00+00:00", createdSince: "7 weeks ago", usedBy: 1 }],
-  composeProjects: [{ name: "speakr", workingDir: "/p/speakr", workingDirDisplay: "/p/speakr", project: "/p/speakr", projectName: "speakr", containers: 3, running: 2, services: ["db", "app", "web"] }],
+  composeProjects: [{ name: "ledger", workingDir: "/p/ledger", workingDirDisplay: "/p/ledger", project: "/p/ledger", projectName: "ledger", containers: 3, running: 2, services: ["db", "app", "web"] }],
   source: "docker ps -a",
   imagesProblem: null,
   sources: { list: "docker ps -a", images: "docker images", compose: "labels com.docker.compose.*" },
@@ -106,16 +106,16 @@ const containerDetail: ContainerDetail = {
   inspect: {
     imageId: "sha256:abcd", startedAt: "2026-12-23T08:00:00+00:00", finishedAt: "2026-12-24T12:00:00+00:00", exitCode: 137, error: "", health: "",
     restartPolicy: "unless-stopped", restartCount: 2, command: "node server.js", entrypoint: "", workingDir: "/app", user: "", logDriver: "json-file",
-    mounts: [{ kind: "bind", source: "/p/speakr/data", sourceDisplay: "/p/speakr/data", destination: "/data", readOnly: false, project: "/p/speakr", projectName: "speakr" }],
+    mounts: [{ kind: "bind", source: "/p/ledger/data", sourceDisplay: "/p/ledger/data", destination: "/data", readOnly: false, project: "/p/ledger", projectName: "ledger" }],
     envNames: ["DATABASE_URL", "PATH"],
-    networks: [{ name: "speakr_default", ip: "172.18.0.3", gateway: "172.18.0.1", aliases: "app" }],
+    networks: [{ name: "ledger_default", ip: "172.18.0.3", gateway: "172.18.0.1", aliases: "app" }],
     ports: [{ container: "3000/tcp", hostIp: "0.0.0.0", hostPort: "8899" }],
-    composeFiles: "/p/speakr/docker-compose.yml",
+    composeFiles: "/p/ledger/docker-compose.yml",
   },
   siblings: [db],
   logLines: ["2026-12-24T11:59:58.000000001Z listening on 3000", "2026-12-24T12:00:00.000000001Z out of memory"],
   logByDay: [{ day: "2026-12-24", lines: 2 }],
-  sources: { list: "docker ps -a", inspect: "docker inspect speakr-app-1", logs: "docker logs --tail 80 speakr-app-1" },
+  sources: { list: "docker ps -a", inspect: "docker inspect ledger-app-1", logs: "docker logs --tail 80 ledger-app-1" },
 };
 
 const failedJob: Job = {
@@ -370,18 +370,18 @@ describe("Containers", () => {
 
   it("lists containers, compose projects and images", async () => {
     renderScreen(<Live />, { path: "/containers", mock: { "containers.list": containersList } });
-    const row = (await screen.findByText("speakr-db-1")).closest("tr")!;
+    const row = (await screen.findByText("ledger-db-1")).closest("tr")!;
     expect(within(row).getByText("postgres:16")).toBeInTheDocument();
-    expect(within(row).getAllByRole("link", { name: "speakr" }).map((a) => a.getAttribute("href"))).toEqual(["/projects/%2Fp%2Fspeakr", "/containers/compose%3Aspeakr"]);
+    expect(within(row).getAllByRole("link", { name: "ledger" }).map((a) => a.getAttribute("href"))).toEqual(["/projects/%2Fp%2Fledger", "/containers/compose%3Aledger"]);
     // A database's port is not a page: nothing to open, its log is the next step. The web container opens.
     expect(within(row).queryByRole("button", { name: /^Open/ })).not.toBeInTheDocument();
-    expect(within(row).getByRole("button", { name: "See log speakr-db-1" })).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "See log ledger-db-1" })).toBeInTheDocument();
     expect(within(row).getByText("Running")).toBeInTheDocument();
     expect(within(row).getByRole("link", { name: "postgres:16" })).toHaveAttribute("href", "/containers/image%3Apostgres%3A16");
-    const webRow = screen.getByText("speakr-web-1").closest("tr")!;
-    expect(within(webRow).getByRole("button", { name: "Open speakr-web-1" })).toBeInTheDocument();
-    const bad = screen.getByText("speakr-app-1").closest("tr")!;
-    expect(within(bad).getByRole("button", { name: "See log speakr-app-1" })).toBeInTheDocument();
+    const webRow = screen.getByText("ledger-web-1").closest("tr")!;
+    expect(within(webRow).getByRole("button", { name: "Open ledger-web-1" })).toBeInTheDocument();
+    const bad = screen.getByText("ledger-app-1").closest("tr")!;
+    expect(within(bad).getByRole("button", { name: "See log ledger-app-1" })).toBeInTheDocument();
     expect(within(bad).getByText("Crashed")).toBeInTheDocument();
     expect(within(bad).getByText("1", { selector: "td, td *" })).toBeInTheDocument();
     expect(screen.getByText("438MB")).toBeInTheDocument();
@@ -393,8 +393,8 @@ describe("Containers", () => {
 
   it("filters the containers the address names", async () => {
     renderScreen(<Live />, { path: "/containers?state=failed", mock: { "containers.list": containersList } });
-    expect(await screen.findByText("speakr-app-1")).toBeInTheDocument();
-    expect(screen.queryByText("speakr-db-1")).not.toBeInTheDocument();
+    expect(await screen.findByText("ledger-app-1")).toBeInTheDocument();
+    expect(screen.queryByText("ledger-db-1")).not.toBeInTheDocument();
     expect(within(screen.getByRole("group", { name: "Containers" })).getByRole("button", { pressed: true })).toHaveTextContent("Crashed");
     expect(screen.getByRole("link", { name: "1 crashed" })).toBeInTheDocument(); // the counts still name the whole list
   });
@@ -407,25 +407,25 @@ describe("Containers", () => {
 
   it("opens a container's detail with its log and inspect facts", async () => {
     const { calls } = renderScreen(<Live />, { path: "/containers", mock: { "containers.list": containersList, "containers.get": containerDetail } });
-    await userEvent.click(await screen.findByText("speakr-app-1"));
-    expect(await screen.findByRole("heading", { name: "speakr-app-1" })).toBeInTheDocument();
+    await userEvent.click(await screen.findByText("ledger-app-1"));
+    expect(await screen.findByRole("heading", { name: "ledger-app-1" })).toBeInTheDocument();
     expect(calls.find((c) => c.cmd === "containers.get")?.args.id).toBe(crashed.id);
-    expect(screen.getByLabelText("Last log lines of speakr-app-1")).toHaveTextContent("out of memory");
+    expect(screen.getByLabelText("Last log lines of ledger-app-1")).toHaveTextContent("out of memory");
     expect(screen.getByText("DATABASE_URL PATH", { collapseWhitespace: true })).toBeInTheDocument();
     expect(screen.getByText("unless-stopped")).toBeInTheDocument();
     expect(screen.getByText("/data")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start speakr-app-1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start ledger-app-1" })).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Bar chart of Log lines" })).toBeInTheDocument(); // a day can be picked
     expect(screen.getAllByText("Crashed").length).toBeGreaterThan(0); // the plain word
     expect(screen.getByText("Exited (1) 2 hours ago")).toBeInTheDocument(); // the runtime's own words, in their own row
-    expect(screen.getAllByText("docker inspect speakr-app-1").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("docker inspect ledger-app-1").length).toBeGreaterThan(0);
   });
 
   it("reads one day's lines from the long tail when the address names a day, and offers every day", async () => {
     // The detail carries only 2 lines; the long read has the earlier day's line too. The screen must show the long read.
     const longer = { available: true, found: true, id: crashed.id, name: crashed.name, lines: ["2026-12-23T22:00:00Z started", ...containerDetail.logLines!], byDay: [{ day: "2026-12-23", lines: 1 }, { day: "2026-12-24", lines: 2 }], logProblem: null };
     const { calls } = renderScreen(<Live />, { path: `/containers/${encodeURIComponent(crashed.id)}?day=2026-12-24`, mock: { "containers.get": containerDetail, "containers.logs": longer } });
-    const log = await screen.findByRole("region", { name: /Log lines of speakr-app-1 on/ });
+    const log = await screen.findByRole("region", { name: /Log lines of ledger-app-1 on/ });
     expect(calls.find((c) => c.cmd === "containers.logs")?.args).toMatchObject({ id: crashed.id, tail: 2000 });
     expect(log).toHaveTextContent("out of memory");
     expect(log).not.toHaveTextContent("started");
@@ -433,7 +433,7 @@ describe("Containers", () => {
     // The way back: the chips offer every day, and the other day is there because the long read counted it.
     expect(screen.getByRole("button", { name: /^Every day/ })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: new RegExp(`^${fmt.day("2026-12-23")}`) }));
-    expect(await screen.findByRole("region", { name: `Log lines of speakr-app-1 on ${fmt.day("2026-12-23")}` })).toHaveTextContent("started");
+    expect(await screen.findByRole("region", { name: `Log lines of ledger-app-1 on ${fmt.day("2026-12-23")}` })).toHaveTextContent("started");
   });
 
   it("says so when the long read fails instead of passing the short tail off as it", async () => {
@@ -442,7 +442,7 @@ describe("Containers", () => {
       mock: { "containers.get": containerDetail, "containers.logs": () => { throw new Error("docker logs timed out"); } },
     });
     expect(await screen.findByRole("alert")).toHaveTextContent("docker logs timed out");
-    expect(screen.queryByRole("region", { name: /log lines of speakr-app-1/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /log lines of ledger-app-1/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 
@@ -451,9 +451,9 @@ describe("Containers", () => {
     // words rule, so the ports table opens any published port and the core builds the address from the runtime's list.
     const dbDetail: ContainerDetail = { ...containerDetail, container: db, inspect: { ...containerDetail.inspect!, ports: [{ container: "5432/tcp", hostIp: "0.0.0.0", hostPort: "5432" }] } };
     const { calls } = renderScreen(<Live />, { path: `/containers/${encodeURIComponent(db.id)}`, mock: { "containers.get": dbDetail, "containers.open": { done: true, ok: true } } });
-    expect(await screen.findByRole("heading", { name: "speakr-db-1" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Open speakr-db-1" })).not.toBeInTheDocument(); // no page to suggest
-    await userEvent.click(screen.getByRole("button", { name: "Open :5432 speakr-db-1" }));
+    expect(await screen.findByRole("heading", { name: "ledger-db-1" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open ledger-db-1" })).not.toBeInTheDocument(); // no page to suggest
+    await userEvent.click(screen.getByRole("button", { name: "Open :5432 ledger-db-1" }));
     await waitFor(() => expect(calls.find((c) => c.cmd === "containers.open")?.args).toMatchObject({ id: db.id, port: 5432 }));
   });
 
@@ -469,17 +469,17 @@ describe("Containers", () => {
       path: `/containers/${encodeURIComponent(crashed.id)}`,
       mock: { "containers.get": containerDetail, "inspect.reveal": { done: true, ok: true }, "inspect.open": { done: true, ok: true } },
     });
-    await userEvent.click(await screen.findByRole("button", { name: "Show in Finder /p/speakr/data" }));
-    await waitFor(() => expect(calls.find((c) => c.cmd === "inspect.reveal")?.args).toMatchObject({ path: "/p/speakr/data" }));
-    await userEvent.click(screen.getByRole("button", { name: "Open /p/speakr/docker-compose.yml" }));
-    await waitFor(() => expect(calls.find((c) => c.cmd === "inspect.open")?.args).toMatchObject({ path: "/p/speakr/docker-compose.yml" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Show in Finder /p/ledger/data" }));
+    await waitFor(() => expect(calls.find((c) => c.cmd === "inspect.reveal")?.args).toMatchObject({ path: "/p/ledger/data" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open /p/ledger/docker-compose.yml" }));
+    await waitFor(() => expect(calls.find((c) => c.cmd === "inspect.open")?.args).toMatchObject({ path: "/p/ledger/docker-compose.yml" }));
   });
 
   it("opens an image by its name and lists the containers made from it", async () => {
     renderScreen(<Live />, { path: `/containers/${encodeURIComponent("image:postgres:16")}`, mock: { "containers.list": containersList } });
     expect(await screen.findByRole("heading", { name: "postgres:16" })).toBeInTheDocument();
-    expect(screen.getByText("speakr-db-1")).toBeInTheDocument();
-    expect(screen.queryByText("speakr-web-1")).not.toBeInTheDocument();
+    expect(screen.getByText("ledger-db-1")).toBeInTheDocument();
+    expect(screen.queryByText("ledger-web-1")).not.toBeInTheDocument();
     expect(screen.getAllByText("docker images").length).toBeGreaterThan(0);
   });
 
@@ -493,12 +493,12 @@ describe("Containers", () => {
   });
 
   it("starts a stopped container after its preview, with no context set", async () => {
-    const preview = { effect: "Starts speakr-app-1.", command: "docker start aa11bb22cc33", cwd: null, destructive: false };
+    const preview = { effect: "Starts ledger-app-1.", command: "docker start aa11bb22cc33", cwd: null, destructive: false };
     const { calls } = renderScreen(<Live />, {
       path: `/containers/${encodeURIComponent(crashed.id)}`,
-      mock: { "containers.get": containerDetail, "containers.start": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true, message: "Started speakr-app-1" } : { preview }) },
+      mock: { "containers.get": containerDetail, "containers.start": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true, message: "Started ledger-app-1" } : { preview }) },
     });
-    await userEvent.click(await screen.findByRole("button", { name: "Start speakr-app-1" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Start ledger-app-1" }));
     await waitFor(() => expect(calls.filter((c) => c.cmd === "containers.start").length).toBe(2));
     expect(calls.filter((c) => c.cmd === "containers.start")[1].args).toMatchObject({ id: crashed.id, confirm: true });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(); // nothing asked: not destructive, and a change needs no context
@@ -508,13 +508,13 @@ describe("Containers", () => {
     const older = "2026-12-22T09:00:00Z first start";
     const more = { available: true, found: true, id: crashed.id, name: crashed.name, lines: [older, ...containerDetail.logLines!], byDay: [{ day: "2026-12-22", lines: 1 }, { day: "2026-12-24", lines: 2 }], logProblem: null };
     const { calls } = renderScreen(<Live />, { path: `/containers/${encodeURIComponent(crashed.id)}?tail=2000`, mock: { "containers.get": containerDetail, "containers.logs": more } });
-    expect(await screen.findByRole("region", { name: "Last log lines of speakr-app-1" })).toHaveTextContent("first start");
+    expect(await screen.findByRole("region", { name: "Last log lines of ledger-app-1" })).toHaveTextContent("first start");
     expect(calls.find((c) => c.cmd === "containers.logs")?.args).toMatchObject({ id: crashed.id, tail: 2000 });
     // A picked day reads the long tail too, since the chart counted 2000 lines and the detail carries 80.
     const dec22 = fmt.day("2026-12-22");
     await userEvent.click(screen.getByRole("button", { name: new RegExp(`^${dec22}`) }));
-    expect(await screen.findByRole("region", { name: `Log lines of speakr-app-1 on ${dec22}` })).toHaveTextContent("first start");
-    expect(screen.getByRole("region", { name: `Log lines of speakr-app-1 on ${dec22}` })).not.toHaveTextContent("out of memory");
+    expect(await screen.findByRole("region", { name: `Log lines of ledger-app-1 on ${dec22}` })).toHaveTextContent("first start");
+    expect(screen.getByRole("region", { name: `Log lines of ledger-app-1 on ${dec22}` })).not.toHaveTextContent("out of memory");
   });
 
   it("still finds an image by its id", async () => {
@@ -523,13 +523,13 @@ describe("Containers", () => {
   });
 
   it("opens a compose project from its row", async () => {
-    renderScreen(<Live />, { path: `/containers/${encodeURIComponent("compose:speakr")}`, mock: { "containers.list": containersList } });
+    renderScreen(<Live />, { path: `/containers/${encodeURIComponent("compose:ledger")}`, mock: { "containers.list": containersList } });
     expect(await screen.findByText("Compose project with 2 of 3 containers running.")).toBeInTheDocument();
     // One value per cell: Running 2, Containers 3; the table below is the drill-down.
     expect(screen.getByRole("row", { name: /^Running 2 / })).toBeInTheDocument();
     expect(screen.getByRole("row", { name: /^Containers 3 / })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "speakr" })).toBeInTheDocument();
-    expect(screen.getByText("speakr-db-1")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ledger" })).toBeInTheDocument();
+    expect(screen.getByText("ledger-db-1")).toBeInTheDocument();
   });
 
   it("says a container is gone instead of failing", async () => {
@@ -652,7 +652,7 @@ describe("Running datasets", () => {
     expect(procs(by["running.agents"].rows(runningList)).map((r) => r.pid)).toEqual([501]);
     expect(by["running.containers"].rows(containersList)).toHaveLength(3);
     expect(by["running.images"].rows(containersList).map((r) => by["running.images"].detailTo!(r))).toEqual(["/containers/image%3Apostgres%3A16"]);
-    expect(by["running.composeProjects"].rows(containersList).map((r) => by["running.composeProjects"].detailTo!(r))).toEqual(["/containers/compose%3Aspeakr"]);
+    expect(by["running.composeProjects"].rows(containersList).map((r) => by["running.composeProjects"].detailTo!(r))).toEqual(["/containers/compose%3Aledger"]);
     expect(by["running.jobs"].rows(jobsList)).toHaveLength(3);
     expect((by["running.failedJobs"].rows(jobsList) as unknown as Job[]).map((r) => r.label)).toEqual(["com.me.drift-report"]);
     expect(by["running.failedJobs"].listTo).toBe("/jobs?show=failed");
@@ -720,8 +720,8 @@ describe("Running regressions", () => {
     expect(oneOf("bogus", ["all", "network"] as const, "all")).toBe("all");
     expect(oneOf("network", ["all", "network"] as const, "all")).toBe("network");
     renderScreen(<Live />, { path: "/containers?state=bogus", mock: { "containers.list": containersList } });
-    expect(await screen.findByText("speakr-db-1")).toBeInTheDocument();
-    expect(screen.getByText("speakr-app-1")).toBeInTheDocument();
+    expect(await screen.findByText("ledger-db-1")).toBeInTheDocument();
+    expect(screen.getByText("ledger-app-1")).toBeInTheDocument();
   });
 
   it("shows every job and server for an unknown filter value", async () => {

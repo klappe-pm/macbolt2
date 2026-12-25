@@ -391,8 +391,8 @@ mod tests {
 
     #[test]
     fn ids_split_back_into_their_parts() {
-        let (file, line, mark) = split_id("/Users/k/p/PLAN.md:12:0a1b2c3d").unwrap();
-        assert_eq!(file, PathBuf::from("/Users/k/p/PLAN.md"));
+        let (file, line, mark) = split_id("/Users/me/p/PLAN.md:12:0a1b2c3d").unwrap();
+        assert_eq!(file, PathBuf::from("/Users/me/p/PLAN.md"));
         assert_eq!(line, 12);
         assert_eq!(mark, "0a1b2c3d");
         assert!(split_id("PLAN.md:12:0a1b2c3d").is_err());

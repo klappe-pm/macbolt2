@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_token_in_a_remote_never_comes_out() {
-        let r = parse_remote("https://kevin:ghp_SECRETTOKEN@github.com/klappe-pm/jobbing.git").unwrap();
+        let r = parse_remote("https://robin:ghp_SECRETTOKEN@github.com/klappe-pm/jobbing.git").unwrap();
         assert_eq!(r.url, "https://github.com/klappe-pm/jobbing.git");
         assert!(!serde_json::to_string(&r).unwrap().contains("SECRET"));
         assert_eq!(strip_credentials("ssh://git@github.com/a/b.git"), "ssh://git@github.com/a/b.git");

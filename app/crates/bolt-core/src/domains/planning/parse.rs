@@ -509,7 +509,7 @@ static NOTE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?:^|\s)(?://+|#+|/\*+|<!--|--|;+|\*|%+|\{/\*)\s*@?(TODO|FIXME|HACK)\b(?:\(([^)]{1,40})\))?[:\s-]*(.*)$").unwrap()
 });
 
-/// One line of `git grep -n` output, when it is a real comment (`// TODO: text`, `# FIXME(kevin) text`).
+/// One line of `git grep -n` output, when it is a real comment (`// TODO: text`, `# FIXME(robin) text`).
 pub fn parse_code_note(grep_line: &str) -> Option<CodeNote> {
     let g = GREP_LINE.captures(grep_line)?;
     let content = &g[3];
@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn reads_rows_of_a_status_table_and_skips_other_tables() {
-        let text = "---\nstatus: INPRG\n---\n## work-items\n\n| id | item | owner | status | evidence or blocker |\n|---|---|---|---|---|\n| WI-1 | Ship the **gate** | lead | DONE | merged |\n| WI-2 | Add [tiers](x.md) | lead | BLOCKED | Blocked on WI-1 (delivered). More text. |\n| WI-3 | Trial a score | kevin | READY | Done when recorded. |\n\n## notes\n\n| Topic | Decision |\n|---|---|\n| Colour | Blue |\n";
+        let text = "---\nstatus: INPRG\n---\n## work-items\n\n| id | item | owner | status | evidence or blocker |\n|---|---|---|---|---|\n| WI-1 | Ship the **gate** | lead | DONE | merged |\n| WI-2 | Add [tiers](x.md) | lead | BLOCKED | Blocked on WI-1 (delivered). More text. |\n| WI-3 | Trial a score | robin | READY | Done when recorded. |\n\n## notes\n\n| Topic | Decision |\n|---|---|\n| Colour | Blue |\n";
         let items = parse_plan(text, today());
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].label.as_deref(), Some("WI-1"));
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(items[1].blocked_by.as_deref(), Some("WI-1"));
         assert_eq!(items[2].status, "open");
         assert_eq!(items[2].status_text, "READY");
-        assert_eq!(items[2].owner.as_deref(), Some("kevin"));
+        assert_eq!(items[2].owner.as_deref(), Some("robin"));
         assert_eq!(items[2].line, 10);
     }
 
@@ -756,11 +756,11 @@ mod tests {
         assert_eq!(priority("urgent: renew the domain").as_deref(), Some("Urgent"));
         assert_eq!(priority("Call the bank !").as_deref(), Some("High"));
         assert_eq!(priority("Nothing marked"), None);
-        assert_eq!(owner("Review the mocks @kevin").as_deref(), Some("kevin"));
+        assert_eq!(owner("Review the mocks @robin").as_deref(), Some("robin"));
         assert_eq!(owner("Owner: lead").as_deref(), Some("lead"));
         assert_eq!(owner("mail a@b.co"), None);
         assert_eq!(owner("Upgrade @types/node to 22"), None);
-        assert_eq!(owner("Upgrade @types/node to 22 @kevin").as_deref(), Some("kevin"));
+        assert_eq!(owner("Upgrade @types/node to 22 @robin").as_deref(), Some("robin"));
         assert_eq!(owner("Run `npx @scope` first"), None);
     }
 
@@ -773,10 +773,10 @@ mod tests {
 
     #[test]
     fn code_notes_are_comments_only() {
-        let n = parse_code_note("src/lib/a.ts:42:  // TODO(kevin): handle the empty case").unwrap();
+        let n = parse_code_note("src/lib/a.ts:42:  // TODO(robin): handle the empty case").unwrap();
         assert_eq!((n.file.as_str(), n.line, n.marker.as_str()), ("src/lib/a.ts", 42, "TODO"));
         assert_eq!(n.text, "handle the empty case");
-        assert_eq!(n.owner.as_deref(), Some("kevin"));
+        assert_eq!(n.owner.as_deref(), Some("robin"));
         let n = parse_code_note("a.py:7:# FIXME retry on timeout").unwrap();
         assert_eq!(n.text, "retry on timeout");
         let n = parse_code_note("a.css:3:/* HACK: keep the gutter */").unwrap();

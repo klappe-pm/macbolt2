@@ -1112,9 +1112,9 @@ mod tests {
 
     #[test]
     fn maps_a_folder_to_its_project() {
-        let repos = vec!["/Users/me/projects/active/jobbing".to_string(), "/Users/me/projects".to_string()];
-        assert_eq!(project_of("/Users/me/projects/active/jobbing/.claude/worktrees/x", &repos).1, "jobbing");
-        assert_eq!(project_of("/Users/me/projects/active/jobbing-two", &repos).0, "/Users/me/projects");
+        let repos = vec!["/Users/me/projects/main/jobbing".to_string(), "/Users/me/projects".to_string()];
+        assert_eq!(project_of("/Users/me/projects/main/jobbing/.claude/worktrees/x", &repos).1, "jobbing");
+        assert_eq!(project_of("/Users/me/projects/main/jobbing-two", &repos).0, "/Users/me/projects");
         assert_eq!(project_of("/tmp/scratch", &repos), ("/tmp/scratch".to_string(), "scratch".to_string()));
     }
 

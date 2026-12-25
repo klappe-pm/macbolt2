@@ -207,7 +207,7 @@ describe("Plan", () => {
   });
 
   it("gives every parsed field its place in the file, and the place opens the file there", async () => {
-    const { calls } = renderScreen(<PlanDetailScreen />, { mock: { "plan.get": { ...planDetail, item: { ...draw, owner: "kevin", priority: "P1", due: addDays(today, 3) } } }, path: `/plan/${encodeURIComponent(draw.id)}`, route: "/plan/:id" });
+    const { calls } = renderScreen(<PlanDetailScreen />, { mock: { "plan.get": { ...planDetail, item: { ...draw, owner: "robin", priority: "P1", due: addDays(today, 3) } } }, path: `/plan/${encodeURIComponent(draw.id)}`, route: "/plan/:id" });
     await screen.findByRole("heading", { name: "Draw the table" });
     const owner = screen.getByRole("rowheader", { name: "Owner" }).closest("tr")!;
     const place = within(owner).getByRole("button", { name: "PLAN.md:6" });

@@ -313,18 +313,18 @@ describe("questions that wait in line", () => {
       mock: {
         "projects.list": {
           projects: [
-            { id: "/Users/me/projects/active/resources", name: "resources", path: "~/projects/active/resources" },
+            { id: "/Users/me/projects/main/resources", name: "resources", path: "~/projects/main/resources" },
             { id: "/Users/me/projects/resources", name: "resources", path: "~/projects/resources" },
           ],
         },
       },
     });
     await userEvent.click(screen.getByRole("button", { name: "New session" }));
-    expect(await screen.findByText("~/projects/active/resources")).toBeInTheDocument();
+    expect(await screen.findByText("~/projects/main/resources")).toBeInTheDocument();
     expect(screen.getByText("~/projects/resources")).toBeInTheDocument();
-    await userEvent.type(screen.getByRole("combobox"), "active");
+    await userEvent.type(screen.getByRole("combobox"), "main");
     await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(1));
-    expect(screen.getByRole("option")).toHaveTextContent("~/projects/active/resources");
+    expect(screen.getByRole("option")).toHaveTextContent("~/projects/main/resources");
     // Cancelled, so the action leaves the in-flight set and the next test can press the same button.
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

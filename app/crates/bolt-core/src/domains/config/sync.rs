@@ -450,7 +450,7 @@ pub fn run_project(ctx: &Ctx, args: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
-    const DIFF: &str = "validate: 0 findings, 0 errors, 0 warnings, 0 info\nsync: claude: mcp server verdict is not rendered: installed by verdict, which writes it\nsync: claude (~/.claude) would:\n  would copy ~/.claude/CLAUDE.md\n  would copy ~/.claude/hooks/a.sh\n  would merge hooks.json into ~/.claude/settings.json\nprojects: jobs would:\n  write ~/projects/active/jobs/AGENTS.md\n  remove ~/projects/active/jobs/.claude/rules/old.md\nsync: permissions (~/projects) would:\n  write ~/projects/active/jobs/.claude/settings.json\n";
+    const DIFF: &str = "validate: 0 findings, 0 errors, 0 warnings, 0 info\nsync: claude: mcp server verdict is not rendered: installed by verdict, which writes it\nsync: claude (~/.claude) would:\n  would copy ~/.claude/CLAUDE.md\n  would copy ~/.claude/hooks/a.sh\n  would merge hooks.json into ~/.claude/settings.json\nprojects: jobs would:\n  write ~/projects/main/jobs/AGENTS.md\n  remove ~/projects/main/jobs/.claude/rules/old.md\nsync: permissions (~/projects) would:\n  write ~/projects/main/jobs/.claude/settings.json\n";
 
     #[test]
     fn groups_planned_changes_by_target() {
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn refuses_on_collisions_and_hidden_actions() {
-        let raw = format!("{DIFF}projects: note: collision ~/projects/active/c/.claude/skills/x/SKILL.md: project file kept\n");
+        let raw = format!("{DIFF}projects: note: collision ~/projects/main/c/.claude/skills/x/SKILL.md: project file kept\n");
         let p = parse_diff(&raw);
         assert_eq!(p["collisions"], 1);
         assert!(blocked(&p).unwrap().contains("collide"));
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(a["fingerprint"], b["fingerprint"]);
         // A changed plan changes the hash, and so does a step moved to another target.
         assert_ne!(parse_diff(&forward.replace("s001", "s999"))["fingerprint"], a["fingerprint"]);
-        let moved = DIFF.replace("  would copy ~/.claude/hooks/a.sh\n", "").replace("  write ~/projects/active/jobs/AGENTS.md\n", "  write ~/projects/active/jobs/AGENTS.md\n  would copy ~/.claude/hooks/a.sh\n");
+        let moved = DIFF.replace("  would copy ~/.claude/hooks/a.sh\n", "").replace("  write ~/projects/main/jobs/AGENTS.md\n", "  write ~/projects/main/jobs/AGENTS.md\n  would copy ~/.claude/hooks/a.sh\n");
         assert_ne!(fingerprint(&moved), fingerprint(DIFF));
         assert_eq!(parse_diff(DIFF)["collisionLinesTruncated"], false);
     }

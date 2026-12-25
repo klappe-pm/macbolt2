@@ -160,11 +160,11 @@ describe("component control", () => {
   it("plans a new project with a folder written from home", async () => {
     const user = userEvent.setup();
     const { calls } = renderScreen(<NewControlProject />, {
-      mock: { "ds.componentControl": control, "ds.controlPlan": plan, "projects.list": { projects: [{ id: "/Users/someone/p/My App", name: "My App", path: "" }, { id: "/Users/me/p/shop", name: "shop", path: "" }] } },
+      mock: { "ds.componentControl": control, "ds.controlPlan": plan, "projects.list": { projects: [{ id: "/Users/me/p/My App", name: "My App", path: "" }, { id: "/Users/me/p/shop", name: "shop", path: "" }] } },
     });
     await screen.findByRole("option", { name: "My App" });
     expect(screen.queryByRole("option", { name: "shop" })).toBeNull();
-    await user.selectOptions(screen.getByLabelText("Folder"), "/Users/someone/p/My App");
+    await user.selectOptions(screen.getByLabelText("Folder"), "/Users/me/p/My App");
     await user.click(screen.getByRole("switch", { name: "emails for the new project" }));
     await user.click(screen.getByRole("button", { name: "Check the change" }));
     await waitFor(() => expect(calls.find((c) => c.cmd === "ds.controlPlan")?.args).toMatchObject({ newName: "my-app", path: "~/p/My App", on: ["emails"] }));

@@ -408,7 +408,7 @@ mod tests {
         write(&home.join(".claude/skills/handoff/extra.md"), "extra\n");
         write(&home.join(".claude/skills/stray/SKILL.md"), "---\nname: stray\n---\n\nNot from source.\n");
         // Alpha's checkout: tdd in sync, the shell rule in sync, the secrets rule missing.
-        let alpha = home.join("projects/active/alpha");
+        let alpha = home.join("projects/inactive/alpha");
         write(&alpha.join(".claude/skills/tdd/SKILL.md"), "---\nname: tdd\ndescription: Test first.\n---\n\nRed, green.\n");
         write(&alpha.join(".claude/rules/shell.md"), "# shell\n\n## binding\n\nQuote paths.\n");
         write(&alpha.join("AGENTS.md"), "# Alpha, edited in the checkout\n");
@@ -469,7 +469,7 @@ mod tests {
         write(&ctx.home.join(".claude/hooks/guardline-pre-tool-use.sh"), "#!/bin/sh\n# Checks each tool call.\nexit 0\n");
         write(&ctx.home.join(".claude/settings.json"), r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"$HOME/.claude/hooks/guardline-pre-tool-use.sh"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"\"/opt/x/bin/node\" \"/u/.claude/agent-flow/hook.js\" --token SENTINEL_SETTINGS","timeout":2},{"type":"command","command":"$HOME/.nodeterm/agent-hooks/status.sh"}]}]}}"#);
         // Alpha's checkout registers impeccable in its own settings file.
-        let alpha = ctx.home.join("projects/active/alpha");
+        let alpha = ctx.home.join("projects/inactive/alpha");
         write(&alpha.join(".claude/settings.local.json"), r#"{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"[ ! -f \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" ] || \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" hook SENTINEL_PROJECT","timeout":5}]}]}}"#);
 
         let inv = inventory::inventory_for(&ctx, "hooks", Some(&alpha)).unwrap();

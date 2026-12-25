@@ -879,7 +879,7 @@ mod tests {
     const PS_SAMPLE: &str = "\
     1     0     0   1.7  21872 07-19:09:36 ??       /sbin/launchd
 76672 76649   501   1,3 235104       09:35 ttys003  node
-92111 92096   501   0.0 284336    01:06:53 ??       /Users/k/Library/Application Support/Claude/claude.app/Contents/MacOS/claude
+92111 92096   501   0.0 284336    01:06:53 ??       /Users/me/Library/Application Support/Claude/claude.app/Contents/MacOS/claude
   604     1   501   0.0   9000    02:00:00 ??       /usr/libexec/rapportd
 garbage line
 ";
@@ -927,16 +927,16 @@ garbage line
 
     #[test]
     fn parses_working_folders() {
-        let map = parse_cwds("p12\nfcwd\nn/Users/k/projects/a\np13\nfcwd\nn/\n");
-        assert_eq!(map[&12], "/Users/k/projects/a");
+        let map = parse_cwds("p12\nfcwd\nn/Users/me/projects/a\np13\nfcwd\nn/\n");
+        assert_eq!(map[&12], "/Users/me/projects/a");
         assert_eq!(map[&13], "/");
     }
 
     #[test]
     fn recognises_agents_by_name_or_script() {
         assert_eq!(agent_of("claude", "claude --resume").unwrap().1, "Claude Code");
-        assert_eq!(agent_of("/Users/k/.codex/bin/codex", "/Users/k/.codex/bin/codex app-server").unwrap().1, "Codex");
-        assert_eq!(agent_of("/Users/k/.local/share/claude/versions/2.1.355", "claude").unwrap().0, "claude");
+        assert_eq!(agent_of("/Users/me/.codex/bin/codex", "/Users/me/.codex/bin/codex app-server").unwrap().1, "Codex");
+        assert_eq!(agent_of("/Users/me/.local/share/claude/versions/2.1.355", "claude").unwrap().0, "claude");
         assert_eq!(agent_of("node", "node /opt/homebrew/bin/opencode.js run").unwrap().1, "OpenCode");
         assert_eq!(agent_of("cursor-agent", "cursor-agent").unwrap().1, "Cursor Agent");
         assert!(agent_of("/Applications/Claude.app/Contents/MacOS/Claude", "/Applications/Claude.app/Contents/MacOS/Claude").is_none());

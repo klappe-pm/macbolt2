@@ -110,7 +110,7 @@ export const todo = (over: Partial<Todo>): Todo => ({
   section: "To-do",
   priority: "P1",
   due: null,
-  owner: "kevin",
+  owner: "robin",
   blockedBy: null,
   suggested: "complete",
   url: null,
@@ -201,7 +201,7 @@ export const todoDetail: TodoDetail = {
   item: task,
   siblings: [task],
   comments: [],
-  context: { text: "# To-do\n\n- [ ] P1 Renew the domain @kevin", startLine: 1, endLine: 3, truncated: false, totalLines: 3 },
+  context: { text: "# To-do\n\n- [ ] P1 Renew the domain @robin", startLine: 1, endLine: 3, truncated: false, totalLines: 3 },
   history: { tracked: false, commits: [], days: [] },
   lineChange: null,
 };

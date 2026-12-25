@@ -33,7 +33,7 @@ function command(over: Partial<Command> = {}): Command {
   };
 }
 
-const status = command({ lastUsed: "2026-12-23T09:00:00-07:00", timesUsed: 3, lastProject: "/Users/t/code/shop" });
+const status = command({ lastUsed: "2026-12-23T09:00:00-07:00", timesUsed: 3, lastProject: "/Users/me/code/shop" });
 const branch = command({ id: "git/new-branch", title: "New branch", command: "git switch -c <branch>", report: false, asksFor: ["branch"] });
 const discard = command({ id: "git/discard-all-local-changes", title: "Discard all local changes", command: "git reset --hard", report: false, danger: true });
 const disk = command({ id: "dev/disk", title: "Disk", category: "Dev", categoryPath: "Dev", command: "df -h", report: false, runsIn: "home" });
@@ -71,7 +71,7 @@ function detail(c: Command, over: Partial<CommandDetail> = {}): CommandDetail {
   };
 }
 
-const shopContext = { kind: "project" as const, id: "/Users/t/code/shop", name: "shop", projects: ["/Users/t/code/shop"] };
+const shopContext = { kind: "project" as const, id: "/Users/me/code/shop", name: "shop", projects: ["/Users/me/code/shop"] };
 
 beforeEach(() => useUi.setState({ context: null, themeChoice: "system", filterToContext: true }));
 afterEach(() => vi.restoreAllMocks());
@@ -98,7 +98,7 @@ describe("commands list", () => {
     expect(within(row).getByRole("button", { name: "Run" })).toBeInTheDocument();
     // The category and the project it last ran in both lead to their screens.
     expect(within(row).getByRole("link", { name: "Git" })).toHaveAttribute("href", "/commands?category=Git");
-    expect(within(row).getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Ft%2Fcode%2Fshop");
+    expect(within(row).getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Fme%2Fcode%2Fshop");
     // The last-used time leads to that day's runs on the command's screen.
     const links = within(row).getAllByRole("link").map((l) => l.getAttribute("href"));
     expect(links).toContain("/commands/git%2Fstatus?day=2026-12-23");
@@ -151,7 +151,7 @@ describe("commands list", () => {
   });
 
   it("hides fixed-folder commands outside the header context and says how many", async () => {
-    const fixed = command({ id: "blog/deploy", title: "Deploy blog", category: "Blog", categoryPath: "Blog", command: "pnpm deploy", report: false, runsIn: "project", project: "/Users/t/code/blog", projectName: "blog" });
+    const fixed = command({ id: "blog/deploy", title: "Deploy blog", category: "Blog", categoryPath: "Blog", command: "pnpm deploy", report: false, runsIn: "project", project: "/Users/me/code/blog", projectName: "blog" });
     useUi.setState({ context: shopContext, filterToContext: true });
     renderScreen(<CommandsList />, { mock: { "commands.list": { ...list, commands: [status, fixed] } } });
     await screen.findByRole("link", { name: "Status" });
@@ -167,18 +167,18 @@ describe("commands list", () => {
     await waitFor(() => expect(calls.some((c) => c.cmd === "commands.run")).toBe(true));
     const sent = calls.find((c) => c.cmd === "commands.run")!;
     expect(sent.args.id).toBe("git/status");
-    expect((sent.args.context as { id: string }).id).toBe("/Users/t/code/shop");
+    expect((sent.args.context as { id: string }).id).toBe("/Users/me/code/shop");
   });
 
   it("shows a risky command and waits for a yes before it runs", async () => {
     useUi.setState({ context: shopContext });
-    const preview = { effect: "Marked risky, so read it first.", command: "cd /Users/t/code/shop && git reset --hard", cwd: "~/code/shop", destructive: true };
+    const preview = { effect: "Marked risky, so read it first.", command: "cd /Users/me/code/shop && git reset --hard", cwd: "~/code/shop", destructive: true };
     const { calls } = renderScreen(<CommandsList />, {
       mock: { "commands.list": list, "commands.run": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true } : { preview }) },
     });
     const row = (await screen.findByRole("link", { name: "Discard all local changes" })).closest("tr")!;
     await userEvent.click(within(row).getByRole("button", { name: "Run" }));
-    expect(await screen.findByText("cd /Users/t/code/shop && git reset --hard")).toBeInTheDocument();
+    expect(await screen.findByText("cd /Users/me/code/shop && git reset --hard")).toBeInTheDocument();
     expect(calls.filter((c) => c.cmd === "commands.run" && c.args.confirm).length).toBe(0);
   });
 
@@ -189,7 +189,7 @@ describe("commands list", () => {
   });
 
   it("names no folder for a space the runner will ask about, and never asks for a home command", async () => {
-    const space = { kind: "space" as const, id: "work", name: "Work", projects: ["/Users/t/code/shop", "/Users/t/code/blog"] };
+    const space = { kind: "space" as const, id: "work", name: "Work", projects: ["/Users/me/code/shop", "/Users/me/code/blog"] };
     expect(runsInLabel(status, space)).toBe("You pick a project in Work");
     expect(runsInLabel(status, shopContext)).toBe("shop");
     // A command fixed to the home folder ignores the context, so running it must not ask for one.
@@ -239,8 +239,8 @@ describe("commands list", () => {
 describe("one command", () => {
   const at = (id: string, query = "") => ({ path: `/commands/${encodeURIComponent(id)}${query}`, route: "/commands/:id" });
   const runs = [
-    { at: "2026-12-24T09:00:00-07:00", project: "/Users/t/code/blog", projectName: "blog", text: "git status -sb", report: "/Users/t/code/blog/docs/reports/2026-12-24-blog-status.md" },
-    { at: "2026-12-23T09:00:00-07:00", project: "/Users/t/code/shop", projectName: "shop", text: "git status -sb", report: null },
+    { at: "2026-12-24T09:00:00-07:00", project: "/Users/me/code/blog", projectName: "blog", text: "git status -sb", report: "/Users/me/code/blog/docs/reports/2026-12-24-blog-status.md" },
+    { at: "2026-12-23T09:00:00-07:00", project: "/Users/me/code/shop", projectName: "shop", text: "git status -sb", report: null },
   ];
 
   it("shows its fields, where each comes from, and its runs", async () => {
@@ -257,7 +257,7 @@ describe("one command", () => {
     expect(screen.getByText("decided from the command text")).toBeInTheDocument();
     expect(screen.getByText("Place in the file").closest("tr")).toHaveTextContent("Git");
     // Runs: one time per run, the project it ran in, and the report it wrote.
-    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Ft%2Fcode%2Fshop");
+    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Fme%2Fcode%2Fshop");
     expect(screen.getByRole("button", { name: "2026-12-24-blog-status.md" })).toBeInTheDocument();
     expect(screen.queryByRole("columnheader", { name: "Ago" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New branch" })).toBeInTheDocument();
@@ -386,8 +386,8 @@ const settings: SettingsData = {
   fileExists: true,
   problem: null,
   roots: [
-    { root: "~/code", path: "/Users/t/code", short: "~/code", exists: true, projects: 12, fallback: false },
-    { root: "~/old", path: "/Users/t/old", short: "~/old", exists: false, projects: 0, fallback: false },
+    { root: "~/code", path: "/Users/me/code", short: "~/code", exists: true, projects: 12, fallback: false },
+    { root: "~/old", path: "/Users/me/old", short: "~/old", exists: false, projects: 0, fallback: false },
   ],
   usingDefaultRoots: false,
   projectsFound: 12,
@@ -428,7 +428,7 @@ const settings: SettingsData = {
     { key: "sharedComponentsRoot", what: "Shared components", value: "", inUse: "~/projects/shared-components", exists: true, inEffect: false },
     { key: "designSystemRoot", what: "Design system", value: "~/ds", inUse: "~/ds", exists: false, inEffect: false },
   ],
-  mac: { appVersion: "2.0.0", coreVersion: "0.1.0", macos: "26.1", home: "/Users/t", dataDir: "~/Library/Application Support/MacBolt" },
+  mac: { appVersion: "2.0.0", coreVersion: "0.1.0", macos: "26.1", home: "/Users/me", dataDir: "~/Library/Application Support/MacBolt" },
   docs: [{ which: "repository", label: "Source code", target: "https://github.com/klappe-pm/macbolt" }],
 };
 
@@ -493,8 +493,8 @@ describe("settings", () => {
       ...settings,
       usingDefaultRoots: true,
       roots: [
-        { root: "~/old", path: "/Users/t/old", short: "~/old", exists: false, projects: 0, fallback: false },
-        { root: "~/projects", path: "/Users/t/projects", short: "~/projects", exists: true, projects: 4, fallback: true },
+        { root: "~/old", path: "/Users/me/old", short: "~/old", exists: false, projects: 0, fallback: false },
+        { root: "~/projects", path: "/Users/me/projects", short: "~/projects", exists: true, projects: 4, fallback: true },
       ],
     };
     renderScreen(<SettingsScreen />, { mock: { "settings.get": gone, "settings.tools": toolList } });
@@ -584,7 +584,7 @@ describe("settings", () => {
   });
 
   it("asks before removing a folder or clearing the cache", async () => {
-    const preview = { effect: "Deletes 2 cached files (2 KB).", command: "rm -rf '/Users/t/Library/Application Support/MacBolt/cache'", cwd: null, destructive: true };
+    const preview = { effect: "Deletes 2 cached files (2 KB).", command: "rm -rf '/Users/me/Library/Application Support/MacBolt/cache'", cwd: null, destructive: true };
     const { calls } = renderScreen(<SettingsScreen />, {
       mock: { "settings.get": settings, "settings.clearCache": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true } : { preview }) },
     });
@@ -740,7 +740,7 @@ describe("library datasets", () => {
     available: true,
     usageFile: list.usageFile,
     runs: [
-      { at: "2026-12-24T09:00:00-07:00", id: "git/status", title: "Status", category: "Git", command: "git status -sb", text: "git status -sb", project: "/Users/t/code/blog", projectName: "blog", report: "/Users/t/code/blog/docs/reports/2026-12-24-blog-status.md", danger: false },
+      { at: "2026-12-24T09:00:00-07:00", id: "git/status", title: "Status", category: "Git", command: "git status -sb", text: "git status -sb", project: "/Users/me/code/blog", projectName: "blog", report: "/Users/me/code/blog/docs/reports/2026-12-24-blog-status.md", danger: false },
       { at: "2026-12-23T09:00:00-07:00", id: null, title: null, category: null, command: "make it so", text: "make it so", project: null, projectName: null, report: null, danger: false },
     ],
   };
@@ -777,7 +777,7 @@ describe("library datasets", () => {
     expect(by["library.sources"].rows(settings)).toHaveLength(4);
     // A run whose command is gone still has a name: what ran.
     expect(by["library.runs"].nameField).toBe("text");
-    expect(by["library.runs"].rowKey(row(runs[0]))).not.toBe(by["library.runs"].rowKey(row({ ...runs[0], project: "/Users/t/code/shop" })));
+    expect(by["library.runs"].rowKey(row(runs[0]))).not.toBe(by["library.runs"].rowKey(row({ ...runs[0], project: "/Users/me/code/shop" })));
     expect(by["library.tools"].rows(toolList)).toHaveLength(2);
     expect(by["library.dataFiles"].rows(settings)).toHaveLength(2);
     expect(by["library.terminals"].rows(settings)).toHaveLength(2);

@@ -13,9 +13,9 @@ import { ActivityScreen, daysBack, rangeFor } from "./activity";
 import type { Need } from "./types";
 
 const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
-const CALC = "/Users/ada/projects/calc";
-const TREE = "/Users/ada/projects/calc.worktrees/parser";
-const SITE = "/Users/ada/projects/site";
+const CALC = "/Users/me/projects/calc";
+const TREE = "/Users/me/projects/calc.worktrees/parser";
+const SITE = "/Users/me/projects/site";
 const enc = encodeURIComponent;
 
 const waiting = {
@@ -286,7 +286,7 @@ describe("Today", () => {
   });
 
   it("does not link a folder that has no project screen", async () => {
-    show({ needs: [{ ...waiting, project: "/Users/ada/projects", projectName: "projects", known: false }] });
+    show({ needs: [{ ...waiting, project: "/Users/me/projects", projectName: "projects", known: false }] });
     expect(await screen.findByText("projects")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "projects" })).not.toBeInTheDocument();
   });

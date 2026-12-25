@@ -208,14 +208,14 @@ mod tests {
 
     #[test]
     fn reads_working_folders() {
-        let map = parse_working_folders("p72557\nfcwd\nn/Users/k/projects/active/jobbing\np1\nfcwd\nn/\n");
-        assert_eq!(map[&72557], "/Users/k/projects/active/jobbing");
+        let map = parse_working_folders("p72557\nfcwd\nn/Users/me/projects/main/jobbing\np1\nfcwd\nn/\n");
+        assert_eq!(map[&72557], "/Users/me/projects/main/jobbing");
         assert_eq!(map[&1], "/");
     }
 
     #[test]
     fn agents_and_system_programs_are_not_servers() {
-        let programs = parse_programs("92111 node\n86415 /Users/k/.local/share/claude/versions/2.1.355\n  604 /usr/libexec/rapportd\n44616 claude\n");
+        let programs = parse_programs("92111 node\n86415 /Users/me/.local/share/claude/versions/2.1.355\n  604 /usr/libexec/rapportd\n44616 claude\n");
         assert_eq!(programs[&92111], "node");
         assert_eq!(programs[&604], "/usr/libexec/rapportd");
         for name in ["claude", "codex", "rapportd", "ControlCenter", "Code Helper (Plugin)", "chrome-headless-shell"] {

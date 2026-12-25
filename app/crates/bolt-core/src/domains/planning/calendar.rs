@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn ids_are_encoded_like_the_page_encodes_them() {
-        assert_eq!(enc("/Users/k/my app/PLAN.md:3:0a1b2c3d"), "%2FUsers%2Fk%2Fmy%20app%2FPLAN.md%3A3%3A0a1b2c3d");
+        assert_eq!(enc("/Users/me/my app/PLAN.md:3:0a1b2c3d"), "%2FUsers%2Fme%2Fmy%20app%2FPLAN.md%3A3%3A0a1b2c3d");
     }
 
     #[test]

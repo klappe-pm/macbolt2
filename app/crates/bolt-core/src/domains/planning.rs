@@ -256,13 +256,13 @@ mod tests {
 
     #[test]
     fn todos_list_reads_task_files_and_add_previews_the_new_line() {
-        with_project(&[("TODO.md", "# To-do\n\n- [ ] P1 Renew the domain by 2027-01-14 @kevin\n- [x] Old\n"), ("PLAN.md", "- [ ] A plan item\n")], |project| {
+        with_project(&[("TODO.md", "# To-do\n\n- [ ] P1 Renew the domain by 2027-01-14 @robin\n- [x] Old\n"), ("PLAN.md", "- [ ] A plan item\n")], |project| {
             let v = run("todos.list", json!({ "github": false }));
             let tasks: Vec<&Value> = v["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "task").collect();
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0]["priority"], "P1");
             assert_eq!(tasks[0]["due"], "2027-01-14");
-            assert_eq!(tasks[0]["owner"], "kevin");
+            assert_eq!(tasks[0]["owner"], "robin");
             assert_eq!(tasks[0]["source"], "TODO.md:3");
             assert!(tasks[0]["id"].as_str().unwrap().starts_with("task:/"));
             let project_text = project.to_string_lossy().to_string();

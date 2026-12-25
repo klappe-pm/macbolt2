@@ -10,7 +10,7 @@ import { forProject } from "./projects/datasets";
  */
 const OTHERS = new Set(["agents", "deps"]);
 // A project's own tables are not in the registry (they need an id), but their rows need a way on as well.
-const covered = [...DATASETS.filter((d) => !OTHERS.has(d.domain)), ...forProject("/Users/t/code/shop")];
+const covered = [...DATASETS.filter((d) => !OTHERS.has(d.domain)), ...forProject("/Users/me/code/shop")];
 
 /** Datasets whose rows have no screen to lead to, and why. Anything else without `detailTo` fails. */
 const NO_ROW_SCREEN: Record<string, string> = {
@@ -36,7 +36,7 @@ describe("datasets across the domains", () => {
   });
 
   it("describe every dataset fully: a unique id, some fields, and a name field among them", () => {
-    const all = [...DATASETS, ...forProject("/Users/t/code/shop")];
+    const all = [...DATASETS, ...forProject("/Users/me/code/shop")];
     const ids = all.map((d) => d.id);
     expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([]);
     expect(all.filter((d) => d.fields.length === 0).map((d) => d.id)).toEqual([]);

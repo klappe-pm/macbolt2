@@ -1087,7 +1087,7 @@ mod tests {
             ("sessions", json!({ "sessions": [
                 { "id": "s-wait", "status": "waiting", "title": "Tighten the parser", "runtime": "Claude Code", "project": "/p/calc", "projectName": "calc", "projectKnown": true, "started": at(10, 10), "lastActive": at(10, 14), "canResume": true, "turns": 4, "model": "fable" },
                 { "id": "s-site", "status": "ended", "title": "Rework the header", "runtime": "Codex", "project": "/p/site", "projectName": "site", "projectKnown": true, "started": at(9, 13), "lastActive": at(9, 16), "canResume": true, "turns": 9, "model": "astra" },
-                { "id": "s-home", "status": "ended", "title": "Scratch", "runtime": "Claude Code", "project": "/Users/ada", "projectName": "ada", "projectKnown": false, "started": at(9, 8), "lastActive": at(9, 8), "canResume": true, "turns": 1, "model": "fable" },
+                { "id": "s-home", "status": "ended", "title": "Scratch", "runtime": "Claude Code", "project": "/Users/me", "projectName": "me", "projectKnown": false, "started": at(9, 8), "lastActive": at(9, 8), "canResume": true, "turns": 1, "model": "fable" },
             ] })),
             ("prompts", json!({ "prompts": [
                 { "id": "p1", "time": at(9, 13), "text": "Rework the header so it fits on a phone", "sessionId": "s-site", "project": "/p/site", "projectName": "site" },
@@ -1292,7 +1292,7 @@ mod tests {
         let gone = by_id(projects, "github:ada/gone");
         assert_eq!((gone["projectName"].as_str(), gone["merged"].as_i64(), gone["to"].as_str()), (Some("gone"), Some(1), Some("/pulls/ada%2Fgone%233")));
         assert_eq!(gone["suggested"]["kind"], "nav");
-        let home = by_id(projects, "/Users/ada");
+        let home = by_id(projects, "/Users/me");
         assert_eq!((home["known"].as_bool(), home["to"].as_str()), (Some(false), Some("/sessions/s-home")));
 
         assert_eq!(v["totals"], json!({ "projects": 4, "commits": 2, "sessions": 2, "prompts": 2, "opened": 1, "merged": 1, "filesChanged": 4, "additions": 20, "deletions": 6 }));

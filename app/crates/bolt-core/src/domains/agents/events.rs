@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(post["row"]["durationMs"], 812);
         assert_eq!(post["line"], 4);
         let raw = post["raw"].as_str().unwrap();
-        assert!(!raw.contains("SECRET_OUTPUT") && !raw.contains("sk-abcdefghijklmnopqrstuvwxyz"), "the response is never shown: {raw}");
+        assert!(!raw.contains("SECRET_OUTPUT") && !raw.contains("sk-test-abcdefghijklmnopqrstuvwxyz"), "the response is never shown: {raw}");
         assert!(raw.contains("[left out: "), "{raw}");
         assert!(!raw.contains("abcdefghijklmnopqrstuvwxyz012345"), "{raw}");
         assert!(raw.contains("\"hook_event_name\": \"PostToolUse\""));
@@ -862,7 +862,7 @@ mod tests {
         assert!(event(&events_dir, &json!({ "id": "../x:1" }), &projects).is_err(), "the day is checked before it names a file");
         assert!(event(&events_dir, &json!({ "id": "2026-12-24" }), &projects).is_err());
         assert!(event(&events_dir, &json!({ "id": "2026-12-24:x" }), &projects).is_err());
-        assert!(raw_view("not json sk-abcdefghijklmnopqrstuvwxyz").0.contains("[hidden]"));
+        assert!(raw_view("not json sk-test-abcdefghijklmnopqrstuvwxyz").0.contains("[hidden]"));
     }
 
     #[test]

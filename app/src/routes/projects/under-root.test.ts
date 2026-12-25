@@ -6,7 +6,7 @@ const at = (id: string, path: string) => ({ id, path }) as Project;
 
 describe("underRoot", () => {
   const shop = at("/Users/me/projects/shop", "~/projects/shop");
-  const deep = at("/Users/me/projects/active/calc", "~/projects/active/calc");
+  const deep = at("/Users/me/projects/main/calc", "~/projects/main/calc");
 
   it("keeps a project in the folder or below it, by full path or ~ form", () => {
     expect(underRoot(shop, "~/projects")).toBe(true);
@@ -16,8 +16,8 @@ describe("underRoot", () => {
   });
 
   it("leaves out projects under a deeper listed folder, as Settings counts them", () => {
-    expect(underRoot(deep, "~/projects", ["~/projects/active"])).toBe(false);
-    expect(underRoot(shop, "~/projects", ["~/projects/active"])).toBe(true);
-    expect(underRoot(deep, "~/projects/active", [])).toBe(true);
+    expect(underRoot(deep, "~/projects", ["~/projects/main"])).toBe(false);
+    expect(underRoot(shop, "~/projects", ["~/projects/main"])).toBe(true);
+    expect(underRoot(deep, "~/projects/main", [])).toBe(true);
   });
 });

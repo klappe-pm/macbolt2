@@ -19,7 +19,7 @@ pub fn pre_bash(at: &str, session: &str, command: &str) -> String {
     line(at, &format!("{{{},\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"{command}\"}},\"tool_use_id\":\"toolu_1\"}}", common(session)))
 }
 pub fn post_bash(at: &str, session: &str, command: &str) -> String {
-    line(at, &format!("{{{},\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"{command}\"}},\"tool_response\":{{\"stdout\":\"SECRET_OUTPUT sk-abcdefghijklmnopqrstuvwxyz\"}},\"tool_use_id\":\"toolu_1\",\"duration_ms\":812}}", common(session)))
+    line(at, &format!("{{{},\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"{command}\"}},\"tool_response\":{{\"stdout\":\"SECRET_OUTPUT sk-test-abcdefghijklmnopqrstuvwxyz\"}},\"tool_use_id\":\"toolu_1\",\"duration_ms\":812}}", common(session)))
 }
 pub fn failed(at: &str, session: &str) -> String {
     line(at, &format!("{{{},\"hook_event_name\":\"PostToolUseFailure\",\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"pnpm test\"}},\"error\":\"exit 1\",\"duration_ms\":4000}}", common(session)))

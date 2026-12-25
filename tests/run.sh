@@ -62,7 +62,9 @@ patterns='/Users/[a-z][a-z0-9_-]*/|/home/[a-z][a-z0-9_-]*/|ghp_[A-Za-z0-9]{20}|g
 if [ -f .private-patterns ]; then patterns="$patterns|$(grep -v '^#' .private-patterns | grep -v '^$' | paste -sd '|' -)"; fi
 # Collected first and tested after: with pipefail, a grep that finds nothing in one batch of
 # files makes the whole pipeline "fail", which used to read as "nothing found".
-hits="$(git ls-files -z --cached --others --exclude-standard | grep -zv '^tests/run.sh$' | xargs -0 grep -nIE "$patterns" -- 2>/dev/null | grep -vE '/(Users|home)/(you|x|me|name)/' || true)"
+# Example home folders are taken out of a line before it is judged, so they cannot hide anything else on it.
+hits="$(git ls-files -z --cached --others --exclude-standard | grep -zv '^tests/run.sh$' | xargs -0 grep -nIE "$patterns" -- 2>/dev/null \
+  | sed -E 's#/(Users|home)/(you|x|me|name)/#/~/#g' | grep -E "$patterns" || true)"
 if [ -n "$hits" ]; then
   printf '%s\n' "$hits" | cut -c1-200 | sed -n '1,40p'
   echo "FAIL personal or secret text found above ($(printf '%s\n' "$hits" | wc -l | tr -d ' ') lines)"; exit 1

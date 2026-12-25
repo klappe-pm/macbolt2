@@ -11,13 +11,13 @@ import type { Project, ProjectDetail, ProjectList } from "./types";
 
 /** Regression tests for bugs found in the projects screens. Test data, not shown anywhere in the app. */
 function project(over: Partial<Project> = {}): Project {
-  const id = over.id ?? "/Users/t/code/shop";
+  const id = over.id ?? "/Users/me/code/shop";
   return {
     id,
     project: id,
     name: id.split("/").pop()!,
     projectName: id.split("/").pop()!,
-    path: id.replace("/Users/t", "~"),
+    path: id.replace("/Users/me", "~"),
     worktree: false,
     branch: "main",
     detached: false,
@@ -89,8 +89,8 @@ function detailOf(p: Project, over: Partial<ProjectDetail> = {}): ProjectDetail 
 
 const enc = encodeURIComponent;
 const shop = project();
-const blog = project({ id: "/Users/t/code/blog", registryId: "blog" });
-const away = project({ id: "/Users/t/other/away", registryId: "away" });
+const blog = project({ id: "/Users/me/code/blog", registryId: "blog" });
+const away = project({ id: "/Users/me/other/away", registryId: "away" });
 
 /** The detail screen, and a page that shows where a button led. */
 function WithLanding() {
@@ -110,17 +110,17 @@ beforeEach(() => useUi.setState({ context: null, filterToContext: false }));
 
 describe("projects list filtered to a code folder (PRJ-1)", () => {
   it("matches the full path Settings sends, and keeps the folder in the tabs and links", async () => {
-    renderScreen(<ProjectsList />, { mock: { "projects.list": listOf([shop, blog, away]) }, path: `/projects?root=${enc("/Users/t/code")}`, route: "/projects" });
+    renderScreen(<ProjectsList />, { mock: { "projects.list": listOf([shop, blog, away]) }, path: `/projects?root=${enc("/Users/me/code")}`, route: "/projects" });
     expect(await screen.findByRole("link", { name: "shop" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "blog" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "away" })).not.toBeInTheDocument();
     // The tabs count and link within the folder.
     const all = screen.getAllByRole("link", { name: /^All/ }).find((l) => l.textContent !== "All folders")!;
-    expect(all).toHaveAttribute("href", `/projects?root=${enc("/Users/t/code")}`);
+    expect(all).toHaveAttribute("href", `/projects?root=${enc("/Users/me/code")}`);
     expect(all).toHaveTextContent("2");
-    expect(screen.getByRole("link", { name: /to push/ })).toHaveAttribute("href", `/projects?show=push&root=${enc("/Users/t/code")}`);
+    expect(screen.getByRole("link", { name: /to push/ })).toHaveAttribute("href", `/projects?show=push&root=${enc("/Users/me/code")}`);
     // The folder is shown, with a way out of it.
-    expect(screen.getByText("in /Users/t/code")).toBeInTheDocument();
+    expect(screen.getByText("in /Users/me/code")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "All folders" })).toHaveAttribute("href", "/projects");
   });
 
@@ -140,9 +140,9 @@ describe("projects list columns", () => {
   });
 
   it("sorts When by the moment, not by the text of the offset (PRJ-5)", async () => {
-    const later = project({ id: "/Users/t/code/later", lastCommitAt: "2026-12-20T10:00:00-08:00" }); // 18:00Z
-    const earlier = project({ id: "/Users/t/code/earlier", lastCommitAt: "2026-12-20T12:00:00Z" });
-    const blank = project({ id: "/Users/t/code/blank", lastCommitAt: null, lastCommit: null });
+    const later = project({ id: "/Users/me/code/later", lastCommitAt: "2026-12-20T10:00:00-08:00" }); // 18:00Z
+    const earlier = project({ id: "/Users/me/code/earlier", lastCommitAt: "2026-12-20T12:00:00Z" });
+    const blank = project({ id: "/Users/me/code/blank", lastCommitAt: null, lastCommit: null });
     renderScreen(<ProjectsList />, { mock: { "projects.list": listOf([blank, earlier, later]) }, path: "/projects", route: "/projects" });
     await screen.findByRole("link", { name: "later" });
     const names = screen
@@ -188,10 +188,10 @@ describe("project detail", () => {
   });
 
   it("asks for a folder whose name holds %41 by that exact name (PRJ-8)", async () => {
-    const odd = project({ id: "/Users/t/code/sale-50%41off" });
+    const odd = project({ id: "/Users/me/code/sale-50%41off" });
     const { calls } = renderScreen(<ProjectScreen />, { mock: { "projects.get": detailOf(odd) }, path: `/projects/${enc(odd.id)}`, route: "/projects/:id" });
     await screen.findByRole("heading", { name: odd.projectName });
-    expect(calls.find((c) => c.cmd === "projects.get")!.args).toEqual({ id: "/Users/t/code/sale-50%41off" });
+    expect(calls.find((c) => c.cmd === "projects.get")!.args).toEqual({ id: "/Users/me/code/sale-50%41off" });
   });
 
   it("opens this project's pull requests, not every repository's (PRJ-12)", async () => {
@@ -217,12 +217,12 @@ describe("project detail", () => {
       { id: "c", kind: "Instructions", name: "CLAUDE.md", path: "CLAUDE.md", source: "~/code/shop/CLAUDE.md", changed: null, scope: "Project" },
     ] as ProjectDetail["agentFiles"];
     const { calls } = renderScreen(<ProjectScreen />, {
-      mock: { "projects.get": detailOf(shop, { agentFiles: files }), "config.agentFiles": { available: true, files: [{ id: "/Users/t/code/shop/CLAUDE.md" }] } },
+      mock: { "projects.get": detailOf(shop, { agentFiles: files }), "config.agentFiles": { available: true, files: [{ id: "/Users/me/code/shop/CLAUDE.md" }] } },
       path: `/projects/${enc(shop.id)}`,
       route: "/projects/:id",
     });
     await screen.findByRole("heading", { name: "Agent runtime here" });
-    expect(await screen.findByRole("link", { name: "CLAUDE.md" })).toHaveAttribute("href", `/config/item/agentfile/${enc("/Users/t/code/shop/CLAUDE.md")}`);
+    expect(await screen.findByRole("link", { name: "CLAUDE.md" })).toHaveAttribute("href", `/config/item/agentfile/${enc("/Users/me/code/shop/CLAUDE.md")}`);
     expect(screen.queryByRole("link", { name: "AGENTS.md" })).not.toBeInTheDocument();
     expect(calls.some((c) => c.cmd === "config.agentFiles")).toBe(true);
   });

@@ -14,13 +14,13 @@ import type { Project, ProjectDetail, ProjectList } from "./types";
 
 /** One row shaped exactly like `projects.list` answers. Test data, not shown anywhere in the app. */
 function project(over: Partial<Project> = {}): Project {
-  const id = over.id ?? "/Users/t/code/shop";
+  const id = over.id ?? "/Users/me/code/shop";
   return {
     id,
     project: id,
     name: id.split("/").pop()!,
     projectName: "Shop",
-    path: id.replace("/Users/t", "~"),
+    path: id.replace("/Users/me", "~"),
     worktree: false,
     branch: "main",
     detached: false,
@@ -79,8 +79,8 @@ const unregistered = {
 } satisfies Partial<Project>;
 
 const shop = project();
-const blog = project({ id: "/Users/t/code/blog", projectName: "Blog", unpushed: 2, devScript: null, canRun: 0, registryId: "blog", state: "inactive" });
-const notes = project({ id: "/Users/t/code/notes", projectName: "notes", dirty: 3, ...unregistered });
+const blog = project({ id: "/Users/me/code/blog", projectName: "Blog", unpushed: 2, devScript: null, canRun: 0, registryId: "blog", state: "inactive" });
+const notes = project({ id: "/Users/me/code/notes", projectName: "notes", dirty: 3, ...unregistered });
 const listener = (pid: number, port: number, exposed = false) => ({ pid, command: "node", port, addresses: [exposed ? "*" : "127.0.0.1"], directory: shop.id, exposed, url: `http://localhost:${port}/` });
 
 function listOf(projects: Project[], over: Partial<ProjectList> = {}): ProjectList {
@@ -168,7 +168,7 @@ describe("suggested action", () => {
 });
 
 describe("datasets", () => {
-  const sampleList = listOf([shop, project({ id: "/Users/t/code/live", isRunning: true, running: [listener(9, 3330), listener(10, 5173, true)] })], {
+  const sampleList = listOf([shop, project({ id: "/Users/me/code/live", isRunning: true, running: [listener(9, 3330), listener(10, 5173, true)] })], {
     notOnThisMac: [{ registryId: "maps", name: "Maps", state: "active", repository: "t/maps", path: "~/code/maps", tier: "normal", source: "~/agent-runtime-config/projects/registry.json" }],
   });
   const sampleDetail = detailOf(shop);
@@ -196,8 +196,8 @@ describe("datasets", () => {
     expect(by("projects.projects").tone!(project({ state: "archived" }) as never)).toBe("warn");
     const listeners = by("projects.listeners").rows(sampleList);
     expect(listeners.map((l) => [l.port, l.project])).toEqual([
-      [3330, "/Users/t/code/live"],
-      [5173, "/Users/t/code/live"],
+      [3330, "/Users/me/code/live"],
+      [5173, "/Users/me/code/live"],
     ]);
     expect(by("projects.listeners").detailTo!(listeners[1])).toBe("/running/10");
     expect(by("projects.listeners").tone!(listeners[1])).toBe("warn");
@@ -226,7 +226,7 @@ describe("datasets", () => {
 
   it("tell a path source from a command", () => {
     expect(isPathSource("~/agent-runtime-config/projects/registry.json")).toBe(true);
-    expect(isPathSource("/Users/t/code/shop/package.json")).toBe(true);
+    expect(isPathSource("/Users/me/code/shop/package.json")).toBe(true);
     expect(isPathSource("git status")).toBe(false);
     expect(isPathSource("MacBolt settings")).toBe(false);
     expect(isPathSource(null)).toBe(false);
@@ -235,7 +235,7 @@ describe("datasets", () => {
   });
 });
 
-const second = project({ id: "/Users/t/code/shop-two", worktree: true, worktreeOf: "/Users/t/code/shop", inRegistry: false, state: null });
+const second = project({ id: "/Users/me/code/shop-two", worktree: true, worktreeOf: "/Users/me/code/shop", inRegistry: false, state: null });
 
 describe("projects list", () => {
   it("exports the two routes the sidebar and the rows use", () => {
@@ -293,7 +293,7 @@ describe("projects list", () => {
   it("lists linked worktrees apart, each with the project it belongs to", async () => {
     renderScreen(<ProjectsList />, { mock: { "projects.list": listOf([shop, { ...second, inRegistry: true, state: "inactive" }]) }, path: "/projects?state=worktrees", route: "/projects" });
     expect(await screen.findByRole("link", { name: "shop-two" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Ft%2Fcode%2Fshop");
+    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/projects/%2FUsers%2Fme%2Fcode%2Fshop");
     // A second checkout can differ in state from the main one, so the column stays on this tab.
     expect(screen.getByRole("columnheader", { name: "State" })).toBeInTheDocument();
   });
@@ -313,7 +313,7 @@ describe("projects list", () => {
 
   it("Start dev runs the project's own dev script in the current context", async () => {
     useUi.setState({ context });
-    const preview = { effect: "Opens Ghostty in ~/code/shop and runs: pnpm run dev", command: "cd /Users/t/code/shop && pnpm run dev", cwd: "~/code/shop", destructive: false };
+    const preview = { effect: "Opens Ghostty in ~/code/shop and runs: pnpm run dev", command: "cd /Users/me/code/shop && pnpm run dev", cwd: "~/code/shop", destructive: false };
     const { calls } = renderScreen(<ProjectsList />, {
       mock: { "projects.list": listOf([shop]), "projects.run": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true, message: "Started dev in shop" } : { preview }) },
       path: "/projects",
@@ -396,7 +396,7 @@ describe("project detail", () => {
   const path = `/projects/${enc(shop.id)}`;
 
   it("asks for the project by its full path and shows its fields with their sources", async () => {
-    const listed = { available: true, files: [{ id: "/Users/t/code/shop/CLAUDE.md" }] };
+    const listed = { available: true, files: [{ id: "/Users/me/code/shop/CLAUDE.md" }] };
     const { calls } = renderScreen(<ProjectScreen />, { mock: { "projects.get": detailOf(shop), "config.agentFiles": listed }, path, route: "/projects/:id" });
     expect(await screen.findByRole("heading", { name: "Shop" })).toBeInTheDocument();
     expect(calls.find((c) => c.cmd === "projects.get")!.args).toEqual({ id: shop.id });
@@ -408,7 +408,7 @@ describe("project detail", () => {
     // A file kept in the Workbench source has a record, and so has a registered project's instruction file
     // (Configuration knows it by its full path). The file column opens the file itself.
     expect(screen.getByRole("link", { name: "project.md" })).toHaveAttribute("href", `/config/item/file/${enc("projects/roots/shop/project.md")}`);
-    expect(await screen.findByRole("link", { name: "CLAUDE.md" })).toHaveAttribute("href", `/config/item/agentfile/${enc("/Users/t/code/shop/CLAUDE.md")}`);
+    expect(await screen.findByRole("link", { name: "CLAUDE.md" })).toHaveAttribute("href", `/config/item/agentfile/${enc("/Users/me/code/shop/CLAUDE.md")}`);
     expect(screen.getByRole("button", { name: "~/code/shop/CLAUDE.md" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Instructions" })).toHaveAttribute("href", "/config/agents");
     expect(screen.getByRole("link", { name: "Vercel" })).toHaveAttribute("href", "/vercel/prj_1");
@@ -561,7 +561,7 @@ describe("project detail", () => {
   it("says so when the project cannot be read", async () => {
     renderScreen(<ProjectScreen />, {
       mock: (cmd: string) => {
-        if (cmd === "projects.get") throw new Error("/Users/t/code/shop is not one of your projects");
+        if (cmd === "projects.get") throw new Error("/Users/me/code/shop is not one of your projects");
         return cmd === "projects.list" ? { projects: [] } : {};
       },
       path,

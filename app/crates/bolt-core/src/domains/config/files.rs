@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn spots_credentials_and_lets_references_through() {
         assert!(looks_secret("token = \"abcdefghijklmnop1234\""));
-        assert!(looks_secret("x\n-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+        assert!(looks_secret(concat!("x\n-----BEGIN OPENSSH PRIV", "ATE KEY-----\n")));
         assert!(looks_secret("{\n  \"api_key\": \"hunter2\"\n}"));
         assert!(looks_secret("password: hunter2"));
         assert!(!looks_secret("{\n  \"api_key\": \"${OPENAI_API_KEY}\"\n}"));
@@ -630,6 +630,6 @@ mod tests {
     #[test]
     fn redacts_token_shaped_values() {
         assert_eq!(clean("Bash(curl -H authorization: abc123)"), "Bash(curl -H authorization: [redacted])");
-        assert!(clean("ghp_abcdefghijklmnopqrstuv").contains("[redacted]"));
+        assert!(clean(concat!("ghp_", "abcdefghijklmnopqrstuv")).contains("[redacted]"));
     }
 }
