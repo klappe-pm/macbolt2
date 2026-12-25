@@ -1,7 +1,7 @@
 /** Shapes of what the `ds.*` commands answer. Kept in step with crates/bolt-core/src/domains/designsystem.rs. */
 
 export interface Suggested {
-  kind: "adopt" | "design" | "upgrade" | "sync" | "install" | "lint" | "open";
+  kind: "adopt" | "design" | "upgrade" | "sync" | "install" | "allow" | "lint" | "open";
   label: string;
   version?: string;
 }
@@ -73,6 +73,8 @@ export interface Status {
 
 export interface CheckResult {
   available: boolean;
+  /** MacBolt has not been allowed to run this project's ds yet: a question, not a problem. */
+  needsOk?: boolean;
   reason?: string;
   fix?: string;
   state?: "current" | "stale" | "errors";
@@ -95,6 +97,7 @@ export interface Finding {
 
 export interface LintResult {
   available: boolean;
+  needsOk?: boolean;
   reason?: string;
   fix?: string;
   count?: number;

@@ -44,6 +44,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "ds.releases" => Some(releases(args)),
         "ds.commits" => Some(commits(args)),
         "ds.adopt" => Some(adopt(args)),
+        "ds.allow" => Some(allow(args)),
         "ds.check" => Some(check(args)),
         "ds.lint" => Some(lint(args)),
         "ds.sync" => Some(sync(args)),
@@ -452,6 +453,73 @@ fn installed_here(bin: &Path) -> bool {
 
 const COMMITTED_TOOL: &str = "This project's repository holds its own copy of node_modules, so MacBolt does not run the ds in it";
 
+/// The one reason that is a question to the person, not a problem to fix. `unavailable` marks it `needsOk`.
+const ASK_FIRST: &str = "MacBolt has not run this project's ds yet, and asks you first";
+
+/// The projects whose `ds` the person let MacBolt run. MacBolt runs it while only reading, and an untracked
+/// `node_modules` proves nothing about a folder that was copied or unzipped here, so each project is asked about once.
+fn allowed_file(data: &Path) -> PathBuf {
+    data.join("ds-allowed.json")
+}
+
+/// A missing or unreadable file allows nothing.
+fn allowed_projects(data: &Path) -> Vec<String> {
+    let v: Value = util::read_json(&allowed_file(data)).unwrap_or(Value::Null);
+    v["projects"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect()
+}
+
+fn is_allowed(data: &Path, repo: &Path) -> bool {
+    allowed_projects(data).iter().any(|p| Path::new(p) == repo)
+}
+
+/// `ds.allow {id, on?}`: lets MacBolt run this project's `ds` from now on, or with `on: false` takes that back.
+fn allow(args: &Value) -> Result<Value> {
+    let loc = adopted_loc(args)?;
+    let v = allow_in(&util::data_dir(), &loc, args)?;
+    if v.get("done").is_some() {
+        clear_cache();
+    }
+    Ok(v)
+}
+
+fn allow_in(data: &Path, loc: &Loc, args: &Value) -> Result<Value> {
+    let on = match args.get("on") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| anyhow!("on must be true or false"))?,
+    };
+    let name = name_of(&loc.repo);
+    if is_allowed(data, &loc.repo) == on {
+        return Ok(util::done(&if on { format!("MacBolt already runs ds in {name}") } else { format!("MacBolt does not run ds in {name}") }, None));
+    }
+    let file = util::tilde(&allowed_file(data));
+    let (effect, command) = if on {
+        let bin = loc.ds_bin().ok_or_else(|| anyhow!("The design system is not installed in {name}, so there is no ds to run"))?;
+        if !installed_here(&bin) {
+            return Err(anyhow!("{COMMITTED_TOOL}."));
+        }
+        let tool = util::shell_quote(&rel_display(&loc.root, &bin));
+        (
+            format!("Lets MacBolt run the ds program in {name}'s node_modules by itself, now and whenever it reads this project. It is code from that folder and runs as you, so allow it only for a project you trust. Kept in {file}."),
+            ["check", "diff", "lint"].map(|sub| format!("{tool} {sub}")).join("\n"),
+        )
+    } else {
+        (format!("Stops MacBolt running ds in {name} by itself. It asks again before the next run."), format!("remove {} from {file}", util::tilde(&loc.repo)))
+    };
+    // Always asked: the answer decides whether a program runs without a click from then on.
+    let preview = Preview { effect, command, cwd: Some(util::tilde(&loc.root)), destructive: true };
+    if let Some(v) = util::guard(args, &preview) {
+        return Ok(v);
+    }
+    let repo = loc.repo.to_string_lossy().to_string();
+    let mut projects = allowed_projects(data);
+    projects.retain(|p| *p != repo);
+    if on {
+        projects.push(repo);
+    }
+    util::write_private(&allowed_file(data), &serde_json::to_vec_pretty(&json!({ "projects": projects }))?)?;
+    Ok(util::done(&if on { format!("MacBolt runs ds in {name} from now on") } else { format!("MacBolt no longer runs ds in {name}") }, None))
+}
+
 /// Runs the project's installed `ds`. `Err` holds the plain reason it could not run: a state, not a failure.
 fn run_ds(loc: &Loc, sub: &[&str], timeout: u64) -> std::result::Result<Ran, (String, String)> {
     let Some(bin) = loc.ds_bin() else {
@@ -464,6 +532,9 @@ fn run_ds(loc: &Loc, sub: &[&str], timeout: u64) -> std::result::Result<Ran, (St
     if !util::has_tool("node") {
         return Err(("Node is not installed".to_string(), "brew install node".to_string()));
     }
+    if !is_allowed(&util::data_dir(), &loc.repo) {
+        return Err((ASK_FIRST.to_string(), "Choose Allow ds if you trust this project. It is asked once.".to_string()));
+    }
     let program = bin.to_string_lossy().to_string();
     let command = format!("{} {}", rel_display(&loc.root, &bin), sub.join(" "));
     match util::run(&program, sub, Some(&loc.root), timeout) {
@@ -473,7 +544,7 @@ fn run_ds(loc: &Loc, sub: &[&str], timeout: u64) -> std::result::Result<Ran, (St
 }
 
 fn unavailable(reason: &str, fix: &str) -> Value {
-    json!({ "available": false, "reason": reason, "fix": fix })
+    json!({ "available": false, "reason": reason, "fix": fix, "needsOk": reason == ASK_FIRST })
 }
 
 fn check_value(loc: &Loc, sub: &str) -> Value {
@@ -707,8 +778,12 @@ fn scan(loc: &Loc, sys: Option<&System>, with_findings: bool) -> Scan {
     let components = spec.as_ref().and_then(|s| s.get("components")).and_then(|c| c.as_object()).map(|c| c.len());
     let is_system = sys.map(|s| s.root == loc.repo).unwrap_or(false);
     let candidate = !adopted && !is_system && (loc.has_package || loc.has_frontmatter);
-    let suggested = suggestion(state, candidate, &check_state, behind, latest.as_deref(), tool, lint_count);
-    let needs = matches!(suggested.get("kind").and_then(|k| k.as_str()), Some("design" | "upgrade" | "sync" | "install"));
+    let needs_ok = check["needsOk"] == true;
+    let mut suggested = suggestion(state, candidate, &check_state, behind, latest.as_deref(), tool, lint_count);
+    if needs_ok && suggested["kind"] == "install" {
+        suggested = json!({ "kind": "allow", "label": "Allow ds" });
+    }
+    let needs = matches!(suggested.get("kind").and_then(|k| k.as_str()), Some("design" | "upgrade" | "sync" | "install" | "allow"));
     let rank = if adopted && needs { 0 } else if adopted { 1 } else if candidate { 2 } else { 3 };
 
     let mut row = Map::new();
@@ -1762,6 +1837,48 @@ mod tests {
         assert_eq!(lint_value(&loc, false)["available"], false);
         assert!(sync_in(&loc, &json!({})).is_err());
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_projects_ds_runs_only_after_the_person_allows_it() {
+        let _lock = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::env::set_var("BOLT_DATA_DIR", &data);
+        // Other tests leave it on, and a confirmed answer would then store nothing.
+        std::env::remove_var("BOLT_DRY_RUN");
+        let repo = project(dir.path());
+        let marker = dir.path().join("ran");
+        let bin = repo.join("node_modules/.bin/ds");
+        write(&bin, &format!("#!/bin/sh\ntouch {}\n", marker.display()));
+        util::run("/bin/chmod", &["+x", &bin.to_string_lossy()], None, 5).unwrap();
+        assert!(util::run("git", &["init", "-q"], Some(&repo), 10).unwrap().ok);
+        let loc = locate(&repo);
+        if util::has_tool("node") {
+            let v = check_value(&loc, "check");
+            assert_eq!((v["available"].as_bool(), v["needsOk"].as_bool()), (Some(false), Some(true)));
+            assert_eq!(lint_value(&loc, false)["needsOk"], true);
+            assert_eq!(scan(&loc, None, false).row["suggested"]["kind"], "allow");
+        }
+        assert!(!marker.exists(), "nothing ran before the answer");
+        assert!(allow_in(&data, &loc, &json!({ "on": "false", "confirm": true })).is_err(), "a value that is not yes or no is never a yes");
+        // Asking stores nothing.
+        let v = allow_in(&data, &loc, &json!({})).unwrap();
+        assert_eq!(v["preview"]["destructive"], true);
+        assert!(v["preview"]["command"].as_str().unwrap().contains("node_modules/.bin/ds check"));
+        assert!(!is_allowed(&data, &loc.repo));
+        assert_eq!(allow_in(&data, &loc, &json!({ "confirm": true })).unwrap()["done"], true);
+        assert!(is_allowed(&data, &loc.repo));
+        assert!(!is_allowed(&data, &dir.path().join("shop-copy")), "the answer is for one project");
+        if util::has_tool("node") {
+            check_value(&loc, "check");
+            assert!(marker.exists(), "it runs once allowed");
+        }
+        allow_in(&data, &loc, &json!({ "on": false, "confirm": true })).unwrap();
+        assert!(!is_allowed(&data, &loc.repo));
+        write(&allowed_file(&data), "not json");
+        assert!(!is_allowed(&data, &loc.repo), "a broken file allows nothing");
+        std::env::remove_var("BOLT_DATA_DIR");
     }
 
     #[test]

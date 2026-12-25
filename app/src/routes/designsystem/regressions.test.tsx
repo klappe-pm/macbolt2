@@ -142,6 +142,22 @@ describe("DS-11: ds installed but refused", () => {
   });
 });
 
+describe("a project whose ds MacBolt may not run yet", () => {
+  it("offers Allow ds, and asks before it is stored", async () => {
+    const waiting: ProjectDetail = {
+      ...detail, check: "unknown", stale: false, staleFiles: [], diff: null, suggested: { kind: "allow", label: "Allow ds" },
+      checkResult: { available: false, needsOk: true, reason: "MacBolt has not run this project's ds yet, and asks you first", fix: "Choose Allow ds if you trust this project. It is asked once." },
+    };
+    const preview = { effect: "Lets MacBolt run the ds program.", command: "node_modules/.bin/ds check", cwd: null, destructive: true };
+    const { calls } = renderScreen(<ProjectSummary />, { ...at(waiting), mock: { "ds.get": waiting, "ds.allow": (a: { confirm?: boolean }) => (a.confirm ? { done: true, ok: true } : { preview }) } });
+    const [button] = await screen.findAllByRole("button", { name: "Allow ds" });
+    await userEvent.click(button);
+    expect(await screen.findByText("node_modules/.bin/ds check")).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "ds.allow" && c.args.confirm)).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  });
+});
+
 describe("DS-12, DS-13: the component picker for one project", () => {
   const plan: ControlPlan = {
     project: "shop", newProject: false, ok: true, before: ["billing"], after: ["billing"], added: [], refused: [], warnings: [],

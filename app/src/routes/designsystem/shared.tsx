@@ -14,6 +14,11 @@ export function checkAction(p: Pick<ProjectRow, "project">): ActionDef {
   return { label: "Check", kind: "change", cmd: "ds.check", args: { id: p.project }, project: p.project };
 }
 
+/** Lets MacBolt run this project's own ds from now on. The core asks first, once per project. */
+export function allowAction(p: Pick<ProjectRow, "project">): ActionDef {
+  return { label: "Allow ds", kind: "change", cmd: "ds.allow", args: { id: p.project }, project: p.project, tone: "primary" };
+}
+
 export function upgradeAction(p: Pick<ProjectRow, "project">, version: string, primary = true): ActionDef {
   return {
     label: `Upgrade to ${version}`,
@@ -50,6 +55,8 @@ export function suggestedAction(p: ProjectRow): ActionDef | null {
       return syncAction(p, true);
     case "design":
       return { ...openDesignAction(p, s.label), tone: "primary" };
+    case "allow":
+      return allowAction(p);
     case "adopt":
       return adoptAction(p);
     default:

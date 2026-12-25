@@ -67,6 +67,8 @@ An open session says what it is waiting on. **Needs an answer** (blue) means the
 
 **Design system** shows which projects use the shared design system, their version, and what is out of date.
 
+To say whether a project's design files are current, MacBolt runs the project's own `ds` program. That is code from the project's `node_modules`, so MacBolt asks once per project before the first run: choose **Allow ds** if you trust the project. Until then it shows **Not checked** and runs nothing. To take it back, run `boltctl ds.allow '{"id":"<project folder>","on":false,"confirm":true}'`.
+
 **Component control** switches shared components on or off for a project. It shows the exact change, then sends it as a pull request. It records the choice and installs nothing in the project.
 
 ## Accounts, Vercel, Supabase and domains

@@ -12,6 +12,9 @@ Security fixes from a review of the app against SECURITY.md.
 - A linked `scripts` or `bin` folder in a project is skipped, like linked script files already were.
 - "Open on the Web" drops the query and fragment of the remote address, where a token can sit.
 - Tests: the check for personal paths and secrets reported "clean" when it had found some, if there were enough files to scan. It now fails as intended.
+- MacBolt 2: a pull request is merged only at the commit you were shown. Commits pushed after that stop the merge.
+- MacBolt 2: its data folder is owner-only from the first run, also on a Mac that never had MacBolt 1.
+- MacBolt 2: it asks once per project before it runs the project's own `ds` program. Before, a project folder copied from someone else could run its code as soon as MacBolt listed it.
 
 ### MacBolt 2
 

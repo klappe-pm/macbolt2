@@ -9,6 +9,7 @@ import { filled } from "../filled";
 import { when } from "../when";
 import { DayCommits } from "./releases";
 import {
+  allowAction,
   AdoptedTag, CheckState, Ruled, Swatch, adoptAction, checkAction, openDesignAction, openFileAction, partTo, projectTo, releaseTo, suggestedAction, syncAction, upgradeAction,
 } from "./shared";
 import type { ComponentToken, DesignFile, Finding, PartUsage, ProjectDetail, Reference, Vendored } from "./types";
@@ -76,7 +77,7 @@ function pageActions(p: ProjectDetail): ActionDef[] {
   const sync = !blocked ? syncAction(p, p.check === "stale") : { ...syncAction(p), disabled: true, reason: blocked };
   const check = !blocked ? checkAction(p) : { ...checkAction(p), disabled: true, reason: blocked };
   const open = p.designFile ? openDesignAction(p) : { ...openDesignAction(p), disabled: true, reason: "This project has no DESIGN.md." };
-  return [sync, check, upgrade, open];
+  return [...(p.checkResult?.needsOk ? [allowAction(p)] : []), sync, check, upgrade, open];
 }
 
 /** Shell for all four views of one project: loads it, shows the honest state, then the view. */
@@ -331,7 +332,7 @@ function Summary({ p }: { p: ProjectDetail }) {
           {messages.length || diff || (check && !check.available) ? (
             <Section title="What ds check said" note={diff && p.diff?.command ? <Mono>{p.diff.command}</Mono> : undefined}>
               {check && !check.available ? (
-                <Empty title={check.reason ?? "ds check could not run"} body={check.fix} />
+                <Empty title={check.reason ?? "ds check could not run"} body={check.fix} action={check.needsOk ? allowAction(p) : undefined} />
               ) : (
                 <>
                   {messages.length ? <pre className="overflow-x-auto border-b border-hair p-4 font-mono text-xs whitespace-pre-wrap">{messages.join("\n")}</pre> : null}
@@ -672,7 +673,7 @@ function Lint({ p }: { p: ProjectDetail }) {
       ) : null}
       <Section title={file ? `Lint findings in ${file}` : "Lint findings"} note={lint?.command ? <Mono>{lint.command}</Mono> : undefined} actions={file ? [{ label: "All files", kind: "nav", to: `${projectTo(p.project)}/lint${kind === "all" ? "" : `?kind=${kind}`}` }] : undefined}>
         {lint && !lint.available ? (
-          <Empty title={lint.reason ?? "ds lint could not run"} body={lint.fix} />
+          <Empty title={lint.reason ?? "ds lint could not run"} body={lint.fix} action={lint.needsOk ? allowAction(p) : undefined} />
         ) : (
           <>
             {all.length ? (
