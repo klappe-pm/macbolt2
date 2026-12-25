@@ -109,7 +109,96 @@ export interface StoreItem extends StoreUnavailable {
   source: { origin: string; path: string; sha256: string; withheld: boolean; kind: string; format: string } | null;
   revisions: StoreRevision[];
   /** For a rule: its `RULES.md` section (null when withheld) and the files it came from. */
-  rule?: { body: string | null; sources: RuleSourceRef[] };
+  rule?: {
+    body: string | null;
+    sources: RuleSourceRef[];
+    /** The section split as the editor shows it: the `Tier:` line and the text under it. */
+    parts?: { tierLine: string | null; text: string } | null;
+    overrides?: RuleOverrideView[];
+    overriddenBy?: RuleOverriddenBy[];
+    /** Set while the rule is edited in MacBolt and not yet in shared-components/rules as saved. */
+    edited?: { at: string; actor: string } | null;
+  };
+}
+
+/** One entry of a project rule's `overrides`, as `@shared-components/rules` gives it. */
+export interface RuleOverride {
+  rule: string;
+  override: boolean;
+  reason: string;
+  setAt?: string | null;
+}
+
+export interface RuleRef {
+  id: string;
+  title: string;
+  area: string;
+  tier: string;
+  rowId: number;
+}
+
+/** An override on a rule's screen: the rule it names, the projects where that rule stops applying, and its state. */
+export interface RuleOverrideView extends RuleOverride {
+  target: RuleRef | null;
+  projects: string[];
+  state: "active" | "off" | "missing" | "not-overridable";
+}
+
+export interface RuleOverriddenBy {
+  rule: RuleRef;
+  override: boolean;
+  reason: string;
+  setAt: string | null;
+  projects: string[];
+}
+
+/** What a save or a related check sends. `body` is the text under the heading and the tier line. */
+export interface RuleDraft {
+  id: string;
+  title: string;
+  area: string;
+  tier: string;
+  projects?: string[];
+  body: string;
+  overrides?: RuleOverride[];
+}
+
+export type RuleRelation = "overlap" | "conflict" | "needs-override" | "duplicate" | "depends";
+
+export interface RelatedItem extends RuleRef {
+  relation: RuleRelation;
+  reason: string;
+  confidence: number;
+  /** `llm`: the semantic check by the Claude Code CLI; `precheck`: the check that runs without a model. */
+  from: "llm" | "precheck";
+}
+
+export type RelatedState = "ok" | "missing" | "signed-out" | "timeout" | "invalid" | "failed";
+
+export interface RelatedAnswer {
+  done?: boolean;
+  ok?: boolean;
+  message?: string;
+  precheck: RelatedItem[];
+  excluded: string[];
+  sent?: number;
+  /** The check as recorded for `configstore.rules.save`, which needs it for a changed rule. */
+  checkId?: string;
+  llm?: { state: RelatedState; message: string; items: RelatedItem[]; dropped: number; ms?: number };
+}
+
+export interface EffectiveRule extends RuleRef {
+  via?: string;
+  by?: { id: string; title: string; rowId: number; reason: string; setAt: string | null }[];
+}
+
+export interface EffectiveRules extends StoreUnavailable {
+  projects: string[];
+  project?: string;
+  known?: boolean;
+  effective?: EffectiveRule[];
+  overridden?: EffectiveRule[];
+  notes?: { rule: string; target: string; note: string }[];
 }
 
 /** The rules comparison: the store's text from shared-components/rules against the tree's rule files. */

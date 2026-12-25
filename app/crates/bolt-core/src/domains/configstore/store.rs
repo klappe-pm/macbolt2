@@ -275,6 +275,13 @@ pub struct Tally {
 
 /// Writes one row: untouched when its hash is the same, else an insert or update with its revision.
 pub fn upsert(conn: &Connection, row: &Row, source_id: Option<i64>, source_path: Option<&str>, import_id: i64, at: &str, tally: &mut Tally) -> Result<()> {
+    upsert_as(conn, row, source_id, source_path, Some(import_id), "import", None, at, tally)
+}
+
+/// `upsert` for a change made in MacBolt rather than by an import: the revision names `actor` and `reason`
+/// and has no import.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_as(conn: &Connection, row: &Row, source_id: Option<i64>, source_path: Option<&str>, import_id: Option<i64>, actor: &str, reason: Option<&str>, at: &str, tally: &mut Tally) -> Result<()> {
     let k = kind(row.table).ok_or_else(|| anyhow!("no kind table {}", row.table))?;
     let canonical = row.canonical(source_path);
     let sha = sha_hex(canonical.to_string().as_bytes());
@@ -315,7 +322,7 @@ pub fn upsert(conn: &Connection, row: &Row, source_id: Option<i64>, source_path:
             )?;
             let op = if deleted.is_some() { "insert" } else { "update" };
             if deleted.is_some() { tally.added += 1 } else { tally.changed += 1 }
-            revision(conn, import_id, at, &k.table, &row.scope, &row.key, op, before, Some(canonical.to_string()), None)?;
+            revision_by(conn, import_id, actor, at, &k.table, &row.scope, &row.key, op, before, Some(canonical.to_string()), reason)?;
         }
         None => {
             let marks: Vec<String> = (1..=all.len() + 2).map(|i| format!("?{i}")).collect();
@@ -326,7 +333,7 @@ pub fn upsert(conn: &Connection, row: &Row, source_id: Option<i64>, source_path:
                 rusqlite::params_from_iter(values),
             )?;
             tally.added += 1;
-            revision(conn, import_id, at, &k.table, &row.scope, &row.key, "insert", None, Some(canonical.to_string()), None)?;
+            revision_by(conn, import_id, actor, at, &k.table, &row.scope, &row.key, "insert", None, Some(canonical.to_string()), reason)?;
         }
     }
     Ok(())
@@ -376,9 +383,14 @@ pub fn remove_unseen(conn: &Connection, table: &str, seen: &std::collections::Ha
 
 #[allow(clippy::too_many_arguments)]
 fn revision(conn: &Connection, import_id: i64, at: &str, table: &str, scope: &str, key: &str, op: &str, before: Option<String>, after: Option<String>, reason: Option<&str>) -> Result<()> {
+    revision_by(conn, Some(import_id), "import", at, table, scope, key, op, before, after, reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revision_by(conn: &Connection, import_id: Option<i64>, actor: &str, at: &str, table: &str, scope: &str, key: &str, op: &str, before: Option<String>, after: Option<String>, reason: Option<&str>) -> Result<()> {
     conn.execute(
-        "INSERT INTO revisions (at, import_id, actor, table_name, scope, row_key, op, before_json, after_json, reason) VALUES (?1, ?2, 'import', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![at, import_id, table, scope, key, op, before, after, reason],
+        "INSERT INTO revisions (at, import_id, actor, table_name, scope, row_key, op, before_json, after_json, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![at, import_id, actor, table, scope, key, op, before, after, reason],
     )?;
     Ok(())
 }

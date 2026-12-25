@@ -441,3 +441,52 @@ pub fn diff(conn: &Connection, tree_root: &Path, id: &str) -> Result<Map<String,
     out.insert("note".into(), if notes.is_empty() { Value::Null } else { json!(notes.join(" ")) });
     Ok(out)
 }
+
+/// The rule ids saved in MacBolt (a live `rules` row whose `extra_json` holds `edit`), which an import keeps
+/// until shared-components/rules holds them as saved.
+pub fn edited_keys(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut st = conn.prepare("SELECT key FROM rules WHERE deleted_at IS NULL AND extra_json IS NOT NULL AND json_extract(extra_json, '$.edit') IS NOT NULL")?;
+    let keys = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(keys)
+}
+
+/// True when the import's row for an edited rule holds what MacBolt saved (same entry, same text): the edit
+/// has reached shared-components/rules, and the import may take the row over (which clears the mark).
+pub fn import_matches_edit(conn: &Connection, row: &Row) -> Result<bool> {
+    let stored: Option<(Option<String>, Option<String>)> = conn
+        .query_row("SELECT body_sha, value_json FROM rules WHERE scope = ?1 AND key = ?2 AND deleted_at IS NULL", params![row.scope, row.key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((body_sha, value)) = stored else { return Ok(true) };
+    let value: Option<Value> = value.as_deref().and_then(|v| serde_json::from_str(v).ok());
+    let same_body = row.cols.get("body_sha").and_then(|v| v.as_str()) == body_sha.as_deref();
+    Ok(same_body && row.value == value)
+}
+
+/// The byte range of one rule's section in an area file (as `section` cuts it, before trailing blank lines are
+/// dropped): from its `## ` heading to the next heading of level 1 or 2 outside code fences, or the end.
+pub fn section_range(text: &str, anchor: &str) -> Option<(usize, usize)> {
+    let mut start: Option<usize> = None;
+    let mut fence: Option<&str> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+        } else if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+        } else if let Some((level, title)) = heading(line) {
+            if level <= 2 {
+                if let Some(s) = start {
+                    return Some((s, at));
+                }
+                if level == 2 && slug(title) == anchor {
+                    start = Some(at);
+                }
+            }
+        }
+        at += line.len();
+    }
+    start.map(|s| (s, text.len()))
+}

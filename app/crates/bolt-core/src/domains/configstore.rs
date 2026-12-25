@@ -56,10 +56,39 @@
 //! `path` is a rule id and the sides are the tree's rule file and the store's text (`treePath` names the file).
 //!
 //! `import`, `parity` and `diff` answer `{available: false, reason, fix}` when the tree is not on this Mac.
+//!
+//! Editing rules (`rule_edit`, `related`, `export`; docs/config-store.md, "Editing rules"). A global or common
+//! rule applies unless a project rule reaching the same project names it in `overrides` with `override: true`.
+//!
+//! `configstore.rules.save {rule: {id, title, area, tier, projects?, body, overrides?: [{rule, override,
+//! reason}]}, answers?, checkId?, checkSkipped?, reason?, create?, confirm?}` → guarded (destructive when it edits a rule or an override is on); the preview
+//! adds `stopsApplying: [{rule, title, tier, projects}]` and `section`; confirmed, `{done, id, rowId,
+//! stopsApplying}`. Refuses an override on a rule that is not a project rule, a target that is not a global or
+//! common rule of the store, and `override: true` with no rule selected. Writes a revision (actor `macbolt`) and
+//! marks the rule edited, so an import keeps it until shared-components/rules holds it as saved. A save that
+//! changes what the related check reads needs the `checkId` of a check of that draft, every conflict and
+//! needs-override answered override or keep, and, when the CLI could not be asked, `checkSkipped` with a
+//! `reason` (recorded in the revision); see `rule_edit::enforce_check`.
+//!
+//! `configstore.rules.related {rule, confirm?}` → guarded (it sends rule text to the local Claude Code CLI);
+//! the preview already holds `precheck`; confirmed, `{precheck, llm: {state: ok | missing | signed-out |
+//! timeout | invalid | failed, message, items, dropped, ms}, excluded, sent, checkId}`; refuses a rule whose text
+//! looks like it holds a credential before anything is sent; each item `{id, title, area,
+//! tier, rowId, relation: overlap | conflict | needs-override | duplicate | depends, reason, confidence, from:
+//! llm | precheck}`.
+//!
+//! `configstore.rules.export {ids?, confirm?}` → guarded, destructive; preview `{files, branch, path, rules}`;
+//! confirmed, `{done, ok, branch, path, files, commit, tests: {ran, ok, command, output}, pushed: false}`.
+//!
+//! `configstore.rules.effective {project?}` → `{projects}`; with a project, `{project, known, effective:
+//! [{id, title, area, tier, rowId, via}], overridden: [{..., by: [{id, title, rowId, reason, setAt}]}], notes}`.
 
+mod export;
 mod import;
 mod parity;
+mod related;
 mod render;
+mod rule_edit;
 mod rules;
 mod secrets;
 mod store;
@@ -87,6 +116,10 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "configstore.parityLast" => parity_last(),
         "configstore.diff" => diff(args),
         "configstore.ruleTextOwner" => rule_text_owner_cmd(args),
+        "configstore.rules.save" => rule_edit::save(args),
+        "configstore.rules.related" => related::related(args),
+        "configstore.rules.export" => export::export(args),
+        "configstore.rules.effective" => rule_edit::effective(args),
         _ => return None,
     })
 }
@@ -224,6 +257,8 @@ fn import_cmd(args: &Value) -> Result<Value> {
     let applied = import::apply(&mut conn, &plan)?;
     store::fix_modes()?;
     let by_kind: Map<String, Value> = applied.by_kind.iter().map(|(k, t)| (k.clone(), json!(t))).collect();
+    let mut rules_answer = summary["rules"].clone();
+    rules_answer["keptEdits"] = json!(applied.kept_edits);
     Ok(json!({
         "done": true,
         "ok": true,
@@ -241,7 +276,7 @@ fn import_cmd(args: &Value) -> Result<Value> {
         "withheld": withheld,
         "scopes": summary["scopes"],
         "notes": summary["notes"],
-        "rules": summary["rules"],
+        "rules": rules_answer,
     }))
 }
 
@@ -373,6 +408,11 @@ fn item(args: &Value) -> Result<Value> {
     let mut out = json!({ "available": true, "kind": k.table, "item": item, "value": value, "extra": extra, "source": source, "revisions": revs });
     if k.table == "rules" {
         out["rule"] = rules::item_extra(&conn, &row, value.as_ref(), Ctx::find().map(|c| c.root).as_deref());
+        if let Some(key) = row["key"].as_str() {
+            for (k, v) in rule_edit::item_more(&conn, key)? {
+                out["rule"][k] = v;
+            }
+        }
     }
     Ok(out)
 }

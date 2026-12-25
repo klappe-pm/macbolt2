@@ -2,6 +2,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { CodeEditor, DataTable, DiffView, Empty, FieldTable, Go, Mono, Page, Status, Tag, useCall, fmt, type ActionDef, type Column, type Tone } from "@/components/bolt";
 import { FileRef, Gate, Section, dash, show, useFilter, useTabs } from "./shared";
+import { EffectiveSection, RuleManage, RulesToolbar } from "./rules-manager";
 import type {
   ParityClass,
   ParityDifference,
@@ -271,6 +272,7 @@ function RulesSection({ ready }: { ready: boolean }) {
           ))}
         </div>
       ) : null}
+      <RulesToolbar rows={rows} />
       <Gate q={q} what="Reading the rules">
         {() => (
           <DataTable
@@ -434,6 +436,7 @@ export function StoreScreen() {
               <>
                 <ParitySection ready={!!st.exists} />
                 <RulesSection ready={!!st.exists && (st.counts?.rules ?? 0) > 0} />
+                {(st.counts?.rules ?? 0) > 0 ? <EffectiveSection /> : null}
                 <ItemsSection counts={st.counts ?? {}} />
                 {st.unmapped?.length ? (
                   <Section title={`Not imported: ${st.unmapped.reduce((n, u) => n + u.count, 0)} files`} note="tracked files the store does not map">
@@ -500,6 +503,7 @@ export function StoreItemScreen() {
                   <Section title={`Came from: ${d.rule.sources.length} files`} note="the copies the merge read, as rules.json records them">
                     <DataTable rows={d.rule.sources} columns={ruleSourceColumns} rowKey={(s) => `${s.repo}|${s.path}`} id="config.store.rule.sources" empty={{ title: "A new rule", body: "No older copy was merged into it." }} />
                   </Section>
+                  <RuleManage item={d} />
                 </>
               ) : null}
               {d.value !== null && d.value !== undefined ? (

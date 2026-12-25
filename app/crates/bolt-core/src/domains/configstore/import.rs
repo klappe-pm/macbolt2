@@ -858,6 +858,8 @@ pub struct Applied {
     pub import_id: i64,
     pub totals: Tally,
     pub by_kind: BTreeMap<String, Tally>,
+    /// Rules edited in MacBolt and not yet in shared-components/rules, which the import kept as they are.
+    pub kept_edits: usize,
 }
 
 /// Writes the plan in one transaction: sources, blobs, rows (with revisions), deletions, the import record.
@@ -917,7 +919,16 @@ pub fn apply(conn: &mut Connection, plan: &Plan) -> Result<Applied> {
     }
     let mut by_kind: BTreeMap<String, Tally> = BTreeMap::new();
     let mut seen: BTreeMap<&str, HashSet<(String, String)>> = BTreeMap::new();
+    // A rule saved in MacBolt and not yet in shared-components/rules as it is saved stays as it is: the store
+    // owns rule text, and an import must not undo an edit (docs/config-store.md, "Editing rules").
+    let edited = super::rules::edited_keys(&tx)?;
+    let mut kept_edits = 0;
     for row in &plan.rows {
+        if row.table == "rules" && edited.contains(&row.key) && !super::rules::import_matches_edit(&tx, row)? {
+            kept_edits += 1;
+            seen.entry(row.table).or_default().insert((row.scope.clone(), row.key.clone()));
+            continue;
+        }
         let (sid, spath) = match row.source {
             Some(i) => (Some(ids[i]), Some(format!("{}:{}", plan.sources[i].origin, plan.sources[i].path))),
             None => (None, None),
@@ -925,6 +936,13 @@ pub fn apply(conn: &mut Connection, plan: &Plan) -> Result<Applied> {
         let tally = by_kind.entry(row.table.to_string()).or_default();
         store::upsert(&tx, row, sid, spath.as_deref(), import_id, &at, tally)?;
         seen.entry(row.table).or_default().insert((row.scope.clone(), row.key.clone()));
+    }
+    for key in &edited {
+        let mine = seen.entry("rules").or_default();
+        if !mine.contains(&("global".to_string(), key.clone())) {
+            mine.insert(("global".to_string(), key.clone()));
+            kept_edits += 1;
+        }
     }
     if plan.rules_via.is_none() {
         // The rules' own `policies` row (retired.json) stays too.
@@ -957,5 +975,5 @@ pub fn apply(conn: &mut Connection, plan: &Plan) -> Result<Applied> {
         params![store::now(), Value::Object(counts).to_string(), plan.unmapped_json().to_string(), import_id],
     )?;
     tx.commit()?;
-    Ok(Applied { import_id, totals, by_kind })
+    Ok(Applied { import_id, totals, by_kind, kept_edits })
 }
