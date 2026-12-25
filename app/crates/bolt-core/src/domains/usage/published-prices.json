@@ -1,0 +1,324 @@
+[
+ {
+  "provider": {
+   "slug": "anthropic",
+   "last_verified": "2026-12-24",
+   "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+  },
+  "models": [
+   {
+    "model_id": "claude-fable-5-2",
+    "display_name": "Claude Fable 5.2",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 8,
+     "output_per_mtok_usd": 40,
+     "cached_input_per_mtok_usd": 0.2
+    }
+   },
+   {
+    "model_id": "claude-fable-5-1",
+    "display_name": "Claude Fable 5.1",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 10,
+     "output_per_mtok_usd": 50,
+     "cached_input_per_mtok_usd": 0.25
+    }
+   },
+   {
+    "model_id": "claude-fable-5",
+    "display_name": "Claude Fable 5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 10,
+     "output_per_mtok_usd": 50,
+     "cached_input_per_mtok_usd": 1
+    }
+   },
+   {
+    "model_id": "claude-opus-5-6",
+    "display_name": "Claude Opus 5.6",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 4,
+     "output_per_mtok_usd": 20,
+     "cached_input_per_mtok_usd": 0.2
+    }
+   },
+   {
+    "model_id": "claude-opus-5-5",
+    "display_name": "Claude Opus 5.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 4,
+     "output_per_mtok_usd": 20,
+     "cached_input_per_mtok_usd": 0.2
+    }
+   },
+   {
+    "model_id": "claude-opus-5",
+    "display_name": "Claude Opus 5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 5,
+     "output_per_mtok_usd": 25,
+     "cached_input_per_mtok_usd": 0.5
+    }
+   },
+   {
+    "model_id": "claude-opus-4-8",
+    "display_name": "Claude Opus 4.8",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 5,
+     "output_per_mtok_usd": 25,
+     "cached_input_per_mtok_usd": 0.5
+    }
+   },
+   {
+    "model_id": "claude-opus-4-7",
+    "display_name": "Claude Opus 4.7",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 5,
+     "output_per_mtok_usd": 25,
+     "cached_input_per_mtok_usd": 0.5
+    }
+   },
+   {
+    "model_id": "claude-opus-4-6",
+    "display_name": "Claude Opus 4.6",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 5,
+     "output_per_mtok_usd": 25,
+     "cached_input_per_mtok_usd": 0.5
+    }
+   },
+   {
+    "model_id": "claude-opus-4-5",
+    "display_name": "Claude Opus 4.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 5,
+     "output_per_mtok_usd": 25,
+     "cached_input_per_mtok_usd": 0.5
+    }
+   },
+   {
+    "model_id": "claude-sonnet-5-6",
+    "display_name": "Claude Sonnet 5.6",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.1
+    }
+   },
+   {
+    "model_id": "claude-sonnet-5-5",
+    "display_name": "Claude Sonnet 5.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.1
+    }
+   },
+   {
+    "model_id": "claude-sonnet-5",
+    "display_name": "Claude Sonnet 5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.2
+    }
+   },
+   {
+    "model_id": "claude-sonnet-4-6",
+    "display_name": "Claude Sonnet 4.6",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 3,
+     "output_per_mtok_usd": 15,
+     "cached_input_per_mtok_usd": 0.3
+    }
+   },
+   {
+    "model_id": "claude-sonnet-4-5",
+    "display_name": "Claude Sonnet 4.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 3,
+     "output_per_mtok_usd": 15,
+     "cached_input_per_mtok_usd": 0.3
+    }
+   },
+   {
+    "model_id": "claude-haiku-5-5",
+    "display_name": "Claude Haiku 5.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 0.1,
+     "output_per_mtok_usd": 0.5,
+     "cached_input_per_mtok_usd": 0.01,
+     "long_prompt": {
+      "over_tokens": 100000,
+      "input_per_mtok_usd": 0.5,
+      "output_per_mtok_usd": 2.5,
+      "cached_input_per_mtok_usd": 0.05
+     }
+    }
+   },
+   {
+    "model_id": "claude-haiku-4-5",
+    "display_name": "Claude Haiku 4.5",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 1,
+     "output_per_mtok_usd": 5,
+     "cached_input_per_mtok_usd": 0.1
+    }
+   }
+  ]
+ },
+ {
+  "provider": {
+   "slug": "openai",
+   "last_verified": "2026-12-24",
+   "source": "https://developers.openai.com/api/docs/pricing"
+  },
+  "models": [
+   {
+    "model_id": "gpt-6.3-astra",
+    "display_name": "GPT-6.3 Astra",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 8,
+     "output_per_mtok_usd": 40,
+     "cached_input_per_mtok_usd": 0.4,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 16,
+      "output_per_mtok_usd": 60,
+      "cached_input_per_mtok_usd": 0.8
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6.2-astra",
+    "display_name": "GPT-6.2 Astra",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 8,
+     "output_per_mtok_usd": 40,
+     "cached_input_per_mtok_usd": 0.4,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 16,
+      "output_per_mtok_usd": 60,
+      "cached_input_per_mtok_usd": 0.8
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6-astra",
+    "display_name": "GPT-6 Astra",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 10,
+     "output_per_mtok_usd": 50,
+     "cached_input_per_mtok_usd": 1,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 20,
+      "output_per_mtok_usd": 75,
+      "cached_input_per_mtok_usd": 2
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6.2-sol",
+    "display_name": "GPT-6.2 Sol",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.1,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 4,
+      "output_per_mtok_usd": 15,
+      "cached_input_per_mtok_usd": 0.2
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6.1-sol",
+    "display_name": "GPT-6.1 Sol",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.1,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 4,
+      "output_per_mtok_usd": 15,
+      "cached_input_per_mtok_usd": 0.2
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6-sol",
+    "display_name": "GPT-6 Sol",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 2,
+     "output_per_mtok_usd": 10,
+     "cached_input_per_mtok_usd": 0.2,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 4,
+      "output_per_mtok_usd": 15,
+      "cached_input_per_mtok_usd": 0.4
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6.1-terra",
+    "display_name": "GPT-6.1 Terra",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 1,
+     "output_per_mtok_usd": 5,
+     "cached_input_per_mtok_usd": 0.05,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 2,
+      "output_per_mtok_usd": 7.5,
+      "cached_input_per_mtok_usd": 0.1
+     }
+    }
+   },
+   {
+    "model_id": "gpt-6-luna",
+    "display_name": "GPT-6 Luna",
+    "pricing": {
+     "free": false,
+     "input_per_mtok_usd": 0.1,
+     "output_per_mtok_usd": 0.5,
+     "cached_input_per_mtok_usd": 0.01,
+     "long_prompt": {
+      "over_tokens": 272000,
+      "input_per_mtok_usd": 0.2,
+      "output_per_mtok_usd": 0.75,
+      "cached_input_per_mtok_usd": 0.02
+     }
+    }
+   }
+  ]
+ }
+]

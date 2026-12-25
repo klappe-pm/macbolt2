@@ -1,0 +1,32 @@
+[package]
+name = "bolt-core"
+version = "0.1.0"
+edition = "2021"
+description = "MacBolt's logic: reads what is on this Mac and runs confirmed actions. No UI."
+license = "MIT"
+
+[lib]
+name = "bolt_core"
+
+[[bin]]
+name = "boltctl"
+path = "src/bin/boltctl.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
+regex = "1"
+dirs = "6"
+rayon = "1"
+plist = "1"
+toml = "0.8"
+once_cell = "1"
+wait-timeout = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,23 @@
+[package]
+name = "macbolt"
+version = "2.0.0"
+description = "MacBolt: every project, session and service on this Mac, in one window."
+authors = ["Kevin Lappe"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "macbolt_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bolt-core = { path = "../crates/bolt-core" }
+tauri-plugin-window-state = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"

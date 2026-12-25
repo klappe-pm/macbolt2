@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["src-tauri", "crates/bolt-core"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+# Not "abort": one source that fails must not close the app (overview/sources.rs catches it).
+panic = "unwind"
+strip = true
