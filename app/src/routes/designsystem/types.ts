@@ -184,8 +184,35 @@ export interface DayCount {
   [key: string]: string | number;
 }
 
+/** One commit from `git log`. `day` is the author date as `--date=short` writes it, the day the charts count. */
+export interface Commit {
+  hash: string;
+  date: string;
+  day?: string;
+  subject: string;
+}
+
+/** What `ds.commits {day, id? | part?}` answers: the commits behind one bar of a by-day chart. */
+export interface Commits {
+  available: boolean;
+  reason?: string;
+  fix?: string;
+  day?: string;
+  /** What the commits touch: a project's design files, a part, or the design system. */
+  in?: string;
+  cwd?: string;
+  commits: Commit[];
+}
+
 export interface ProjectDetail extends ProjectRow {
   available: boolean;
+  /** When `available` is false: the id asked for, why, and what to do. */
+  id?: string;
+  reason?: string;
+  fix?: string;
+  /** When the record was computed, and whether it came from the five-minute cache. */
+  readAt?: string;
+  cached?: boolean;
   worktree: boolean;
   path: string;
   system: SystemInfo | null;
@@ -258,7 +285,8 @@ export interface PartDetail {
   size: number | null;
   modified: string | null;
   usage: PartUser[];
-  commits: { hash: string; date: string; subject: string }[];
+  /** The last 30 commits to the file. `ds.commits {day, part}` lists one day in full. */
+  commits: Commit[];
   history: DayCount[];
 }
 

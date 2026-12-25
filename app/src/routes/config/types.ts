@@ -59,6 +59,75 @@ export interface Inventory extends Unavailable {
   pending: number;
 }
 
+/** Where a hook stands between the source and this Mac. */
+export type HookDeployment = "declared-deployed" | "declared-not-deployed" | "deployed-not-declared" | "declared-foreign" | "not-registered";
+
+/** A documented path a hook writes, and the page or script that says so. */
+export interface HookWrite {
+  path: string;
+  from: string | null;
+}
+
+/** A hook row: an option with what hooks.json, this Mac and the current project say about it. */
+export interface Hook extends Option {
+  /** The event in words: "Pre tool use". */
+  event: string;
+  /** The event as the runtime names it: PreToolUse. Null when hooks.json does not register it. */
+  eventName: string | null;
+  /** Every event a foreign hook is registered for. */
+  events?: string[];
+  matcher: string;
+  timeoutSeconds: number | null;
+  registeredInSource: boolean;
+  registeredHere: boolean;
+  /** Scope ids of control-plane projects whose own settings register it. */
+  registeredInProjects: string[];
+  /** Set when the table was read with a current project. */
+  registeredInProject?: boolean;
+  /** Null for a command outside the source, whose program is not looked for. */
+  scriptDeployed: boolean | null;
+  inMatrix: boolean;
+  deployment: HookDeployment;
+  deploymentLabel: string;
+  /** From the Blocks column of docs/hooks/README.md; null when the hook is not in that table. */
+  blocks: boolean | null;
+  blocksNote: string;
+  /** Its page under docs/hooks, relative to the source root. */
+  doc: string | null;
+  writes: HookWrite[];
+  writesCount: number;
+  /** False when neither a page nor a readable script could say what it writes. */
+  writesKnown: boolean;
+  /**
+   * The beads worker profile (decision record 048): true when the script steps aside in a session with
+   * BEADS_WORKER set in a linked worktree, false when it runs in every session, null when no script was read.
+   */
+  workerSkip?: boolean | null;
+  /** The script and line of that check: "hooks/daily-drift-session-end.sh:15". */
+  workerSkipAt?: string | null;
+  /** For a hook only a project registers: the project and where to go. */
+  project?: string;
+  projectName?: string;
+  settingsFile?: string;
+  to?: string;
+  foreignName?: string;
+  wanted?: boolean;
+}
+
+export interface HooksInventory extends Inventory {
+  options: Hook[];
+  /** The current project's own settings files, when the table was read with one. */
+  project: {
+    project: string;
+    projectName: string | null;
+    files: { file: string; path: string; found: boolean; hooks: number }[];
+    hooks: number;
+    /** The folder is not a project MacBolt knows, so its files were not read. */
+    unknown?: boolean;
+  } | null;
+  deployment: Partial<Record<HookDeployment, number>> | null;
+}
+
 export interface PermissionRule {
   id: string;
   rule: string;
@@ -117,6 +186,9 @@ export interface Model {
   lastVerified: string;
   description: string;
   usedBy: string;
+  usedByAgents: string[];
+  /** Names in models/index.json that point at this model. */
+  aliases: string[];
   source: string;
   sourceRel: string;
   changed: string | null;
@@ -128,6 +200,7 @@ export interface Models extends Unavailable {
   source: string;
   options: Model[];
   aliases: number;
+  aliasList: { alias: string; models: string[] }[];
 }
 
 export interface History {
@@ -146,6 +219,10 @@ export interface EditBlock {
   editable: boolean;
   reason: string | null;
   language: "markdown" | "json" | "text";
+  /** SHA-256 of the file as it was read. A save sends it back; the core refuses when the file changed since. */
+  etag?: string | null;
+  lines?: number | null;
+  modified?: string | null;
 }
 
 export interface DiffBlock {
@@ -193,6 +270,11 @@ export interface Detail extends Unavailable {
   sourceRel: string | null;
   suggested?: Suggested;
   on?: Record<string, boolean>;
+  /** On a hook's record: where it stands between the source and this Mac. */
+  deployment?: HookDeployment;
+  deploymentLabel?: string;
+  /** On a model's record: each agent definition whose frontmatter names it, with its file in the source. */
+  usedByAgents?: { name: string; rel: string }[];
 }
 
 export interface AgentFile {
@@ -266,6 +348,8 @@ export interface SyncPreview extends Unavailable {
   notes: string[];
   collisions: number;
   collisionLines: string[];
+  /** True when `collisionLines` is not every collision: capped, or some lines could not be shown. */
+  collisionLinesTruncated?: boolean;
   omittedActions: number;
   fingerprint: string;
   command: string;
@@ -284,6 +368,8 @@ export interface Resolution {
   label: string;
   destructive: boolean;
   explains: string;
+  /** Why the full sync this step runs is refused now (a held lock, or the last preview refused it). */
+  refused?: string | null;
 }
 
 export interface DriftItem {
@@ -317,8 +403,10 @@ export interface DriftList extends Unavailable {
   items: DriftItem[];
   counts: { total: number; drifted: number; missing: number; unmanaged: number };
   summary: { id: string; kind: string; kindLabel: string; state: State; count: number }[];
-  byScope: { scope: string; scopeName: string; drifted: number; missing: number; unmanaged: number; total: number }[];
+  byScope: { scope: string; scopeName: string; project?: string | null; drifted: number; missing: number; unmanaged: number; total: number }[];
   engineAvailable: boolean;
+  /** Where MacBolt remembers when it first saw each item. */
+  firstSeenFile?: string;
 }
 
 export interface DriftDetail extends DriftItem, Unavailable {
@@ -326,7 +414,22 @@ export interface DriftDetail extends DriftItem, Unavailable {
   right: string | null;
   language: "markdown" | "json" | "text";
   note: string | null;
-  files: { path: string; state: State; size: number | null }[];
+  /** `rel` is the file's path in the source; `loaded` the copy on this Mac for a file the source does not have. */
+  files: { path: string; state: State; size: number | null; rel?: string | null; loaded?: string | null }[];
   history: History;
   optionTo: string | null;
+  firstSeenFile?: string;
+  /** Whether the sync engine is on this Mac, so taking the source can be offered. */
+  engineAvailable?: boolean;
+  /** Set (with `available: false`) when the item is no longer drifting: settled here or elsewhere. */
+  settled?: boolean;
+}
+
+/** What `config.syncRun` says after it ran. */
+export interface SyncRun {
+  done?: boolean;
+  ok?: boolean;
+  message?: string;
+  dryRun?: boolean;
+  verification?: { state: string; reason: string; verified: number | null; drift: number | null; skipped: number | null };
 }

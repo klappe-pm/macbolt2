@@ -150,33 +150,63 @@ pub fn dedupe(rows: Vec<Commit>) -> Vec<Commit> {
     out
 }
 
-fn log_of(repo: &Path, since: &str, me: &Me) -> Vec<Commit> {
+/// One repository's commits, or why `git log` could not read them.
+fn log_of(repo: &Path, since: &str, me: &Me) -> Result<Vec<Commit>, String> {
     let dir = repo.to_string_lossy().to_string();
     let name = repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| dir.clone());
     let since_arg = format!("--since={since}");
     let args = ["-C", &dir, "log", "--exclude=refs/stash", "--exclude=refs/notes/*", "--exclude=refs/dolt/*", "--all", "--no-color", &since_arg, "--date=iso-strict", FORMAT, "--shortstat", "-n", "2000"];
     match util::run("git", &args, None, 10) {
-        Ok(o) if o.ok => parse_log(&o.stdout, &dir, &name, me),
-        _ => Vec::new(),
+        Ok(o) if o.ok => Ok(parse_log(&o.stdout, &dir, &name, me)),
+        Ok(o) => Err(o.stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git log failed").to_string()),
+        Err(e) => Err(format!("{e:#}")),
     }
 }
 
+/// Puts every repository's answer together. When `git log` failed in every repository there is no answer:
+/// zero commits would pass for a quiet month, so it is an error and the last good answer stays in use.
+/// When only some failed, the answer names them (`failed`, `unread`) so the screens can say they count too few.
+pub fn gather(per_repo: Vec<(String, Result<Vec<Commit>, String>)>, days: i64) -> Result<Value, String> {
+    let read = per_repo.len();
+    let mut commits = Vec::new();
+    let mut unread: Vec<Value> = Vec::new();
+    let mut first_problem = String::new();
+    for (repo, answer) in per_repo {
+        match answer {
+            Ok(rows) => commits.extend(rows),
+            Err(problem) => {
+                if first_problem.is_empty() {
+                    first_problem = problem.clone();
+                }
+                unread.push(json!({ "project": repo, "problem": problem }));
+            }
+        }
+    }
+    if read > 0 && unread.len() == read {
+        let missing = first_problem.contains("xcrun") || first_problem.contains("developer path") || first_problem.to_lowercase().contains("no such file");
+        return Err(if missing {
+            format!("git could not run ({first_problem}). To fix it: xcode-select --install")
+        } else {
+            format!("git log failed in every project ({first_problem})")
+        });
+    }
+    let mut all = dedupe(commits);
+    all.truncate(8000);
+    let failed = unread.len();
+    unread.truncate(20);
+    Ok(json!({ "commits": all, "days": days, "repos": read, "failed": failed, "unread": unread, "command": "git log --all --since=<date> --shortstat" }))
+}
+
 /// Every commit of the last `days` days on any branch of any project, newest first.
-pub fn collect(days: i64) -> Vec<Commit> {
+pub fn collect_value(days: i64) -> Result<Value, String> {
     let me = Me::real();
     let since = (Local::now() - Duration::days(days)).format("%Y-%m-%dT00:00:00").to_string();
     let mut repos = util::find_repos();
     // `--all` also reads what every linked worktree has checked out, so the main checkout answers for them.
     let all: HashSet<PathBuf> = repos.iter().cloned().collect();
     repos.retain(|r| main_checkout(r).map(|m| !all.contains(&m)).unwrap_or(true));
-    let per_repo: Vec<Vec<Commit>> = repos.par_iter().map(|r| log_of(r, &since, &me)).collect();
-    let mut all = dedupe(per_repo.into_iter().flatten().collect());
-    all.truncate(8000);
-    all
-}
-
-pub fn collect_value(days: i64) -> Value {
-    json!({ "commits": collect(days), "days": days, "command": "git log --all --since=<date> --shortstat" })
+    let per_repo: Vec<(String, Result<Vec<Commit>, String>)> = repos.par_iter().map(|r| (r.to_string_lossy().to_string(), log_of(r, &since, &me))).collect();
+    gather(per_repo, days)
 }
 
 /// Reads the commits back out of the remembered source.
@@ -248,6 +278,23 @@ mod tests {
         assert_eq!(by("Someone", "ada@example.com", "", &me()), "You");
         assert_eq!(by("Ada Lovelace", "x@y", "Codex <codex@openai.com>", &me()), "Codex");
         assert_eq!(by("Bob", "bob@example.com", "", &Me::default()), "Bob");
+    }
+
+    #[test]
+    fn a_git_log_that_failed_everywhere_is_no_answer() {
+        let ok = || Ok(parse_log(SAMPLE, "/p/calc", "calc", &me()));
+        // Every repository failed: not "no commits", an error, so it is not remembered as fresh.
+        let all_failed = gather(vec![("/p/a".into(), Err("git did not finish within 10 seconds".into())), ("/p/b".into(), Err("fatal: bad object".into()))], 30);
+        assert!(all_failed.unwrap_err().contains("every project"));
+        let no_tools = gather(vec![("/p/a".into(), Err("xcrun: error: invalid active developer path".into()))], 30);
+        assert!(no_tools.unwrap_err().contains("xcode-select --install"));
+        // Some failed: the commits that were read, and which were not.
+        let some = gather(vec![("/p/calc".into(), ok()), ("/p/b".into(), Err("git did not finish within 10 seconds".into()))], 30).unwrap();
+        assert_eq!((from_value(&some).len(), some["repos"].as_u64(), some["failed"].as_u64()), (3, Some(2), Some(1)));
+        assert_eq!(some["unread"][0]["project"], "/p/b");
+        // None failed, or nothing to read: a plain answer.
+        assert_eq!(gather(vec![("/p/calc".into(), ok())], 30).unwrap()["failed"], 0);
+        assert_eq!(gather(vec![], 30).unwrap()["commits"], json!([]));
     }
 
     #[test]

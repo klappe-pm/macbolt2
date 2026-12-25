@@ -322,29 +322,6 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// What a project still has open, in a few words.
-    fn left_open(&self, project: &str) -> String {
-        let repo = self.repos.get(project).copied().unwrap_or(&Value::Null);
-        let mut parts = Vec::new();
-        if let Some(l) = self.sessions.get(project) {
-            if l.iter().any(|s| st(s, "status") == "waiting") {
-                parts.push("a session waits for an answer".to_string());
-            }
-        }
-        if num(repo, "conflicts") > 0 {
-            parts.push(plural(num(repo, "conflicts"), "conflict"));
-        }
-        if num(repo, "changed") > 0 {
-            parts.push(format!("{} uncommitted", num(repo, "changed")));
-        }
-        if num(repo, "ahead") > 0 {
-            parts.push(format!("{} unpushed", num(repo, "ahead")));
-        }
-        if let Some(p) = self.pull_of(project) {
-            parts.push(format!("#{} open, checks: {}", num(p, "number"), checks_text(&p["checks"]).to_lowercase()));
-        }
-        parts.join(" · ")
-    }
 }
 
 pub fn checks_text(c: &Value) -> String {
@@ -531,6 +508,14 @@ fn pull_events(src: &Sources) -> Vec<(String, &'static str, &Value)> {
     out
 }
 
+/// A slash command on its own ("/clear", "/model"): the same rule as the prompt history screen, which hides
+/// them unless asked, so a count that links there counts what it lists.
+fn bare_command(p: &Value) -> bool {
+    static BARE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^/[A-Za-z0-9_:-]+$").unwrap());
+    let full = if st(p, "full").is_empty() { st(p, "text") } else { st(p, "full") };
+    BARE.is_match(full.trim())
+}
+
 fn hour_of(iso: &str) -> Option<usize> {
     when(iso).map(|d| d.hour() as usize)
 }
@@ -540,7 +525,8 @@ struct DayStats<'a> {
     commits: Vec<&'a Commit>,
     sessions: Vec<&'a Value>,
     prompts: i64,
-    first_prompt: Option<(&'a str, &'a str)>,
+    /// Time, text and id of the first prompt that said something.
+    first_prompt: Option<(&'a str, &'a str, &'a str)>,
     opened: Vec<&'a Value>,
     merged: Vec<&'a Value>,
     name: String,
@@ -562,6 +548,7 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         }
     };
 
+    let day_text = day.format("%Y-%m-%d").to_string();
     let mut commit_list = Vec::new();
     for c in commits.iter().filter(|c| on_day(&c.at)) {
         if let Some(h) = hour_of(&c.at) {
@@ -572,17 +559,15 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         d.times.push(stamp(&c.at));
         add_by(d, &c.by);
         d.commits.push(c);
-        commit_list.push(json!({
-            "id": c.sha, "short": c.short, "at": c.at, "subject": c.subject, "by": c.by, "merge": c.merge, "files": c.files,
-            "additions": c.additions, "deletions": c.deletions, "project": c.project, "projectName": ctx.name_of_owned(&c.project, &c.project_name),
-            "to": format!("/repos/{}", enc(&c.project)),
-        }));
+        commit_list.push(commit_row(ctx, c));
     }
 
     // Prompts typed that day say which sessions were worked in, and give each its first words.
     let mut prompts_by_session: HashMap<&str, (i64, &str, &str)> = HashMap::new();
     for p in src.list("prompts", "prompts").iter().filter(|p| on_day(st(p, "time"))) {
-        if let Some(h) = hour_of(st(p, "time")) {
+        // A bare command ("/clear") is counted nowhere: the prompt history the counts lead to hides them.
+        let counted = !bare_command(p);
+        if let (true, Some(h)) = (counted, hour_of(st(p, "time"))) {
             hours[h][2] += 1;
         }
         let project = ctx.fold(st(p, "project"));
@@ -590,14 +575,18 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         let says = !st(p, "text").trim_start().starts_with('/');
         if !project.is_empty() {
             let d = per.entry(project.to_string()).or_default();
-            d.prompts += 1;
+            if counted {
+                d.prompts += 1;
+            }
             d.times.push(stamp(st(p, "time")));
-            if says && d.first_prompt.map(|(t, _)| st(p, "time") < t).unwrap_or(true) {
-                d.first_prompt = Some((st(p, "time"), st(p, "text")));
+            if says && d.first_prompt.map(|(t, _, _)| st(p, "time") < t).unwrap_or(true) {
+                d.first_prompt = Some((st(p, "time"), st(p, "text"), st(p, "id")));
             }
         }
         let e = prompts_by_session.entry(st(p, "sessionId")).or_insert((0, "", ""));
-        e.0 += 1;
+        if counted {
+            e.0 += 1;
+        }
         if says && (e.1.is_empty() || st(p, "time") < e.1) {
             e.1 = st(p, "time");
             e.2 = st(p, "text");
@@ -665,7 +654,7 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
     pull_list.sort_by_key(|p| std::cmp::Reverse(stamp(st(p, "at"))));
 
     // Without GitHub's answer the numbers are unknown, not zero.
-    let pulls_read = src.has("prHistory");
+    let pulls_read = src.answered("prHistory");
     let mut totals = [0i64; 8]; // commits, sessions, prompts, opened, merged, files, additions, deletions
     let mut projects = Vec::new();
     for (key, d) in &per {
@@ -674,12 +663,14 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         let files: i64 = d.commits.iter().map(|c| c.files).sum();
         let additions: i64 = d.commits.iter().map(|c| c.additions).sum();
         let deletions: i64 = d.commits.iter().map(|c| c.deletions).sum();
-        let did = match (d.first_prompt, d.commits.first(), d.sessions.first(), d.merged.first().or(d.opened.first())) {
-            (Some((_, text)), _, _, _) => prompt_words(text, 140),
-            (None, Some(c), _, _) => clip(&c.subject, 140),
-            (None, None, Some(s), _) => clip(st(s, "title"), 140),
-            (None, None, None, Some(p)) => clip(st(p, "title"), 140),
-            _ => String::new(),
+        // What was done first that day, and the record behind it. A commit has no screen of its own, so it
+        // leads to that day's commits of the project.
+        let (did, did_to, did_kind) = match (d.first_prompt, d.commits.first(), d.sessions.first(), d.merged.first().or(d.opened.first())) {
+            (Some((_, text, id)), _, _, _) => (prompt_words(text, 140), format!("/prompts/{}", enc(id)), "Prompt"),
+            (None, Some(c), _, _) => (clip(&c.subject, 140), format!("/yesterday?day={day_text}&part=commits&project={}", enc(key)), "Commit"),
+            (None, None, Some(s), _) => (clip(st(s, "title"), 140), format!("/sessions/{}", enc(st(s, "id"))), "Session"),
+            (None, None, None, Some(p)) => (clip(st(p, "title"), 140), pull_to(p), "Pull request"),
+            _ => (String::new(), String::new(), ""),
         };
         let m = row.as_object_mut().unwrap();
         if !on_mac {
@@ -694,7 +685,6 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         } else if st(&Value::Object(m.clone()), "projectName").is_empty() && !d.name.is_empty() {
             m.insert("projectName".into(), json!(d.name));
         }
-        let left = if on_mac { ctx.left_open(key) } else { String::new() };
         m.insert("commits".into(), json!(d.commits.len()));
         m.insert("sessions".into(), json!(d.sessions.len()));
         m.insert("prompts".into(), json!(d.prompts));
@@ -705,9 +695,10 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         m.insert("deletions".into(), json!(deletions));
         m.insert("first".into(), d.times.iter().min().and_then(|t| Local.timestamp_opt(*t, 0).single()).map(|t| json!(t.to_rfc3339())).unwrap_or(Value::Null));
         m.insert("last".into(), d.times.iter().max().and_then(|t| Local.timestamp_opt(*t, 0).single()).map(|t| json!(t.to_rfc3339())).unwrap_or(Value::Null));
-        m.insert("doneBy".into(), opt(&d.by.join(", ")));
+        m.insert("doneBy".into(), json!(d.by));
         m.insert("didThen".into(), opt(&did));
-        m.insert("leftOpen".into(), opt(&left));
+        m.insert("didThenTo".into(), opt(&did_to));
+        m.insert("didThenKind".into(), opt(did_kind));
         // The same facts one by one, for a table with one value per cell.
         let none = Value::Null;
         let repo = if on_mac { ctx.repos.get(key.as_str()).copied().unwrap_or(&none) } else { &none };
@@ -728,7 +719,7 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
     projects.sort_by_key(|r| std::cmp::Reverse(when(st(r, "last")).map(|d| d.timestamp()).unwrap_or(0)));
 
     let by_hour: Vec<Value> = hours.iter().enumerate().map(|(h, n)| json!({ "hour": format!("{h:02}"), "commits": n[0], "sessions": n[1], "prompts": n[2], "pulls": n[3] })).collect();
-    let day_text = day.format("%Y-%m-%d").to_string();
+    let sessions_listed = session_list.len();
     let oldest = today - Duration::days(super::sources::WINDOW_DAYS - 1);
     json!({
         "day": day_text,
@@ -742,12 +733,14 @@ pub fn day_view(ctx: &Ctx, commits: &[Commit], day: NaiveDate) -> Value {
         "pulls": pull_list,
         "byHour": by_hour,
         "totals": {
-            "projects": per.len(), "commits": totals[0], "sessions": totals[1], "prompts": hours.iter().map(|h| h[2]).sum::<i64>(),
+            // Every session listed, with a project or not, so the count matches the list it opens.
+            "projects": per.len(), "commits": totals[0], "sessions": sessions_listed, "prompts": hours.iter().map(|h| h[2]).sum::<i64>(),
             "opened": if pulls_read { json!(totals[3]) } else { Value::Null }, "merged": if pulls_read { json!(totals[4]) } else { Value::Null }, "filesChanged": totals[5], "additions": totals[6], "deletions": totals[7],
         },
+        // The same names the notes and `reads` rows use, so one number traces to one command.
         "reads": {
-            "commits": "git log --all --shortstat in every project",
-            "sessions": "sessions.list", "prompts": "prompts.list", "pulls": "gh api graphql: your pull requests changed in the last 30 days",
+            "commits": super::sources::command_of("commits"), "sessions": super::sources::command_of("sessions"),
+            "prompts": super::sources::command_of("prompts"), "pulls": super::sources::command_of("prHistory"),
         },
     })
 }
@@ -767,30 +760,53 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// The few facts beside Today's chart. Each one leads to the screen that holds the detail.
+/// One commit as a table row. It leads to its repository: MacBolt has no screen for one commit.
+pub fn commit_row(ctx: &Ctx, c: &Commit) -> Value {
+    json!({
+        "id": c.sha, "short": c.short, "at": c.at, "subject": c.subject, "by": c.by, "merge": c.merge, "files": c.files,
+        "additions": c.additions, "deletions": c.deletions, "project": c.project, "projectName": ctx.name_of_owned(&c.project, &c.project_name),
+        "to": format!("/repos/{}", enc(&c.project)),
+    })
+}
+
+/// Every commit of the last `days` days (today counted as one), newest first: the rows behind the
+/// commit counts, for panels.
+pub fn commits_since(ctx: &Ctx, commits: &[Commit], days: i64) -> Vec<Value> {
+    let first = ctx.now.date_naive() - Duration::days(days - 1);
+    commits.iter().filter(|c| local_day(&c.at).map(|d| d >= first).unwrap_or(false)).map(|c| commit_row(ctx, c)).collect()
+}
+
+/// The few facts beside Today's chart. Each one leads to the screen that holds the detail and names
+/// the command it was counted from.
 pub fn facts(src: &Sources, view: &Value) -> Vec<Value> {
     let t = &view["totals"];
+    let reads = &view["reads"];
     let day = st(view, "day");
     let list = |kind: &str| format!("/activity?days=30&day={day}&kind={}", enc(kind));
+    let fact = |field: &str, value: Value, to: String, source: &str| json!({ "field": field, "value": value, "to": to, "source": source });
     let mut out = vec![
-        json!({ "field": "Commits", "value": num(t, "commits"), "to": list("Commit") }),
-        json!({ "field": "Files changed", "value": num(t, "filesChanged"), "to": list("Commit") }),
-        json!({ "field": "Lines added", "value": num(t, "additions"), "to": list("Commit") }),
-        json!({ "field": "Lines removed", "value": num(t, "deletions"), "to": list("Commit") }),
-        json!({ "field": "Sessions worked in", "value": num(t, "sessions"), "to": format!("/yesterday?day={day}") }),
-        json!({ "field": "Prompts typed", "value": num(t, "prompts"), "to": "/prompts" }),
+        fact("Commits", json!(num(t, "commits")), list("Commit"), st(reads, "commits")),
+        fact("Files changed", json!(num(t, "filesChanged")), list("Commit"), st(reads, "commits")),
+        fact("Lines added", json!(num(t, "additions")), list("Commit"), st(reads, "commits")),
+        fact("Lines removed", json!(num(t, "deletions")), list("Commit"), st(reads, "commits")),
+        fact("Sessions worked in", json!(num(t, "sessions")), format!("/yesterday?day={day}&part=sessions"), st(reads, "sessions")),
+        fact("Prompts typed", json!(num(t, "prompts")), format!("/prompts?day={day}"), st(reads, "prompts")),
     ];
     if t["opened"].is_number() {
-        out.push(json!({ "field": "Pull requests opened", "value": num(t, "opened"), "to": list("Pull request") }));
-        out.push(json!({ "field": "Pull requests merged", "value": num(t, "merged"), "to": list("Pull request") }));
+        out.push(fact("Pull requests opened", json!(num(t, "opened")), list("Pull request"), st(reads, "pulls")));
+        out.push(fact("Pull requests merged", json!(num(t, "merged")), list("Pull request"), st(reads, "pulls")));
     }
     let usage = src.get("usageToday");
     if flag(view, "isToday") && usage.get("totals").is_some() && usage.get("available").and_then(|a| a.as_bool()).unwrap_or(true) {
         let u = &usage["totals"];
         let to = format!("/usage/days/{day}");
-        out.push(json!({ "field": "Tokens used", "value": u.get("tokens").cloned().unwrap_or(Value::Null), "format": "count", "to": to }));
+        let mut tokens = fact("Tokens used", u.get("tokens").cloned().unwrap_or(Value::Null), to.clone(), "usage.day");
+        tokens["format"] = json!("count");
+        out.push(tokens);
         if let Some(cost) = u.get("cost").filter(|c| c.is_number()) {
-            out.push(json!({ "field": "Estimated cost", "value": cost, "format": "money", "to": to }));
+            let mut row = fact("Estimated cost", cost.clone(), to, "usage.day");
+            row["format"] = json!("money");
+            out.push(row);
         }
     }
     out
@@ -813,13 +829,21 @@ pub fn parse_day(text: &str, now: DateTime<Local>) -> anyhow::Result<NaiveDate> 
     Ok(day)
 }
 
-/// One timeline row. `at` is a full time, or only a date for things that are counted per day.
+/// One timeline row. `at` is a full time, or only a date for things that are counted per day. `facts`
+/// is an object of the row's own fields (sha and size for a commit, turns and model for a session...),
+/// each its own column on the page.
 #[allow(clippy::too_many_arguments)]
-fn event(id: String, at: &str, kind: &str, what: String, project: &str, project_name: &str, by: &str, detail: String, to: String) -> Value {
-    json!({
+fn event(id: String, at: &str, kind: &str, what: String, project: &str, project_name: &str, by: &str, facts: Value, to: String) -> Value {
+    let mut row = json!({
         "id": id, "at": at, "kind": kind, "what": what, "project": opt(project), "projectName": opt(project_name),
-        "by": opt(by), "detail": opt(&detail), "to": to,
-    })
+        "by": opt(by), "to": to,
+    });
+    if let (Some(m), Some(extra)) = (row.as_object_mut(), facts.as_object()) {
+        for (k, v) in extra {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    row
 }
 
 /// Space openings, command runs and job log days, as timeline rows. `spaces` are `spaces.get` answers,
@@ -831,8 +855,6 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
         let id = if st(space, "id").is_empty() { st(s, "id") } else { st(space, "id") };
         let project = rows(space, "projects").first().and_then(|p| p.as_str()).unwrap_or("");
         for h in rows(s, "history") {
-            let failed = num(h, "failed");
-            let detail = format!("{}{}", plural(num(h, "steps"), "step"), if failed > 0 { format!(", {failed} did not start") } else { String::new() });
             out.push(event(
                 format!("space:{id}:{}", st(h, "at")),
                 st(h, "at"),
@@ -841,7 +863,7 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
                 project,
                 if project.is_empty() { "" } else { folder_name(project) },
                 "You",
-                detail,
+                json!({ "steps": num(h, "steps"), "failed": num(h, "failed") }),
                 format!("/spaces/{}", enc(id)),
             ));
         }
@@ -857,7 +879,7 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
                 st(h, "project"),
                 st(h, "projectName"),
                 "You",
-                clip(if st(h, "text").is_empty() { st(c, "command") } else { st(h, "text") }, 140),
+                json!({ "command": clip(if st(h, "text").is_empty() { st(c, "command") } else { st(h, "text") }, 140) }),
                 format!("/commands/{}", enc(id)),
             ));
         }
@@ -876,7 +898,7 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
                     st(job, "project"),
                     st(job, "projectName"),
                     "launchd",
-                    format!("{} in its log", plural(num(d, "lines"), "line")),
+                    json!({ "lines": num(d, "lines") }),
                     to.clone(),
                 ));
             }
@@ -884,7 +906,7 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
         if flag(job, "failed") {
             let at = rows(j, "logs").iter().filter_map(|l| l["log"].get("modified").and_then(|m| m.as_str())).max().unwrap_or("");
             if !at.is_empty() {
-                out.push(event(format!("job-failed:{id}"), at, "Job", format!("{} failed", st(job, "label")), st(job, "project"), st(job, "projectName"), "launchd", st(job, "lastExitText").to_string(), to));
+                out.push(event(format!("job-failed:{id}"), at, "Job", format!("{} failed", st(job, "label")), st(job, "project"), st(job, "projectName"), "launchd", json!({ "exit": opt(st(job, "lastExitText")) }), to));
             }
         }
     }
@@ -892,7 +914,7 @@ pub fn history_rows(spaces: &[Value], commands: &[Value], jobs: &[Value]) -> Vec
 }
 
 /// When a row happened, for ordering: a date without a time sorts as the start of that day.
-fn instant(at: &str) -> i64 {
+pub(super) fn instant(at: &str) -> i64 {
     if let Some(d) = when(at) {
         return d.timestamp();
     }
@@ -908,17 +930,24 @@ fn day_of(at: &str) -> Option<NaiveDate> {
     local_day(at).or_else(|| NaiveDate::parse_from_str(at.get(..10)?, "%Y-%m-%d").ok())
 }
 
+/// The days the timeline reads: the range asked for, widened to hold a picked day, since rows before the
+/// range are left out and the day would read as empty. Never more than the overview reads.
+pub fn range_for(days: i64, day: Option<&str>, today: NaiveDate) -> i64 {
+    let need = day.and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).map(|d| (today - d).num_days() + 1).unwrap_or(0);
+    days.max(need).clamp(1, super::sources::WINDOW_DAYS)
+}
+
 const KINDS: [(&str, &str); 6] = [("Commit", "commits"), ("Session", "sessions"), ("Pull request", "pulls"), ("Space", "spaces"), ("Command", "commands"), ("Job", "jobs")];
 
 /// One timeline of the last `days` days, newest first, with counts per day and kind for the chart.
-/// `day` and `kind` narrow the listed rows, never the chart, so a picked day is always listed in full.
-pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day: Option<&str>, kind: Option<&str>) -> Value {
+/// `day`, `hour` and `kind` narrow the listed rows, never the chart, so a picked day is always listed in
+/// full. An `hour` lists only rows with a time of day in it; rows known by their day alone stay out.
+pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day: Option<&str>, hour: Option<u32>, kind: Option<&str>) -> Value {
     let src = ctx.src;
     let today = ctx.now.date_naive();
     let first = today - Duration::days(days - 1);
     let mut all: Vec<Value> = Vec::new();
     for c in commits {
-        let size = if c.files > 0 { format!(" · {} +{} -{}", plural(c.files, "file"), c.additions, c.deletions) } else { String::new() };
         all.push(event(
             format!("commit:{}", c.sha),
             &c.at,
@@ -927,12 +956,11 @@ pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day
             &c.project,
             &ctx.name_of_owned(&c.project, &c.project_name),
             &c.by,
-            format!("{}{}{size}", c.short, if c.merge { " · merge" } else { "" }),
+            json!({ "short": c.short, "merge": c.merge, "files": c.files, "additions": c.additions, "deletions": c.deletions }),
             format!("/repos/{}", enc(&c.project)),
         ));
     }
     for s in src.list("sessions", "sessions") {
-        let model = st(s, "model");
         all.push(event(
             format!("session:{}", st(s, "id")),
             st(s, "started"),
@@ -941,7 +969,7 @@ pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day
             st(s, "project"),
             st(s, "projectName"),
             st(s, "runtime"),
-            format!("{}{}", plural(num(s, "turns"), "turn"), if model.is_empty() { String::new() } else { format!(" · {model}") }),
+            json!({ "turns": num(s, "turns"), "model": opt(st(s, "model")) }),
             format!("/sessions/{}", enc(st(s, "id"))),
         ));
     }
@@ -955,7 +983,7 @@ pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day
             &project,
             &name,
             "You",
-            format!("{} into {}", st(p, "branch"), st(p, "base")),
+            json!({ "branch": opt(st(p, "branch")), "base": opt(st(p, "base")) }),
             pull_to(p),
         ));
     }
@@ -976,6 +1004,11 @@ pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day
         let date = date.format("%Y-%m-%d").to_string();
         if day.map(|d| d != date).unwrap_or(false) {
             continue;
+        }
+        if let Some(h) = hour {
+            if when(st(&row, "at")).map(|t| t.hour() != h).unwrap_or(true) {
+                continue;
+            }
         }
         kind_counts[k] += 1;
         if kind.map(|want| want != KINDS[k].0).unwrap_or(false) {
@@ -1004,6 +1037,9 @@ pub fn activity(ctx: &Ctx, commits: &[Commit], extra: Vec<Value>, days: i64, day
         "days": days,
         "from": first.format("%Y-%m-%d").to_string(),
         "to": today.format("%Y-%m-%d").to_string(),
+        "day": day,
+        "hour": hour,
+        "kind": kind,
         "events": events,
         "total": total,
         "truncated": total > TIMELINE_CAP,
@@ -1241,12 +1277,15 @@ mod tests {
         assert_eq!((site["commits"].as_i64(), site["sessions"].as_i64(), site["prompts"].as_i64()), (Some(2), Some(1), Some(2)));
         assert_eq!((site["filesChanged"].as_i64(), site["additions"].as_i64(), site["deletions"].as_i64()), (Some(4), Some(20), Some(6)));
         assert_eq!(site["didThen"], "Rework the header so it fits on a phone");
-        assert_eq!(site["doneBy"], "Grace Hopper, You, Codex");
-        assert_eq!(site["leftOpen"], "3 uncommitted");
+        assert_eq!((site["didThenTo"].as_str(), site["didThenKind"].as_str()), (Some("/prompts/p1"), Some("Prompt")));
+        assert_eq!(site["doneBy"], json!(["Grace Hopper", "You", "Codex"]));
+        assert!(site.get("leftOpen").is_none(), "nothing is sent that no screen shows");
         assert_eq!(site["suggested"]["cmd"], "sessions.resume");
         let calc = by_id(projects, "/p/calc");
         assert_eq!((calc["opened"].as_i64(), calc["commits"].as_i64()), (Some(1), Some(0)));
-        assert_eq!(calc["leftOpen"], "a session waits for an answer · 2 unpushed · #7 open, checks: 1 failing");
+        assert_eq!((calc["didThenKind"].as_str(), calc["didThenTo"].as_str()), (Some("Pull request"), Some("/pulls/ada%2Fcalc%237")));
+        let gone_did = by_id(projects, "github:ada/gone");
+        assert_eq!(gone_did["didThenKind"], "Pull request");
         assert_eq!((calc["waiting"].as_bool(), calc["changed"].as_i64(), calc["unpushed"].as_i64()), (Some(true), Some(0), Some(2)));
         assert_eq!((calc["pr"].as_str(), calc["checksText"].as_str()), (Some("#7"), Some("1 failing")));
         assert_eq!((site["waiting"].as_bool(), site["changed"].as_i64(), site["pr"].is_null()), (Some(false), Some(3), true));
@@ -1265,6 +1304,39 @@ mod tests {
         assert_eq!(v["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "s-site").unwrap()["firstPrompt"], "Rework the header so it fits on a phone");
         assert_eq!(v["pulls"].as_array().unwrap().len(), 2);
         assert_eq!(v["commits"][0]["to"], "/repos/%2Fp%2Fsite");
+    }
+
+    #[test]
+    fn a_day_counts_what_its_links_list() {
+        let src = Sources::of(vec![
+            ("sessions", json!({ "sessions": [
+                { "id": "s1", "title": "In a project", "project": "/p/site", "projectName": "site", "started": at(9, 10), "lastActive": at(9, 11) },
+                { "id": "s2", "title": "In no project", "project": "", "started": at(9, 12), "lastActive": at(9, 12) },
+            ] })),
+            ("prompts", json!({ "prompts": [
+                { "id": "p1", "time": at(9, 10), "text": "Fix the header", "full": "Fix the header", "project": "/p/site", "sessionId": "s1" },
+                { "id": "p2", "time": at(9, 10), "text": "/clear", "full": " /clear ", "project": "/p/site", "sessionId": "s1" },
+                { "id": "p3", "time": at(9, 11), "text": "/model opus", "full": "/model opus", "project": "/p/site", "sessionId": "s1" },
+            ] })),
+        ]);
+        let ctx = Ctx::new(&src, &[], me(), now());
+        let v = day_view(&ctx, &[], NaiveDate::from_ymd_opt(2026, 3, 9).unwrap());
+        // "Sessions worked in" opens the whole list, sessions without a project too.
+        assert_eq!((v["totals"]["sessions"].as_i64(), v["sessions"].as_array().unwrap().len()), (Some(2), 2));
+        // A bare "/clear" is hidden by the prompt history these counts open, so it is not counted.
+        assert_eq!(v["totals"]["prompts"], 2);
+        assert_eq!(by_id(v["projects"].as_array().unwrap(), "/p/site")["prompts"], 2);
+        assert_eq!(v["byHour"].as_array().unwrap().iter().map(|h| h["prompts"].as_i64().unwrap()).sum::<i64>(), 2);
+        assert_eq!(v["sessions"].as_array().unwrap().iter().find(|s| s["id"] == "s1").unwrap()["prompts"], 2);
+    }
+
+    #[test]
+    fn the_timeline_widens_to_hold_a_picked_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert_eq!(range_for(14, Some("2026-12-05"), today), 21);
+        assert_eq!(range_for(14, Some("2026-12-20"), today), 14);
+        assert_eq!(range_for(14, None, today), 14);
+        assert_eq!(range_for(14, Some("2026-01-01"), today), super::super::sources::WINDOW_DAYS);
     }
 
     #[test]
@@ -1326,7 +1398,7 @@ mod tests {
             &[json!({ "job": { "id": "user:com.me.backup", "label": "com.me.backup", "failed": false }, "logByDay": [{ "day": "2026-03-09", "lines": 12 }, { "day": "2026-03-08", "lines": 0 }] })],
         );
         assert_eq!(extra.len(), 3);
-        let v = activity(&ctx, &commits, extra.clone(), 3, None, None);
+        let v = activity(&ctx, &commits, extra.clone(), 3, None, None, None);
         assert_eq!((v["from"].as_str(), v["to"].as_str()), (Some("2026-03-08"), Some("2026-03-10")));
         let events = v["events"].as_array().unwrap();
         // 4 commits, 3 sessions, 3 pull request events, 1 space, 1 command, 1 job day.
@@ -1337,11 +1409,17 @@ mod tests {
         let job = events.iter().find(|e| e["kind"] == "Job").unwrap();
         assert_eq!((job["what"].as_str(), job["timed"].as_bool(), job["day"].as_str(), job["to"].as_str()), (Some("com.me.backup ran"), Some(false), Some("2026-03-09"), Some("/jobs/user%3Acom.me.backup")));
         let space = events.iter().find(|e| e["kind"] == "Space").unwrap();
-        assert_eq!((space["what"].as_str(), space["detail"].as_str(), space["to"].as_str()), (Some("Opened space Morning"), Some("4 steps, 1 did not start"), Some("/spaces/morning")));
+        assert_eq!((space["what"].as_str(), space["steps"].as_i64(), space["failed"].as_i64(), space["to"].as_str()), (Some("Opened space Morning"), Some(4), Some(1), Some("/spaces/morning")));
+        assert!(space.get("detail").is_none(), "facts come one per field, never joined");
         let command = events.iter().find(|e| e["kind"] == "Command").unwrap();
-        assert_eq!((command["what"].as_str(), command["project"].as_str()), (Some("Ran Status"), Some("/p/calc")));
+        assert_eq!((command["what"].as_str(), command["project"].as_str(), command["command"].as_str()), (Some("Ran Status"), Some("/p/calc"), Some("git status -sb")));
         let merged = events.iter().find(|e| e["id"] == "pull:ada/gone#3:Merged").unwrap();
-        assert_eq!((merged["what"].as_str(), merged["detail"].as_str()), (Some("Merged gone #3: Last fix"), Some("fix into main")));
+        assert_eq!((merged["what"].as_str(), merged["branch"].as_str(), merged["base"].as_str()), (Some("Merged gone #3: Last fix"), Some("fix"), Some("main")));
+        let commit = events.iter().find(|e| e["id"] == "commit:aaaaaaa0000000").unwrap();
+        assert_eq!((commit["short"].as_str(), commit["files"].as_i64(), commit["additions"].as_i64(), commit["deletions"].as_i64(), commit["merge"].as_bool()), (Some("aaaaaaa"), Some(2), Some(10), Some(3), Some(false)));
+        let session = events.iter().find(|e| e["id"] == "session:s-wait").unwrap();
+        assert_eq!((session["turns"].as_i64(), session["model"].as_str()), (Some(4), Some("fable")));
+        assert_eq!((job["lines"].as_i64(), job["timed"].as_bool()), (Some(12), Some(false)));
         let days = v["byDay"].as_array().unwrap();
         assert_eq!(days.len(), 3);
         assert_eq!(days[1], json!({ "day": "2026-03-09", "commits": 2, "sessions": 2, "pulls": 2, "spaces": 0, "commands": 0, "jobs": 1, "total": 7 }));
@@ -1349,10 +1427,28 @@ mod tests {
         assert_eq!(v["kinds"][0], json!({ "kind": "Commit", "key": "commits", "count": 4 }));
         assert_eq!(v["truncated"], false);
 
-        let one = activity(&ctx, &commits, extra, 3, Some("2026-03-09"), Some("Commit"));
+        let one = activity(&ctx, &commits, extra.clone(), 3, Some("2026-03-09"), None, Some("Commit"));
         assert_eq!((one["events"].as_array().unwrap().len(), one["total"].as_i64()), (2, Some(2)));
         assert_eq!(one["byDay"], v["byDay"], "the chart keeps every day");
         assert_eq!(one["kinds"][1], json!({ "kind": "Session", "key": "sessions", "count": 2 }), "the other kinds of that day stay on offer");
+        assert_eq!((one["day"].as_str(), one["hour"].is_null(), one["kind"].as_str()), (Some("2026-03-09"), true, Some("Commit")));
+
+        // One hour of a day: only what has a time of day in it. The 11 o'clock commit, and nothing counted by day.
+        let hour = activity(&ctx, &commits, extra, 3, Some("2026-03-09"), Some(11), None);
+        let ids: Vec<&str> = hour["events"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["commit:bbbbbbb0000000"], "{ids:?}");
+        assert_eq!(hour["hour"], 11);
+        assert_eq!(hour["byDay"], v["byDay"], "the chart keeps every day");
+    }
+
+    #[test]
+    fn the_commit_rows_behind_the_counts() {
+        let (src, commits) = sample();
+        let ctx = Ctx::new(&src, &commits, me(), now());
+        let rows = commits_since(&ctx, &commits, 2);
+        assert_eq!(rows.iter().map(|r| r["short"].as_str().unwrap()).collect::<Vec<_>>(), vec!["aaaaaaa", "bbbbbbb", "eeeeeee"], "today and yesterday");
+        assert_eq!((rows[0]["projectName"].as_str(), rows[0]["to"].as_str(), rows[0]["by"].as_str()), (Some("calc"), Some("/repos/%2Fp%2Fcalc"), Some("Claude Code")));
+        assert_eq!(commits_since(&ctx, &commits, 30).len(), 4);
     }
 
     #[test]
@@ -1361,10 +1457,13 @@ mod tests {
         let ctx = Ctx::new(&src, &commits, me(), now());
         let v = day_view(&ctx, &commits, now().date_naive());
         let f = facts(&src, &v);
-        assert_eq!(f[0], json!({ "field": "Commits", "value": 1, "to": "/activity?days=30&day=2026-03-10&kind=Commit" }));
+        assert_eq!(f[0], json!({ "field": "Commits", "value": 1, "to": "/activity?days=30&day=2026-03-10&kind=Commit", "source": "git log --all --shortstat in every project" }));
         assert!(f.iter().all(|x| x["to"].as_str().unwrap().starts_with('/')));
+        assert!(f.iter().all(|x| !st(x, "source").is_empty()), "every fact names the command it was counted from");
+        assert_eq!(f.iter().find(|x| x["field"] == "Prompts typed").unwrap()["to"], "/prompts?day=2026-03-10", "the day's prompts, not every day");
+        assert_eq!(f.iter().find(|x| x["field"] == "Sessions worked in").unwrap()["to"], "/yesterday?day=2026-03-10&part=sessions");
         let cost = f.iter().find(|x| x["field"] == "Estimated cost").unwrap();
-        assert_eq!((cost["format"].as_str(), cost["to"].as_str()), (Some("money"), Some("/usage/days/2026-03-10")));
+        assert_eq!((cost["format"].as_str(), cost["to"].as_str(), cost["source"].as_str()), (Some("money"), Some("/usage/days/2026-03-10"), Some("usage.day")));
     }
 
     #[test]

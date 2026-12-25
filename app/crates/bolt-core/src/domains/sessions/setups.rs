@@ -6,6 +6,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CLAUDE_MODES: [&str; 6] = ["manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
@@ -79,6 +80,52 @@ pub fn find(data: &Path, id: &str) -> Result<Setup> {
     read_all(data)?.into_iter().find(|s| s.id == id).ok_or_else(|| anyhow!("there is no setup with the id {id}"))
 }
 
+/// The line (counted from 1) of each key of one setup in the setups file's text, so the page can name
+/// `setups.json:12` as the source of a value. Reads the shape `write_all` writes (two spaces a level); a
+/// hand-edited file in another shape gives what it can, and an id not found gives nothing.
+pub fn field_lines(text: &str, id: &str) -> Map<String, Value> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let id_key = format!("\"id\": {}", serde_json::to_string(id).unwrap_or_default());
+    let mut out = Map::new();
+    let Some(at) = lines.iter().position(|l| l.trim_start().trim_end_matches(',') == id_key) else { return out };
+    let key_indent = indent(lines[at]);
+    // The object around the id: back to its opening brace, forward to the brace that closes it.
+    let start = (0..at).rev().find(|&i| lines[i].trim() == "{" && indent(lines[i]) + 2 == key_indent).unwrap_or(at);
+    let end = (at..lines.len()).find(|&i| lines[i].trim_start().starts_with('}') && indent(lines[i]) + 2 == key_indent).unwrap_or(lines.len());
+    for (i, l) in lines.iter().enumerate().take(end).skip(start) {
+        if indent(l) != key_indent {
+            continue;
+        }
+        if let Some(key) = l.trim_start().strip_prefix('"').and_then(|r| r.split_once("\":")).map(|(k, _)| k.to_string()) {
+            out.entry(key).or_insert(json!(i + 1));
+        }
+    }
+    out
+}
+
+/// The line of a top-level key in a JSON file's text, counted from 1.
+fn key_line(text: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\":");
+    text.lines().position(|l| l.trim_start().starts_with(&needle)).map(|i| i + 1)
+}
+
+/// Where the terminal a launch opens in is decided: the `terminalApp` line of MacBolt's settings file when
+/// that setting is what picked it, else the built-in rule.
+pub fn terminal_source(chosen_text: Option<&str>, settings_file: &Path, picked: &str) -> String {
+    let chosen = chosen_text.and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| v.get("terminalApp").and_then(|a| a.as_str()).map(|s| s.to_string()));
+    match chosen {
+        Some(c) if c == picked => {
+            let line = chosen_text.and_then(|t| key_line(t, "terminalApp"));
+            match line {
+                Some(n) => format!("{}:{n}", util::tilde(settings_file)),
+                None => util::tilde(settings_file),
+            }
+        }
+        _ => "MacBolt's default: Ghostty when installed, else Terminal".into(),
+    }
+}
+
 pub fn program(runtime: &str) -> &'static str {
     if runtime == "codex" {
         "codex"
@@ -104,7 +151,8 @@ pub fn validate(mut s: Setup) -> Result<Setup> {
     s.name = s.name.trim().to_string();
     s.model = s.model.trim().to_string();
     s.project = s.project.trim().to_string();
-    s.add_dirs = s.add_dirs.iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
+    let mut seen = std::collections::HashSet::new();
+    s.add_dirs = s.add_dirs.iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty() && seen.insert(d.clone())).collect();
     if s.name.is_empty() {
         bail!("Give the setup a name");
     }
@@ -295,6 +343,162 @@ pub fn mark_used(data: &Path, id: &str) {
     }
 }
 
+/// One session start MacBolt made from a setup, kept in `data_dir()/launches.jsonl` so a session can be
+/// traced back to the setup that started it. The runtime writes its own transcript later; the first
+/// session of that runtime to start in the launch's folder within ten minutes is taken to be the one, and
+/// its id is written back here (`session`) so no other session can claim the same launch (`trace`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Launch {
+    pub setup: String,
+    /// "claude" or "codex".
+    pub runtime: String,
+    pub cwd: String,
+    pub time: String,
+    /// The session this launch was traced to, once one was seen. A bound launch matches nothing else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+pub fn launches_file(data: &Path) -> PathBuf {
+    data.join("launches.jsonl")
+}
+
+/// The newest launches are kept; older ones fall off the end of the file.
+const LAUNCHES_KEPT: usize = 2000;
+
+pub fn read_launches(data: &Path) -> Vec<Launch> {
+    let Ok(text) = std::fs::read_to_string(launches_file(data)) else { return Vec::new() };
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// Writes the launches back, one line each. Never fails a read or a launch.
+fn write_launches(data: &Path, all: &[Launch]) {
+    let mut text = String::new();
+    for l in all {
+        if let Ok(line) = serde_json::to_string(l) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    let _ = util::write_private(&launches_file(data), text.as_bytes());
+}
+
+/// Appends a launch. Never fails a launch: a record that cannot be written is simply not kept.
+pub fn record_launch(data: &Path, setup: &str, runtime: &str, cwd: &Path) {
+    let mut all = read_launches(data);
+    all.push(Launch { setup: setup.to_string(), runtime: runtime.to_string(), cwd: cwd.to_string_lossy().to_string(), time: now(), session: None });
+    if all.len() > LAUNCHES_KEPT {
+        all.drain(..all.len() - LAUNCHES_KEPT);
+    }
+    write_launches(data, &all);
+}
+
+/// How long after a launch its session may start: the terminal has to open and the runtime has to load.
+const LAUNCH_WINDOW_SECS: i64 = 10 * 60;
+
+/// A session as `trace` sees it. `program` is "claude" or "codex", like `Launch::runtime`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Started<'a> {
+    pub id: &'a str,
+    pub program: &'a str,
+    pub cwd: &'a str,
+    pub started: Option<&'a str>,
+}
+
+/// A folder as it is compared: trailing slashes dropped, and symlinks followed when it is on this Mac.
+pub fn folder_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { path } else { trimmed };
+    std::fs::canonicalize(trimmed).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// Traces each launch to the one session it started, and gives session id → setup id.
+///
+/// A launch already bound to a session keeps it. An unbound launch takes the first session of its runtime
+/// to start in its folder within ten minutes of it (a minute of clock skew is allowed) that no earlier
+/// launch has claimed, and is bound to it. Nothing else inherits the launch: a session the operator started
+/// by hand in the same folder a little later is left alone. The second value says whether a launch was
+/// newly bound, so the caller can write the launches back.
+pub fn trace(launches: &mut [Launch], sessions: &[Started]) -> (HashMap<String, String>, bool) {
+    let mut out: HashMap<String, String> = HashMap::new();
+    if launches.is_empty() {
+        return (out, false);
+    }
+    let present: HashSet<&str> = sessions.iter().map(|s| s.id).collect();
+    let mut claimed: HashSet<String> = HashSet::new();
+    for l in launches.iter() {
+        if let Some(id) = &l.session {
+            claimed.insert(id.clone());
+            if present.contains(id.as_str()) {
+                out.insert(id.clone(), l.setup.clone());
+            }
+        }
+    }
+    // Launches still looking for their session, oldest first, so an earlier launch gets the earlier session.
+    let mut open: Vec<(chrono::DateTime<chrono::Utc>, usize)> =
+        launches.iter().enumerate().filter(|(_, l)| l.session.is_none()).filter_map(|(i, l)| Some((super::model::parse_time(&l.time)?, i))).collect();
+    if open.is_empty() {
+        return (out, false);
+    }
+    open.sort();
+    // Sessions with a start time, oldest first. A folder is resolved only when a launch has a session in its
+    // window of time, so a long list of old launches costs no disk reads.
+    let mut timed: Vec<(chrono::DateTime<chrono::Utc>, &Started)> = sessions.iter().filter_map(|s| Some((super::model::parse_time(s.started?)?, s))).collect();
+    timed.sort_by_key(|(t, _)| *t);
+    let mut keys: HashMap<&str, String> = HashMap::new();
+    let mut changed = false;
+    for (at, i) in open {
+        let (runtime, cwd, setup) = (launches[i].runtime.clone(), launches[i].cwd.clone(), launches[i].setup.clone());
+        let near: Vec<&Started> = timed
+            .iter()
+            .filter(|(t, s)| !claimed.contains(s.id) && s.program == runtime && (-60..=LAUNCH_WINDOW_SECS).contains(&(*t - at).num_seconds()))
+            .map(|(_, s)| *s)
+            .collect();
+        if near.is_empty() {
+            continue;
+        }
+        let key = folder_key(&cwd);
+        let hit = near.into_iter().find(|s| *keys.entry(s.cwd).or_insert_with(|| folder_key(s.cwd)) == key);
+        if let Some(s) = hit {
+            claimed.insert(s.id.to_string());
+            out.insert(s.id.to_string(), setup);
+            launches[i].session = Some(s.id.to_string());
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
+fn dry_run() -> bool {
+    std::env::var("BOLT_DRY_RUN").map(|v| v == "1").unwrap_or(false)
+}
+
+/// The setup each session was started from, by session id, from the launches on this Mac.
+///
+/// A launch that finds its session for the first time is bound to it in the file, so the answer holds from
+/// then on (a read writes this once per launch). The file is read again just before writing and only the
+/// new bindings are copied in, so a launch recorded meanwhile is kept. With `BOLT_DRY_RUN=1` nothing is
+/// written; the answer is the same.
+pub fn traced(data: &Path, sessions: &[Started]) -> HashMap<String, String> {
+    let mut launches = read_launches(data);
+    if launches.is_empty() {
+        return HashMap::new();
+    }
+    let (map, changed) = trace(&mut launches, sessions);
+    if changed && !dry_run() {
+        let mut fresh = read_launches(data);
+        for f in fresh.iter_mut().filter(|f| f.session.is_none()) {
+            let bound = launches.iter().find(|b| b.session.is_some() && b.setup == f.setup && b.runtime == f.runtime && b.cwd == f.cwd && b.time == f.time);
+            if let Some(b) = bound {
+                f.session = b.session.clone();
+            }
+        }
+        write_launches(data, &fresh);
+    }
+    map
+}
+
 fn file_row(what: &str, path: &Path, scope: &str) -> Value {
     let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());
     json!({
@@ -369,12 +573,17 @@ pub fn describe(s: &Setup, project: Option<&Path>, prompt: Option<&str>) -> Valu
         problems.push("This permission mode lets the agent run commands without asking.".into());
     }
     let line = command_line(s, prompt);
+    let settings_file = util::data_dir().join("settings.json");
+    // Read once, so the terminal named and the source named for it cannot disagree.
+    let terminal = util::terminal_app();
+    let terminal_from = terminal_source(std::fs::read_to_string(&settings_file).ok().as_deref(), &settings_file, &terminal);
     json!({
         "runtime": runtime_label(&s.runtime),
         "command": match &start { Some(dir) => format!("cd {} && {line}", util::shell_quote(&dir.to_string_lossy())), None => line.clone() },
         "run": line,
         "cwd": start.as_ref().map(|d| util::tilde(d)),
-        "terminal": util::terminal_app(),
+        "terminal": terminal,
+        "terminalFrom": terminal_from,
         "flags": flags,
         "loads": loads,
         "problems": problems,
@@ -421,6 +630,10 @@ mod tests {
         s.runtime = "bash".into();
         assert!(validate(s).is_err());
         assert_eq!(validate(sample()).unwrap().name, "Product build");
+        // Blank and repeated extra folders are dropped, so each --add-dir is one folder once.
+        let mut s = sample();
+        s.add_dirs = vec!["/tmp".into(), "".into(), " /tmp ".into()];
+        assert_eq!(validate(s).unwrap().add_dirs, vec!["/tmp".to_string()]);
     }
 
     #[test]
@@ -469,6 +682,101 @@ mod tests {
     }
 
     #[test]
+    fn launches_are_recorded_and_traced_to_their_session() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_launches(dir.path()).is_empty());
+        record_launch(dir.path(), "careful-review", "claude", Path::new("/Users/me/projects/jobbing"));
+        let all = read_launches(dir.path());
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].setup, "careful-review");
+        assert_eq!(all[0].session, None);
+        assert!(!std::fs::read_to_string(launches_file(dir.path())).unwrap().contains("session"), "an unbound launch has no session key");
+
+        let launch = |setup: &str, runtime: &str, cwd: &str, time: &str| Launch { setup: setup.into(), runtime: runtime.into(), cwd: cwd.into(), time: time.into(), session: None };
+        let mut launches = vec![
+            launch("a", "claude", "/p/shop/", "2026-12-23T16:28:00Z"),
+            launch("b", "claude", "/p/shop", "2026-12-23T09:00:00Z"),
+            launch("c", "codex", "/p/shop", "2026-12-23T16:29:00Z"),
+        ];
+        let s = |id: &'static str, program: &'static str, cwd: &'static str, started: &'static str| Started { id, program, cwd, started: Some(started) };
+        let sessions = [
+            s("first", "claude", "/p/shop", "2026-12-23T16:30:00Z"),
+            s("second", "claude", "/p/shop", "2026-12-23T16:35:00Z"),
+            s("blog", "claude", "/p/blog", "2026-12-23T16:30:00Z"),
+            s("noon", "claude", "/p/shop", "2026-12-23T12:00:00Z"),
+            Started { id: "timeless", program: "claude", cwd: "/p/shop", started: None },
+        ];
+        let (map, changed) = trace(&mut launches, &sessions);
+        assert!(changed);
+        assert_eq!(map.get("first").map(String::as_str), Some("a"), "the first session after the launch, in the same folder and runtime; a trailing slash does not matter");
+        assert_eq!(map.get("second"), None, "a second session in the same folder a few minutes later is not the launch's");
+        assert_eq!(map.get("blog"), None, "another folder");
+        assert_eq!(map.get("noon"), None, "hours after the launch");
+        assert_eq!(map.get("timeless"), None);
+        assert_eq!(launches[0].session.as_deref(), Some("first"), "the launch is bound to its session");
+        assert_eq!(launches[1].session, None);
+        assert_eq!(launches[2].session, None, "no Codex session started");
+
+        // Bound, the launch stays with its session even when an earlier one appears, and is not traced again.
+        let early = [s("earlier", "claude", "/p/shop", "2026-12-23T16:29:30Z"), sessions[0].clone()];
+        let (again, changed) = trace(&mut launches, &early);
+        assert!(!changed);
+        assert_eq!(again.get("first").map(String::as_str), Some("a"));
+        assert_eq!(again.get("earlier"), None);
+        // A bound launch whose session's transcript is gone matches nothing else.
+        let (gone, _) = trace(&mut launches, &[sessions[1].clone()]);
+        assert!(gone.is_empty());
+        assert_eq!(trace(&mut [], &sessions).0.len(), 0);
+    }
+
+    #[test]
+    fn a_launch_finds_its_session_through_a_symlinked_folder_and_is_written_back() {
+        // Whether the binding is written depends on BOLT_DRY_RUN, which other tests set while holding this.
+        let _lock = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(folder_key(&link.to_string_lossy()), folder_key(&format!("{}/", real.to_string_lossy())));
+        assert_eq!(folder_key("/no/such/folder/"), "/no/such/folder");
+        assert_eq!(folder_key("/"), "/");
+
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        record_launch(&data, "nightly", "claude", &link);
+        let launched = read_launches(&data)[0].time.clone();
+        let real_text = real.to_string_lossy().to_string();
+        let sessions = [Started { id: "s1", program: "claude", cwd: &real_text, started: Some(&launched) }];
+
+        // Under a dry run the answer is the same and the file is not touched.
+        std::env::set_var("BOLT_DRY_RUN", "1");
+        let before = std::fs::read_to_string(launches_file(&data)).unwrap();
+        assert_eq!(traced(&data, &sessions).get("s1").map(String::as_str), Some("nightly"));
+        assert_eq!(std::fs::read_to_string(launches_file(&data)).unwrap(), before, "a dry run writes nothing");
+        std::env::remove_var("BOLT_DRY_RUN");
+
+        let map = traced(&data, &sessions);
+        assert_eq!(map.get("s1").map(String::as_str), Some("nightly"));
+        let saved = read_launches(&data);
+        assert_eq!(saved[0].session.as_deref(), Some("s1"), "the binding is kept in the file");
+        assert!(std::fs::read_to_string(launches_file(&data)).unwrap().contains("\"session\":\"s1\""));
+        // Read again: nothing changes and nothing else can take the launch.
+        let other = [Started { id: "s2", program: "claude", cwd: &real_text, started: Some(&launched) }];
+        assert!(traced(&data, &other).is_empty());
+        assert_eq!(read_launches(&data)[0].session.as_deref(), Some("s1"));
+        // Writing a new binding keeps every other launch as it is, bound or not.
+        record_launch(&data, "second", "claude", &real);
+        let second = read_launches(&data)[1].time.clone();
+        record_launch(&data, "third", "codex", &real);
+        let s3 = [Started { id: "s3", program: "claude", cwd: &real_text, started: Some(&second) }];
+        assert_eq!(traced(&data, &s3).get("s3").map(String::as_str), Some("second"));
+        let kept = read_launches(&data);
+        assert_eq!(kept.iter().map(|l| l.setup.as_str()).collect::<Vec<_>>(), ["nightly", "second", "third"]);
+        assert_eq!(kept[1].session.as_deref(), Some("s3"));
+    }
+
+    #[test]
     fn keeps_keys_it_does_not_know() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(store_file(dir.path()), r#"{"note":"mine","setups":[{"id":"a","name":"A","runtime":"claude","sandbox":true}]}"#).unwrap();
@@ -477,6 +785,31 @@ mod tests {
         write_all(dir.path(), all).unwrap();
         let text = std::fs::read_to_string(store_file(dir.path())).unwrap();
         assert!(text.contains("\"note\": \"mine\"") && text.contains("\"sandbox\": true"));
+    }
+
+    #[test]
+    fn finds_the_line_of_each_key_of_one_setup() {
+        let a = Setup { id: "a".into(), name: "A".into(), runtime: "claude".into(), model: "opus".into(), ..Default::default() };
+        let b = Setup { id: "b".into(), name: "B".into(), runtime: "claude".into(), model: "sonnet".into(), add_dirs: vec!["/x".into()], ..Default::default() };
+        let text = serde_json::to_string_pretty(&Store { setups: vec![a, b], other: Map::new() }).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let got = field_lines(&text, "b");
+        let model = got["model"].as_u64().unwrap() as usize;
+        assert_eq!(lines[model - 1].trim(), "\"model\": \"sonnet\",");
+        assert!(lines[got["id"].as_u64().unwrap() as usize - 1].contains("\"b\""));
+        assert!(lines[got["addDirs"].as_u64().unwrap() as usize - 1].contains("addDirs"));
+        assert!(got["model"].as_u64() > field_lines(&text, "a")["model"].as_u64(), "the second setup's lines, not the first's");
+        assert!(field_lines(&text, "gone").is_empty());
+    }
+
+    #[test]
+    fn names_where_the_terminal_was_chosen() {
+        let file = Path::new("/tmp/MacBolt/settings.json");
+        let text = "{\n  \"editorApp\": \"Zed\",\n  \"terminalApp\": \"iTerm\"\n}\n";
+        assert_eq!(terminal_source(Some(text), file, "iTerm"), "/tmp/MacBolt/settings.json:3");
+        // A chosen app that is not installed is passed over, so the setting is not the source.
+        assert!(terminal_source(Some(text), file, "Ghostty").starts_with("MacBolt's default"));
+        assert!(terminal_source(None, file, "Terminal").starts_with("MacBolt's default"));
     }
 
     #[test]

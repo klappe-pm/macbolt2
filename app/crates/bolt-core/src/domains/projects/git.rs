@@ -164,6 +164,24 @@ pub fn parse_log(text: &str) -> Vec<Commit> {
         .collect()
 }
 
+/// The local day (`YYYY-MM-DD`) of an ISO 8601 time, bucketed the same way `commits_by_day` does it.
+pub fn local_day(at: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(at.trim()).ok().map(|when| when.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string())
+}
+
+/// The commits made on one local day, newest first. git was asked for the day in local time; its
+/// edges (a commit at exactly midnight) are decided here, the way the chart buckets them, so a bar
+/// and the rows behind it agree.
+pub fn commits_on_day(commits: Vec<Commit>, day: &str) -> Vec<Commit> {
+    commits.into_iter().filter(|c| local_day(&c.at).as_deref() == Some(day)).collect()
+}
+
+/// The commits by one author, matched on the whole name. `git log --author` matches a part of the
+/// name, so "T" would also bring "Tim"; this narrows it to the person asked for.
+pub fn commits_by_author(commits: Vec<Commit>, author: &str) -> Vec<Commit> {
+    commits.into_iter().filter(|c| c.author == author).collect()
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DayCount {
     /// Local day, `YYYY-MM-DD`.
@@ -267,7 +285,9 @@ pub fn common_dir(dir: &Path) -> Option<PathBuf> {
     match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(common) => {
             let common = common.trim();
-            Some(if Path::new(common).is_absolute() { PathBuf::from(common) } else { git_dir.join(common) })
+            // Usually "../..": resolved, so the path shown for its config file has no dots in it.
+            let joined = if Path::new(common).is_absolute() { PathBuf::from(common) } else { git_dir.join(common) };
+            Some(joined.canonicalize().unwrap_or(joined))
         }
         Err(_) => Some(git_dir),
     }
@@ -405,5 +425,24 @@ mod tests {
         let list = contributors(&text);
         assert_eq!(list[0], Contributor { name: "Kevin".into(), commits: 2, last: "2026-12-08T10:00:00Z".into() });
         assert_eq!(list[1].name, "Claude");
+    }
+
+    #[test]
+    fn picks_the_commits_of_one_day_and_of_one_author() {
+        let text = format!(
+            "aaaaaaaaaaaaaaaa{s}2026-12-20T10:00:00-08:00{s}one{s}T\nbbbbbbbbbbbbbbbb{s}2026-12-20T23:30:00-08:00{s}two{s}Tim\ncccccccccccccccc{s}2026-12-21T00:10:00-08:00{s}three{s}T\n",
+            s = SEP
+        );
+        let commits = parse_log(&text);
+        let day = local_day("2026-12-20T10:00:00-08:00").unwrap();
+        let on_day = commits_on_day(commits.clone(), &day);
+        // The first commit is on that day wherever the Mac is; the others depend on the zone, so only the anchor is asserted.
+        assert!(on_day.iter().any(|c| c.sha == "aaaaaaaaaaaa"), "{on_day:?}");
+        assert!(on_day.iter().all(|c| local_day(&c.at).as_deref() == Some(day.as_str())));
+        assert_eq!(commits_on_day(commits.clone(), "1999-01-01"), vec![]);
+        let by_t = commits_by_author(commits.clone(), "T");
+        assert_eq!(by_t.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), vec!["one", "three"], "whole name only, not Tim");
+        assert_eq!(commits_by_author(commits, "Nobody"), vec![]);
+        assert_eq!(local_day("not a time"), None);
     }
 }

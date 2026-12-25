@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import { Status, Tag, fmt, type ActionDef, type Tone } from "@/components/bolt";
-import type { ProjectRow } from "./types";
+import { Status, Tag, fmt, useRunAction, type ActionDef, type Column, type Tone } from "@/components/bolt";
+import type { Commit, ProjectRow } from "./types";
 
 export const projectTo = (project: string) => `/components/projects/${fmt.enc(project)}`;
 export const partTo = (id: string) => `/components/parts/${fmt.enc(id)}`;
@@ -29,6 +29,16 @@ export function openDesignAction(p: Pick<ProjectRow, "project">, label = "Open D
   return { label, kind: "launch", cmd: "ds.openDesign", args: { id: p.project }, project: p.project };
 }
 
+/** Opens a terminal in the project and runs the adoption command the core builds. Destructive: it changes package.json. */
+export function adoptAction(p: Pick<ProjectRow, "project">): ActionDef {
+  return { label: "Adopt in a terminal", kind: "launch", cmd: "ds.adopt", args: { id: p.project }, project: p.project, tone: "primary" };
+}
+
+/** Opens one file of the project in the editor, at a line when there is one. */
+export function openFileAction(p: Pick<ProjectRow, "project">, file: string, line?: number, label = "Open file"): ActionDef {
+  return { label, kind: "launch", cmd: "ds.openFile", args: { id: p.project, file, ...(line ? { line } : {}) }, project: p.project };
+}
+
 /** The row's one next action, from what the core suggests. */
 export function suggestedAction(p: ProjectRow): ActionDef | null {
   const s = p.suggested;
@@ -40,6 +50,8 @@ export function suggestedAction(p: ProjectRow): ActionDef | null {
       return syncAction(p, true);
     case "design":
       return { ...openDesignAction(p, s.label), tone: "primary" };
+    case "adopt":
+      return adoptAction(p);
     default:
       return { label: s.label, kind: "nav", to: s.kind === "lint" ? `${projectTo(p.project)}/lint` : projectTo(p.project) };
   }
@@ -66,6 +78,17 @@ export function AdoptedTag({ state }: { state: ProjectRow["state"] }) {
   if (state === "partial") return <Tag tone="warn">DESIGN.md only</Tag>;
   return <span className="text-mute">No</span>;
 }
+
+
+/** The day an ISO time falls on where it was written: the same day `git log --date=short` would give. */
+export const dayOf = (iso: string) => iso.slice(0, 10);
+
+/** Columns for a table of commits: plain facts, so no Suggested column. */
+export const commitColumns: Column<Commit>[] = [
+  { key: "hash", header: "Commit", value: (c) => c.hash, mono: true },
+  { key: "subject", header: "Subject", value: (c) => c.subject },
+  { key: "date", header: "When", value: (c) => c.date, cell: (c) => <span className="whitespace-nowrap">{fmt.dateTime(c.date)}</span> },
+];
 
 /** A small ruled table for token lists: one value per cell, no sorting, scrolls sideways. */
 export function Ruled({ label, head: allHead, rows: allRows, dropBlank }: { label: string; head: string[]; rows: { key: string; cells: ReactNode[] }[]; dropBlank?: boolean }) {

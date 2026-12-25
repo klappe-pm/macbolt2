@@ -3,21 +3,35 @@ import { Link } from "react-router-dom";
 import { ActionButton, DataTable, Loading, Page, Problem, Section, Status, useCall, useRunAction, type ActionDef, type Column } from "@/components/bolt";
 import type { Tone } from "@/components/bolt";
 import { cn } from "@/lib/utils";
-import { Chips, DAY_TABS, FilterBar, ProjectCell, addDays, dayLabel, parseDay, projectTo, useFilters } from "./shared";
+import { Chips, CountLink, DAY_TABS, FilterBar, ProjectCell, SourceLink, addDays, dayLabel, parseDay, projectTo, useFilters, useInContext } from "./shared";
 import type { CalendarItem, CalendarKind, CalendarList, CalendarMilestones, CalendarSource } from "./types";
 
 const KIND_WORD: Record<CalendarKind, string> = { plan: "Plan", todo: "To-do", job: "Scheduled job", milestone: "Milestone", release: "Release" };
 const STATE_WORD: Record<CalendarItem["state"], string> = { due: "Due", overdue: "Late", done: "Done", scheduled: "Scheduled", planned: "Planned", released: "Released" };
-const STATE_TONE: Record<CalendarItem["state"], Tone> = { due: "act", overdue: "stop", done: "none", scheduled: "go", planned: "none", released: "none" };
+// Late is amber everywhere (the row is tinted the same); a future run is neither running nor in order, so it is ink.
+const STATE_TONE: Record<CalendarItem["state"], Tone> = { due: "act", overdue: "warn", done: "none", scheduled: "none", planned: "none", released: "none" };
 const LINE_TONE: Record<Tone, string> = { act: "text-act", stop: "text-stop", go: "text-go", warn: "text-warn", none: "text-foreground" };
 
 /** The entry's one next step: its own screen when it has one, otherwise its source. */
 function suggested(item: CalendarItem): ActionDef | null {
   if (item.kind === "plan" && item.to) return { label: "Open plan item", kind: "nav", to: item.to };
   if (item.kind === "todo" && item.to) return { label: "Open to-do", kind: "nav", to: item.to };
-  if (item.kind === "job" && item.to) return { label: "Open jobs", kind: "nav", to: item.to };
+  if (item.kind === "job" && item.to) return { label: "Open job", kind: "nav", to: item.to };
   if (item.open) return { label: item.open, kind: "launch", cmd: "calendar.open", args: { id: item.id }, project: item.project ?? undefined };
   return null;
+}
+
+/** Opens the entry where it was read: the plan or task file at its line, the job file, the changelog heading, the milestone on GitHub. */
+function sourceAction(item: CalendarItem): ActionDef | undefined {
+  const project = item.project ?? undefined;
+  if (item.kind === "plan") return { label: "Open file", kind: "launch", cmd: "plan.open", args: { id: item.id.replace(/^plan:/, "") }, project };
+  if (item.kind === "todo") {
+    const id = item.id.replace(/^todo:/, "");
+    if (id.startsWith("issue:")) return { label: "Open issue", kind: "launch", cmd: "todos.open", args: { id }, project };
+    return { label: "Open file", kind: "launch", cmd: "todos.open", args: { id }, project };
+  }
+  if (item.open) return { label: item.open, kind: "launch", cmd: "calendar.open", args: { id: item.id }, project };
+  return undefined;
 }
 
 /** Its own screen, or its project's when it has none. */
@@ -39,15 +53,22 @@ const columns: Column<CalendarItem>[] = [
   { key: "project", header: "Project", value: (i) => i.projectName, cell: (i) => <ProjectCell project={i.project} name={i.projectName} /> },
   { key: "kind", header: "Kind", value: (i) => KIND_WORD[i.kind] },
   { key: "state", header: "State", value: (i) => STATE_WORD[i.state], cell: (i) => <Status tone={STATE_TONE[i.state]}>{STATE_WORD[i.state]}</Status> },
-  { key: "source", header: "Source", value: (i) => i.source, mono: true },
+  { key: "source", header: "Source", value: (i) => i.source, cell: (i) => <SourceLink source={i.source} action={sourceAction(i)} /> },
 ];
 
+/** The screen each source's things are managed on. Milestones and releases have none of their own. */
 const SOURCE_TO: Partial<Record<CalendarKind, { label: string; to: string }>> = {
   plan: { label: "Open plan", to: "/plan" },
   todo: { label: "Open to-dos", to: "/todos" },
   job: { label: "Open jobs", to: "/jobs" },
 };
-const sourceColumns: Column<CalendarSource>[] = [
+/** The calendar narrowed to one source's entries, over the same days. */
+const kindTo = (kind: CalendarKind, days = 30) => `/calendar?kind=${kind}${days === 30 ? "" : `&days=${days}`}`;
+
+/** A source row as the table shows it: `shown` is its entries in the header context, the same rows `to` opens. */
+type SourceRow = CalendarSource & { shown: number; to: string };
+
+const sourceColumns: Column<SourceRow>[] = [
   { key: "label", header: "Source", value: (s) => s.label },
   {
     key: "suggested",
@@ -58,8 +79,9 @@ const sourceColumns: Column<CalendarSource>[] = [
       return go ? <ActionButton action={{ label: go.label, kind: "nav", to: go.to }} /> : <span className="text-mute/60">–</span>;
     },
   },
-  { key: "count", header: "Dated", value: (s) => s.count, align: "right" },
-  { key: "note", header: "What was found", value: (s) => s.note, cell: (s) => (s.available ? s.note : <><Status tone="warn">Not available</Status> {s.note}</>) },
+  { key: "available", header: "Available", value: (s) => (s.available ? "Yes" : "No"), cell: (s) => (s.available ? <Status tone="none">Yes</Status> : <Status tone="warn">Not available</Status>) },
+  { key: "count", header: "Dated", value: (s) => s.shown, align: "right", cell: (s) => <CountLink n={s.shown} to={s.to} /> },
+  { key: "note", header: "What was found", value: (s) => s.note },
   { key: "fix", header: "To fix it", value: (s) => s.fix, mono: true, hideBlank: true },
   { key: "reads", header: "Reads", value: (s) => s.reads, mono: true },
 ];
@@ -78,7 +100,7 @@ function weekStart(): number {
 
 const MAX_LINES = 3;
 
-/** A dense month grid: one cell per day, entries as short lines, today marked. */
+/** A dense month grid: one cell per day, entries as short lines, today marked. Seven days need room, so it scrolls sideways on a phone. */
 function MonthGrid({ data, items, picked, onPick }: { data: CalendarList; items: CalendarItem[]; picked: string | null; onPick: (day: string | null) => void }) {
   const run = useRunAction();
   const byDay = useMemo(() => {
@@ -99,7 +121,7 @@ function MonthGrid({ data, items, picked, onPick }: { data: CalendarList; items:
 
   return (
     <div className="overflow-x-auto border-b border-hair">
-      <table className="w-full table-fixed border-collapse" aria-label="Calendar">
+      <table className="w-full min-w-[640px] table-fixed border-collapse" aria-label="Calendar">
         <thead>
           <tr>
             {weeks[0].map((d) => (
@@ -140,22 +162,24 @@ function MonthGrid({ data, items, picked, onPick }: { data: CalendarList; items:
                       >
                         {date.getDate() === 1 || d === weeks[0][0] ? date.toLocaleDateString(undefined, { day: "numeric", month: "short" }) : date.getDate()}
                       </button>
-                      {isToday ? <span className="hidden text-[10px] font-bold tracking-wide text-act uppercase md:inline">Today</span> : null}
+                      {isToday ? <span className="text-[10px] font-bold tracking-wide text-act uppercase">Today</span> : null}
                     </div>
                     {list.slice(0, MAX_LINES).map((i) => {
-                      const text = `${i.time ? `${i.time} ` : ""}${i.what}`;
+                      // The state is a word, not only a colour: late entries say so on the line, every entry in its title.
+                      const text = `${i.state === "overdue" ? "Late: " : ""}${i.time ? `${i.time} ` : ""}${i.what}`;
+                      const title = `${STATE_WORD[i.state]} · ${KIND_WORD[i.kind]} · ${i.what}`;
                       const cls = cn("block truncate text-[11px] leading-[14px] hover:underline", LINE_TONE[STATE_TONE[i.state]], i.state === "done" && "text-mute line-through");
                       const a = suggested(i);
                       return i.to ? (
-                        <Link key={i.id} to={i.to} className={cls} title={`${text} · ${KIND_WORD[i.kind]}`}>
+                        <Link key={i.id} to={i.to} className={cls} title={title} aria-label={title}>
                           {text}
                         </Link>
                       ) : a ? (
-                        <button key={i.id} type="button" className={cn(cls, "w-full text-left")} title={`${text} · ${KIND_WORD[i.kind]}`} onClick={() => void run(a)}>
+                        <button key={i.id} type="button" className={cn(cls, "w-full text-left")} title={title} aria-label={title} onClick={() => void run(a)}>
                           {text}
                         </button>
                       ) : (
-                        <span key={i.id} className={cls} title={text}>
+                        <span key={i.id} className={cls} title={title}>
                           {text}
                         </span>
                       );
@@ -180,23 +204,28 @@ const DAY_CHOICES = ["14", "30", "60", "90"] as const;
 
 export function CalendarScreen() {
   const filters = useFilters();
-  const days = Number(filters.get("days")) > 0 ? Math.min(120, Number(filters.get("days"))) : 30;
+  // The core reads whole days only: a fraction would fall back to 30 there while a chip said otherwise.
+  const wanted = Math.round(Number(filters.get("days")));
+  const days = wanted >= 1 ? Math.min(120, wanted) : 30;
   const picked = filters.get("day");
-  const kind = (filters.get("kind") as CalendarKind | "all" | null) ?? "all";
+  const rawKind = filters.get("kind");
+  const kind: CalendarKind | "all" = rawKind === "plan" || rawKind === "todo" || rawKind === "job" || rawKind === "milestone" || rawKind === "release" ? rawKind : "all";
   const q = useCall<CalendarList>("calendar.list", { days });
   // GitHub takes a few seconds, so milestones arrive on their own and join the list when they do.
   const milestones = useCall<CalendarMilestones>("calendar.milestones", { days }, { staleTime: 10 * 60_000, retry: false });
+  const inContext = useInContext();
 
+  // Every entry in the header context, the same rows the tables show, so the grid and the counts agree with them.
   const all = useMemo(() => {
     const seen = new Set<string>();
     const out: CalendarItem[] = [];
     for (const i of [...(q.data?.items ?? []), ...(milestones.data?.items ?? [])]) {
-      if (seen.has(i.id)) continue;
+      if (seen.has(i.id) || !inContext(i.project)) continue;
       seen.add(i.id);
       out.push(i);
     }
     return out.sort((a, b) => `${a.date} ${a.time ?? "99"}`.localeCompare(`${b.date} ${b.time ?? "99"}`));
-  }, [q.data, milestones.data]);
+  }, [q.data, milestones.data, inContext]);
   const items = useMemo(() => all.filter((i) => kind === "all" || i.kind === kind), [all, kind]);
 
   if (q.isLoading)
@@ -216,7 +245,13 @@ export function CalendarScreen() {
   const ahead = shown.filter((i) => i.date >= data.today);
   const behind = shown.filter((i) => i.date < data.today);
   const count = (k: CalendarKind) => all.filter((i) => i.kind === k).length;
-  const sources: CalendarSource[] = data.sources.map((s) => (s.kind === "milestone" && milestones.data ? milestones.data.source : s));
+  // The milestone row says what GitHub answered: the kept copy, the fresh one, or that it did not answer.
+  const sources: SourceRow[] = data.sources.map((s) => {
+    const row = { shown: count(s.kind), to: kindTo(s.kind, days) };
+    if (s.kind !== "milestone") return { ...s, ...row };
+    if (milestones.error) return { ...s, ...row, available: false, count: 0, note: `GitHub did not answer: ${milestones.error.message}`, fix: null };
+    return { ...(milestones.data ? milestones.data.source : s), ...row };
+  });
 
   return (
     <Page
@@ -248,13 +283,13 @@ export function CalendarScreen() {
           />
           {milestones.isLoading ? <span className="text-xs text-mute" role="status">Asking GitHub for milestones…</span> : null}
         </FilterBar>
-        <MonthGrid data={data} items={items} picked={picked} onPick={(d) => filters.set({ day: d })} />
+        <MonthGrid data={data} items={items} picked={picked} onPick={(d) => filters.set({ day: d }, { replace: true })} />
       </Section>
       <Section
         title={picked ? dayLabel(picked) : `Next ${data.days} days`}
         note={
           picked ? (
-            <button type="button" className="underline" onClick={() => filters.set({ day: null })}>
+            <button type="button" className="underline" onClick={() => filters.set({ day: null }, { replace: true })}>
               Show every day
             </button>
           ) : (
@@ -263,6 +298,7 @@ export function CalendarScreen() {
         }
       >
         <DataTable
+          id="calendar.ahead"
           rows={picked ? shown : ahead}
           columns={columns}
           rowKey={(i) => i.id}
@@ -280,6 +316,7 @@ export function CalendarScreen() {
       {!picked && behind.length ? (
         <Section title="Last 7 days" note={`${behind.length} behind`}>
           <DataTable
+            id="calendar.behind"
             rows={behind}
             columns={columns}
             rowKey={(i) => i.id}
@@ -290,8 +327,9 @@ export function CalendarScreen() {
           />
         </Section>
       ) : null}
-      <Section title="What the calendar reads">
-        <DataTable rows={sources} columns={sourceColumns} rowKey={(s) => s.kind} rowTo={(s) => SOURCE_TO[s.kind]?.to} tone={(s) => (s.available ? undefined : "warn")} searchable={false} />
+      <Section title="What the calendar reads" note="A row shows that source's entries">
+        <DataTable id="calendar.sources" rows={sources} columns={sourceColumns} rowKey={(s) => s.kind} rowTo={(s) => s.to} tone={(s) => (s.available ? undefined : "warn")} searchable={false} />
+        {milestones.error ? <Problem title="GitHub milestones could not be read" error={milestones.error} retry={() => milestones.refetch()} /> : null}
       </Section>
     </Page>
   );

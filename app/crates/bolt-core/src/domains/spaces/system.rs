@@ -4,7 +4,7 @@
 use crate::util;
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -210,7 +210,7 @@ pub fn is_web_address(text: &str) -> bool {
 
 // ---------- Running ----------
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Proc {
     pub pid: u32,
@@ -219,6 +219,45 @@ pub struct Proc {
     pub kind: String,
     pub ports: Vec<u16>,
     pub cwd: String,
+    /// The full command lines of this process and then its parents, nearest first. Only for matching a
+    /// step to the program it started; never sent to the page, because a command line can carry a secret.
+    #[serde(skip)]
+    pub lineage: Vec<String>,
+}
+
+/// One row of `ps -axww -o pid=,ppid=,command=`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcRow {
+    pub ppid: u32,
+    pub args: String,
+}
+
+/// `ps -axww -o pid=,ppid=,command=`: pid to its parent and full command line.
+pub fn parse_table(text: &str) -> BTreeMap<u32, ProcRow> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(pid_n), Ok(ppid_n)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else { continue };
+        let args = line[pid.len()..].trim_start()[ppid.len()..].trim().to_string();
+        out.insert(pid_n, ProcRow { ppid: ppid_n, args });
+    }
+    out
+}
+
+/// The command lines of `pid` and its parents, nearest first, stopping at launchd or after a few steps.
+pub fn lineage(pid: u32, table: &BTreeMap<u32, ProcRow>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = pid;
+    while let Some(row) = table.get(&at) {
+        out.push(row.args.clone());
+        if row.ppid <= 1 || row.ppid == at || out.len() >= 8 {
+            break;
+        }
+        at = row.ppid;
+    }
+    out
 }
 
 /// `lsof -nP -iTCP -sTCP:LISTEN -Fpcn`: pid to (command, ports).
@@ -278,9 +317,14 @@ pub fn parse_agents(text: &str, tools: &[String]) -> BTreeMap<u32, String> {
 
 /// Servers listening on a port and coding agents, each with the folder it runs in.
 pub fn running(agent_tools: &[String]) -> Vec<Proc> {
-    let (listen, ps) = rayon::join(
+    let (listen, (ps, table)) = rayon::join(
         || util::run("/usr/sbin/lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], None, 5).map(|o| parse_listeners(&o.stdout)).unwrap_or_default(),
-        || util::run("/bin/ps", &["-axo", "pid=,comm="], None, 5).map(|o| parse_agents(&o.stdout, agent_tools)).unwrap_or_default(),
+        || {
+            rayon::join(
+                || util::run("/bin/ps", &["-axo", "pid=,comm="], None, 5).map(|o| parse_agents(&o.stdout, agent_tools)).unwrap_or_default(),
+                || util::run("/bin/ps", &["-axww", "-o", "pid=,ppid=,command="], None, 5).map(|o| parse_table(&o.stdout)).unwrap_or_default(),
+            )
+        },
     );
     let mut pids: Vec<u32> = listen.keys().chain(ps.keys()).copied().collect();
     pids.sort();
@@ -293,10 +337,11 @@ pub fn running(agent_tools: &[String]) -> Vec<Proc> {
     pids.into_iter()
         .filter_map(|pid| {
             let cwd = cwds.get(&pid)?.clone();
+            let lineage = lineage(pid, &table);
             Some(match listen.get(&pid) {
                 // An agent tool that also listens on a port is still an agent.
-                Some((command, ports)) => Proc { pid, command: ps.get(&pid).unwrap_or(command).clone(), kind: if ps.contains_key(&pid) { "agent" } else { "server" }.into(), ports: ports.clone(), cwd },
-                None => Proc { pid, command: ps.get(&pid).cloned().unwrap_or_default(), kind: "agent".into(), ports: vec![], cwd },
+                Some((command, ports)) => Proc { pid, command: ps.get(&pid).unwrap_or(command).clone(), kind: if ps.contains_key(&pid) { "agent" } else { "server" }.into(), ports: ports.clone(), cwd, lineage },
+                None => Proc { pid, command: ps.get(&pid).cloned().unwrap_or_default(), kind: "agent".into(), ports: vec![], cwd, lineage },
             })
         })
         .collect()
@@ -310,7 +355,7 @@ pub fn inside(path: &str, folder: &str) -> bool {
 
 pub const SIGNINS: [&str; 3] = ["gh", "vercel", "supabase"];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Signin {
     pub name: String,
@@ -501,6 +546,19 @@ mod tests {
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[&77], "claude");
         assert!(inside("/a/b/c", "/a/b") && inside("/a/b", "/a/b") && !inside("/a/bc", "/a/b"));
+    }
+
+    #[test]
+    fn a_process_knows_the_command_lines_of_its_parents() {
+        let table = parse_table("    1     0 /sbin/launchd\n  500     1 login -pf me\n  501   500 -zsh\n  600   501 node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs run dev\n  601   600 node /Users/me/p/node_modules/vite/bin/vite.js --port 1420\n  700     1 next-server (v16.4.6)\nbad line\n");
+        assert_eq!(table[&601], ProcRow { ppid: 600, args: "node /Users/me/p/node_modules/vite/bin/vite.js --port 1420".into() });
+        assert_eq!(table[&1].args, "/sbin/launchd");
+        assert_eq!(table.len(), 6);
+        let chain = lineage(601, &table);
+        assert_eq!(chain.len(), 4, "{chain:?}");
+        assert!(chain[0].starts_with("node /Users/me/p") && chain[1].ends_with("pnpm.cjs run dev") && chain[3] == "login -pf me");
+        assert_eq!(lineage(700, &table), vec!["next-server (v16.4.6)".to_string()]);
+        assert!(lineage(9999, &table).is_empty());
     }
 
     #[test]

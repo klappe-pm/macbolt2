@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased: MacBolt 2
+
+MacBolt 2 is a new app in `app/`, built with Tauri, with a Rust core and a command-line twin, `boltctl`. It installs beside MacBolt 1.x and shares its settings. `app/docs/guide.md` says how to use it.
+
+### Added
+
+- Screens for the day's work, projects and pull requests, sessions, running servers and jobs, agent configuration and drift, usage and costs, the design system, accounts and domains, planning, and spaces. Counts lead to their rows, rows to their record, and a record to the file it came from.
+- Views: pages you put together from panels. A panel shows any list MacBolt reads as a table, a count, bars by day, a share or a short list. Panels can be dragged, resized and filtered. A view can be exported as a dated Markdown report. Four starter views ship with it.
+- Workspaces: save how the window is arranged (context, sidebar, panel sizes, columns and the open screen) and switch between arrangements from the header. Before a switch, MacBolt offers to save any unsaved changes.
+- Resizable side columns and sidebar. Tables let you resize, reorder and hide their columns, and the layout is kept with the workspace.
+- The Inspector (⌘I): every command the screen sent to the core, with its arguments, its answer, the time it took and the same call as a `boltctl` line. File paths in detail screens open in the editor.
+- Agents: every live Claude Code and Codex session and its subagents, with state, last tool, failures and cost today, plus a timeline. An optional hook makes the state exact. Installing it adds MacBolt's entries to `~/.claude/settings.json`, after saving a copy of that file, and **Remove the hook** takes them out again. Nothing is installed until you choose it.
+- Reports: every dated report on this Mac in one list, read from disk. A kind with no files says why, including when the hook that writes it is not registered.
+- Dependencies: a graph of what each project takes from the agent configuration source, the design system and shared components, what is out of date, and a button to push an update where one exists.
+- Dependencies: each core (the agent configuration source, the design system, shared components) has its own page, with **Open its screen** to where you manage it. A core that is not on this Mac is shown in amber with how to fix it. Where nothing can be pushed, the page says why and what to do instead.
+- Agents: **Start an agent** starts a session from one of your setups, with the setups for the current context first. Each event in an agent's trail opens on its own page, with the line the hook wrote, keys hidden. An agent's page lists the configuration files its runtime looks for in that folder and whether each one is there. Hook events are kept for 30 days.
+- **Set as context** on a project or space page, and a **This context only** switch beside the context in the header.
+- ⌘K finds views and workspaces, and its **Actions** group saves, renames, duplicates or deletes the current workspace, makes a new view and opens the Inspector.
+- Views: **Show these rows** on a filtered count shows exactly the rows counted, and **Inspect this panel** opens the Inspector on one panel's calls.
+- Every table has **Columns**, to resize, reorder and hide its columns.
+- Reports can be grouped by project.
+- Configuration → Hooks says which hooks a beads worker session skips, and lists the lock files a hook takes with the folder they sit in.
+- Every action that changes something is previewed with the exact command first, and anything that deletes, overwrites or stops asks before it runs.
+- A missing tool or unreadable file is shown as a state with its fix, not as an empty list.
+
 ## 1.1.0
 
 - Search everything from Home: projects, the chosen project's scripts, your commands and sections. The arrow keys choose and Return opens it.

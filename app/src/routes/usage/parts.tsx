@@ -1,28 +1,73 @@
 import type { ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ActionButton, DataTable, Empty, Go, Loading, Problem, Tag, fmt, SERIES, type ActionDef, type Column, type Series } from "@/components/bolt";
-import type { DayRow, ModelRow, Prices, ProjectRow, SeriesDef, SessionRow, Sum } from "./types";
+import { ActionButton, DataTable, Empty, Go, Loading, Problem, Tag, fmt, SERIES, useRunAction, type ActionDef, type Column, type Series } from "@/components/bolt";
+import type { Args } from "@/lib/api";
+import type { DayRow, HourRow, ModelRow, Prices, ProjectRow, SeriesDef, SessionRow, Sum, UsageFilter } from "./types";
 
-/** Where each thing's detail screen lives. */
+export type Range = "7" | "30" | "90" | "all";
+export const DEFAULT_RANGE: Range = "30";
+/** The views of the summary screen; each is a tab whose query the range travels with. */
+export type Tab = "overview" | "days" | "models" | "projects" | "prices" | "counting";
+
+/**
+ * What narrows a list of sessions or requests. Every field is optional and lives in the address, so a
+ * filtered list can be linked and Back works. `project: ""` is the group with no folder recorded.
+ */
+export interface ListFilter {
+  range?: Range;
+  day?: string;
+  from?: string;
+  to?: string;
+  runtime?: string;
+  hour?: string;
+  model?: string;
+  project?: string;
+  session?: string;
+  agent?: boolean;
+}
+
+/** How "" (no folder recorded) is spelled in the address, where an empty value would be dropped. */
+const NO_FOLDER = "none";
+
+function query(f: ListFilter, extra: Record<string, string | undefined> = {}): string {
+  const q = new URLSearchParams();
+  const dated = !!(f.day || f.from || f.to);
+  if (f.range && f.range !== DEFAULT_RANGE && !dated) q.set("range", f.range);
+  if (f.day) q.set("day", f.day);
+  if (f.from) q.set("from", f.from);
+  if (f.to) q.set("to", f.to);
+  if (f.runtime) q.set("runtime", f.runtime);
+  if (f.hour) q.set("hour", f.hour);
+  if (f.model) q.set("model", f.model);
+  if (f.project != null) q.set("project", f.project === "" ? NO_FOLDER : f.project);
+  if (f.session) q.set("session", f.session);
+  if (f.agent != null) q.set("agent", f.agent ? "yes" : "no");
+  for (const [k, v] of Object.entries(extra)) if (v) q.set(k, v);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/** Where each thing's screen lives. Filters go in the query, ids in the path (encoded with `fmt.enc`). */
 export const to = {
-  home: (range?: Range) => (range && range !== DEFAULT_RANGE ? `/usage?range=${range}` : "/usage"),
+  home: (range?: Range, tab?: Tab) => to.tab(tab ?? "overview", range),
+  // The overview is named in the query only when a range is too, so `/usage` on its own stays its address and the
+  // tab bar can tell "overview, 7 days" from "models, 7 days" (both carry the range).
+  tab: (tab: Tab, range?: Range, extra: Record<string, string | undefined> = {}) =>
+    `/usage${query({ range }, { tab: tab === "overview" && (!range || range === DEFAULT_RANGE) ? undefined : tab, ...extra })}`,
   day: (day: string) => `/usage/days/${day}`,
   model: (id: string) => `/usage/models/${fmt.enc(id)}`,
-  /** A request with no folder recorded has no project screen. */
+  /** A request with no folder recorded has no project screen; its sessions are listed instead. */
   project: (path: string | null | undefined) => (path ? `/usage/projects/${fmt.enc(path)}` : undefined),
-  sessions: (range?: Range, runtime?: string) => {
-    const q = new URLSearchParams();
-    if (range && range !== DEFAULT_RANGE) q.set("range", range);
-    if (runtime) q.set("runtime", runtime);
-    const s = q.toString();
-    return s ? `/usage/sessions?${s}` : "/usage/sessions";
-  },
+  sessions: (f: ListFilter = {}) => `/usage/sessions${query(f)}`,
+  requests: (f: ListFilter = {}) => `/usage/requests${query(f)}`,
+  files: (f: { runtime?: string; session?: string; changed?: boolean; duplicates?: boolean } = {}) =>
+    `/usage/files${query({ runtime: f.runtime, session: f.session }, { changed: f.changed ? "yes" : undefined, duplicates: f.duplicates ? "yes" : undefined })}`,
+  /** The Prices tab, with one model's row marked (or, for a model without a price, named at the top). */
+  prices: (range?: Range, model?: string) => to.tab("prices", range, { model }),
   session: (id: string) => `/sessions/${fmt.enc(id)}`,
   realProject: (path: string) => `/projects/${fmt.enc(path)}`,
 };
 
-export type Range = "7" | "30" | "90" | "all";
-export const DEFAULT_RANGE: Range = "30";
 const RANGES: { id: Range; label: string }[] = [
   { id: "7", label: "7 days" },
   { id: "30", label: "30 days" },
@@ -30,33 +75,135 @@ const RANGES: { id: Range; label: string }[] = [
   { id: "all", label: "All time" },
 ];
 
+const asRange = (r: string | null): Range | undefined => (r === "7" || r === "30" || r === "90" || r === "all" ? r : undefined);
+
 /** The range in the address (`?range=7`), 30 days when none is given. */
 export function useRange(): Range {
   const [params] = useSearchParams();
-  const r = params.get("range");
-  return r === "7" || r === "30" || r === "90" || r === "all" ? r : DEFAULT_RANGE;
+  return asRange(params.get("range")) ?? DEFAULT_RANGE;
+}
+
+/** The summary tab in the address (`?tab=models`), the overview when none is given. */
+export function useTab(): Tab {
+  const [params] = useSearchParams();
+  const t = params.get("tab");
+  return t === "days" || t === "models" || t === "projects" || t === "prices" || t === "counting" ? t : "overview";
+}
+
+/** The whole filter a list screen was opened with, read from the address. */
+export function useListFilter(): ListFilter {
+  const [params] = useSearchParams();
+  const get = (k: string) => params.get(k) || undefined;
+  const project = params.get("project");
+  const agent = params.get("agent");
+  const dated = !!(get("day") || get("from") || get("to"));
+  return {
+    // A day or a span is the scope; a range defaulted beside it would send links to the last 30 days instead.
+    range: dated ? undefined : (asRange(params.get("range")) ?? DEFAULT_RANGE),
+    day: get("day"),
+    from: get("from"),
+    to: get("to"),
+    runtime: get("runtime"),
+    hour: get("hour"),
+    model: get("model"),
+    project: project == null ? undefined : project === NO_FOLDER ? "" : project,
+    session: get("session"),
+    agent: agent === "yes" ? true : agent === "no" ? false : undefined,
+  };
+}
+
+/** The filter as the core takes it: the same names, with the range turned into `days` when no dates are given. */
+export function filterArgs(f: ListFilter): Args {
+  const args: Args = {};
+  if (f.day) args.day = f.day;
+  else if (f.from || f.to) {
+    if (f.from) args.from = f.from;
+    if (f.to) args.to = f.to;
+  } else args.days = rangeDays(f.range ?? DEFAULT_RANGE);
+  if (f.runtime) args.runtime = f.runtime;
+  if (f.hour) args.hour = f.hour;
+  if (f.model) args.model = f.model;
+  if (f.project != null) args.project = f.project;
+  if (f.session) args.session = f.session;
+  if (f.agent != null) args.agent = f.agent;
+  return args;
+}
+
+/**
+ * Where "No price" and "Priced" lead for a scope: the range's unpriced models, or the day's own screen (its
+ * By model table) for one day. A span has no models list of its own, so it gets no link rather than a wider one.
+ */
+export function unpricedTo(scope: ListFilter): string | undefined {
+  if (scope.day) return to.day(scope.day);
+  if (scope.from || scope.to) return undefined;
+  return to.tab("models", scope.range, { models: "unpriced" });
+}
+
+/** True when anything besides the dates narrows the list. */
+export const isNarrowed = (f: ListFilter) => !!(f.runtime || f.hour || f.model || f.project != null || f.session || f.agent != null);
+
+/** "in the last 30 days", "on Thu 24 Dec", "from 1 Dec to 24 Dec". */
+export function spanWords(f: ListFilter): string {
+  if (f.day) return `on ${dayLong(f.day)}`;
+  if (f.from && f.to) return f.from === f.to ? `on ${dayLong(f.from)}` : `from ${dayShort(f.from)} to ${dayShort(f.to)}`;
+  if (f.from) return `since ${dayLong(f.from)}`;
+  if (f.to) return `up to ${dayLong(f.to)}`;
+  return f.range === "all" ? "in all time" : `in ${rangeWords(f.range ?? DEFAULT_RANGE)}`;
 }
 
 export const rangeDays = (range: Range) => (range === "all" ? 0 : Number(range));
 export const rangeWords = (range: Range) => (range === "all" ? "all time" : `the last ${range} days`);
+export const runtimeLabel = (runtime: string) => (runtime === "claude" ? "Claude Code" : runtime === "codex" ? "Codex" : runtime);
 
-/** The range switch: one button per range, the current one marked. */
-export function rangeActions(current: Range, link: (r: Range) => string): ActionDef[] {
+/** The range switch: one button per range, the current one marked (none, when a day or a span is in force instead). */
+export function rangeActions(current: Range | undefined, link: (r: Range) => string): ActionDef[] {
   return RANGES.map((r) => ({ label: r.label, kind: "nav", to: link(r.id), current: r.id === current }));
 }
 
 export const rebuildAction: ActionDef = { label: "Rebuild index", kind: "change", cmd: "usage.rebuild", refresh: ["usage"] };
 
-/** Opens a price file at its source so a price can be added or corrected there. */
-export const pricesAction = (label: string, file?: string | null, primary?: boolean): ActionDef => ({
+/**
+ * Opens a price file (or the folder of them) so a price can be added or corrected at its source. A `change`,
+ * not a `launch`: a MacBolt-level file has no project context to ask for. Disabled, with the reason, until the folder exists.
+ */
+export const pricesAction = (prices: Pick<Prices, "source" | "dirExists">, label: string, file?: string | null, primary?: boolean): ActionDef => ({
   label,
-  kind: "launch",
+  kind: "change",
   cmd: "usage.open_prices",
   args: file ? { file } : {},
   tone: primary ? "primary" : "plain",
+  disabled: prices.dirExists === false,
+  reason: prices.dirExists === false ? `${prices.source} does not exist yet. Create it and add a <provider>.json file with a pricing block per model.` : undefined,
 });
 
 export const navAction = (label: string, path: string): ActionDef => ({ label, kind: "nav", to: path });
+
+/** Opens a file in the editor, after the core checks the path is one MacBolt may open. */
+export const openFileAction = (label: string, path: string): ActionDef => ({ label, kind: "change", cmd: "inspect.open", args: { path } });
+
+/**
+ * A path in a source column: a file opens in the editor, a folder shows in Finder. Anything else (a URL, a note),
+ * or a path known to be missing, is text.
+ */
+export function SourceLink({ path, folder, missing, children }: { path: string; folder?: boolean; missing?: boolean; children?: ReactNode }) {
+  const run = useRunAction();
+  const isPath = path.startsWith("/") || path.startsWith("~");
+  if (!isPath || missing) return <>{children ?? path}</>;
+  const action: ActionDef = { label: folder ? "Show in Finder" : "Open file", kind: "change", cmd: folder ? "inspect.reveal" : "inspect.open", args: { path } };
+  return (
+    <button
+      type="button"
+      className="cursor-pointer text-left font-mono text-xs break-all underline decoration-mute/60 underline-offset-2 hover:text-act hover:decoration-act"
+      title={folder ? "Show this folder in Finder" : "Open this file in your editor"}
+      onClick={(e) => {
+        e.stopPropagation();
+        void run(action);
+      }}
+    >
+      {children ?? path}
+    </button>
+  );
+}
 
 /** "Thu 24 Dec" for an ISO day, read as a local date (not as midnight UTC, which lands on the day before in the west). */
 function localDate(day: string): Date | null {
@@ -82,42 +229,43 @@ export function costText(s: Pick<Sum, "tokens" | "cost">): string {
   return s.cost == null ? "No price" : dollars(s.cost);
 }
 
-/** Cost with a short warning beside it when part of the tokens has no price. */
-export function CostValue({ sum }: { sum: Pick<Sum, "tokens" | "cost" | "pricedShare"> }) {
+/** The "No price" tag, leading to the Prices tab with the model named. */
+export function NoPrice({ model, range }: { model?: string | null; range?: Range }) {
+  const tag = <Tag tone="warn">No price</Tag>;
+  return model ? <Go to={to.prices(range, model)}>{tag}</Go> : tag;
+}
+
+/** The estimated cost alone; how much of the tokens it covers is the "Priced" row beside it. */
+export function CostValue({ sum, range }: { sum: Pick<Sum, "tokens" | "cost" | "topModel">; range?: Range }) {
   if (sum.tokens === 0) return <span className="text-mute">No usage</span>;
-  if (sum.cost == null) return <Tag tone="warn">No price</Tag>;
-  return (
-    <>
-      {dollars(sum.cost)}
-      {sum.pricedShare < 1 ? <span className="ml-1.5 text-xs font-normal text-mute">covers {percent(sum.pricedShare)} of tokens</span> : null}
-    </>
-  );
+  if (sum.cost == null) return <NoPrice model={sum.topModel} range={range} />;
+  return <>{dollars(sum.cost)}</>;
 }
 
-export interface Fact {
-  label: string;
-  value: ReactNode;
-  note?: ReactNode;
-  to?: string;
+/** "1 request", "24 requests". */
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${unit(n, one, many)}`;
+/** "request" or "requests", for a number already shown. */
+export const unit = (n: number, one: string, many = `${one}s`) => (n === 1 ? one : many);
+
+/**
+ * Words a screen reader hears after a bare number, without changing what is shown. Put a plain space before it
+ * (`{text} <Hidden>…</Hidden>`): the name is built from the text nodes, and a space inside the hidden span is lost.
+ */
+export function Hidden({ children }: { children: string }) {
+  return <span className="sr-only">{children}</span>;
 }
 
-/** One ruled row of facts: small label above, value below. Scrolls sideways on a narrow window. */
-export function Facts({ facts }: { facts: Fact[] }) {
-  return (
-    <div className="overflow-x-auto border-b border-hair">
-      <dl className="flex w-max min-w-full">
-        {facts.map((f) => (
-          <div key={f.label} className="border-r border-hair px-4 py-1.5 last:border-r-0">
-            <dt className="text-[10px] font-bold tracking-[0.08em] whitespace-nowrap text-mute uppercase">{f.label}</dt>
-            <dd className="font-semibold whitespace-nowrap">
-              {f.to ? <Go to={f.to}>{f.value}</Go> : f.value}
-              {f.note ? <span className="ml-1.5 text-xs font-normal text-mute">{f.note}</span> : null}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
+/** The one filter a list was narrowed by, in words: "Codex only", "at 09:00", "no folder recorded". */
+export function filterWords(f: UsageFilter | ListFilter | undefined): string[] {
+  if (!f) return [];
+  const out: string[] = [];
+  if (f.runtime) out.push(`${runtimeLabel(f.runtime)} only`);
+  if (f.hour) out.push(`at ${f.hour}:00`);
+  if (f.model) out.push(`model ${f.model}`);
+  if (f.project != null) out.push(f.project === "" ? "no folder recorded" : `in ${f.project.split("/").filter(Boolean).pop() ?? f.project}`);
+  if (f.session) out.push(`session ${f.session.slice(0, 8)}`);
+  if (f.agent != null) out.push(f.agent ? "by sub-agents" : "by the main transcript");
+  return out;
 }
 
 interface Readable {
@@ -187,24 +335,81 @@ export const KIND_SERIES: Series[] = [
   { key: "cacheRead", label: "Cache read" },
 ];
 
-/** The token and cost columns every breakdown table ends with. */
-export function sumColumns<T extends Sum>(withShare = true): Column<T>[] {
+/** The slice of a models table the address asks for (`?models=`): every model, the unpriced ones, or those past the top five. */
+export type ModelsPick = "all" | "unpriced" | "other";
+
+export function useModelsPick(): ModelsPick {
+  const [params] = useSearchParams();
+  const v = params.get("models");
+  return v === "unpriced" || v === "other" ? v : "all";
+}
+
+/** The rows a pick keeps. `own` holds the model ids drawn as their own chart series. */
+export function pickModels(rows: ModelRow[], pick: ModelsPick, own: Set<string | null>): ModelRow[] {
+  if (pick === "unpriced") return rows.filter((m) => !m.priced);
+  if (pick === "other") return rows.filter((m) => !own.has(m.id));
+  return rows;
+}
+
+/** The chips above a models table: All, No price (when any), Other models (when more than the chart draws). */
+export function modelsChips(rows: ModelRow[], own: Set<string | null>, pick: ModelsPick, link: (p: ModelsPick) => string): ActionDef[] {
+  const unpriced = rows.filter((m) => !m.priced).length;
+  const chip = (label: string, p: ModelsPick): ActionDef => ({ label, kind: "nav", to: link(p), current: p === pick });
+  return [chip("All", "all"), ...(unpriced ? [chip(`No price (${unpriced})`, "unpriced")] : []), ...(rows.length > own.size ? [chip("Other models", "other")] : [])];
+}
+
+export const modelsEmpty = (pick: ModelsPick, all: string) => (pick === "unpriced" ? "Every model here has a price" : pick === "other" ? "Every model here has its own colour in the chart" : all);
+
+/**
+ * A number that is a link to the rows it counts. The visible text is the number alone; `label` is what follows
+ * it for a screen reader ("sessions for Model A"), so the link is not one of many called "2".
+ */
+export function Count({ n, link, label }: { n: number; link?: string; label?: string }) {
+  const text = n.toLocaleString();
+  return link && n > 0 ? (
+    <Go to={link}>
+      {text}
+      {label ? <> <Hidden>{label}</Hidden></> : null}
+    </Go>
+  ) : (
+    <>{text}</>
+  );
+}
+
+/**
+ * The token and cost columns every breakdown table ends with. `noPriceModel` names the model a "No price" tag
+ * should lead to; by default the row's top model, which is unpriced whenever the whole row is.
+ */
+export function sumColumns<T extends Sum>(range?: Range, withShare = true, noPriceModel: (r: T) => string | null | undefined = (r) => r.topModel): Column<T>[] {
   const cols: Column<T>[] = [
     { key: "input", header: "Input", value: (r) => r.input, cell: (r) => tokens(r.input), align: "right" },
     { key: "output", header: "Output", value: (r) => r.output, cell: (r) => tokens(r.output), align: "right" },
     { key: "cacheWrite", header: "Cache write", value: (r) => r.cacheWrite, cell: (r) => tokens(r.cacheWrite), align: "right" },
     { key: "cacheRead", header: "Cache read", value: (r) => r.cacheRead, cell: (r) => tokens(r.cacheRead), align: "right" },
     { key: "tokens", header: "Tokens", value: (r) => r.tokens, cell: (r) => tokens(r.tokens), align: "right" },
-    { key: "cost", header: "Est. cost", value: (r) => r.cost, cell: (r) => (r.cost == null && r.tokens > 0 ? <Tag tone="warn">No price</Tag> : costText(r)), align: "right" },
+    { key: "cost", header: "Est. cost", value: (r) => r.cost, cell: (r) => (r.cost == null && r.tokens > 0 ? <NoPrice model={noPriceModel(r)} range={range} /> : costText(r)), align: "right" },
     { key: "priced", header: "Priced", value: (r) => r.pricedShare, cell: (r) => percent(r.pricedShare), align: "right" },
   ];
   if (withShare) cols.push({ key: "share", header: "Share", value: (r) => r.share, cell: (r) => percent(r.share), align: "right" });
   return cols;
 }
 
-const requests = <T extends Sum>(): Column<T> => ({ key: "requests", header: "Requests", value: (r) => r.requests, cell: (r) => r.requests.toLocaleString(), align: "right" });
+/** Requests and sessions as links to the lists behind them, narrowed to the row; `name` says whose they are. */
+const requestsCol = <T extends Sum>(link: (r: T) => ListFilter, name: (r: T) => string): Column<T> => ({
+  key: "requests",
+  header: "Requests",
+  value: (r) => r.requests,
+  cell: (r) => <Count n={r.requests} link={to.requests(link(r))} label={`${unit(r.requests, "request")} for ${name(r)}`} />,
+  align: "right",
+});
+const sessionsCol = <T extends Sum>(link: (r: T) => ListFilter, name: (r: T) => string): Column<T> => ({
+  key: "sessions",
+  header: "Sessions",
+  value: (r) => r.sessions,
+  cell: (r) => <Count n={r.sessions} link={to.sessions(link(r))} label={`${unit(r.sessions, "session")} for ${name(r)}`} />,
+  align: "right",
+});
 const active = <T extends Sum>(): Column<T> => ({ key: "active", header: "Active", value: (r) => r.activeSeconds, cell: (r) => (r.activeSeconds ? fmt.duration(r.activeSeconds) : ""), align: "right" });
-const sessionCount = <T extends Sum>(): Column<T> => ({ key: "sessions", header: "Sessions", value: (r) => r.sessions, align: "right" });
 const topModel = <T extends Sum>(): Column<T> => ({ key: "topModel", header: "Top model", value: (r) => r.topModel, cell: (r) => (r.topModel ? <Go to={to.model(r.topModel)}>{r.topModel}</Go> : null), mono: true });
 const topProject = <T extends Sum>(): Column<T> => ({
   key: "topProject",
@@ -216,24 +421,50 @@ const topProject = <T extends Sum>(): Column<T> => ({
   },
 });
 
-export function ModelsTable({ rows, prices, empty }: { rows: ModelRow[]; prices: Prices; empty: string }) {
+/** The row's one next action. */
+function RowAction({ action }: { action: ActionDef }) {
+  return <ActionButton action={action} />;
+}
+
+/**
+ * Models in a scope. `scope` is what the table is already narrowed to (a range, a day, a project), so the
+ * counts link to the sessions and requests of that model within it.
+ */
+export function ModelsTable({ rows, prices, empty, scope = {} }: { rows: ModelRow[]; prices: Prices; empty: string; scope?: ListFilter }) {
   const columns: Column<ModelRow>[] = [
     { key: "model", header: "Model", value: (m) => m.name },
     {
       key: "suggested",
       header: "Suggested",
       plain: true,
-      cell: (m) => <RowAction action={m.priced ? navAction("Open model", to.model(m.id)) : pricesAction("Add price", prices.files.length === 1 ? prices.files[0] : null, true)} />,
+      cell: (m) => <RowAction action={m.priced ? navAction("Open model", to.model(m.id)) : pricesAction(prices, "Add price", prices.files.length === 1 ? prices.files[0] : null, true)} />,
     },
-    sessionCount(),
-    requests(),
-    ...sumColumns<ModelRow>().filter((c) => c.key !== "priced"),
-    { key: "runtime", header: "Runtime", value: (m) => m.runtime },
+    sessionsCol((m) => ({ ...scope, model: m.id }), (m) => m.name),
+    requestsCol((m) => ({ ...scope, model: m.id }), (m) => m.name),
+    ...sumColumns<ModelRow>(scope.range, true, (m) => m.id).filter((c) => c.key !== "priced"),
+    {
+      key: "runtime",
+      header: "Runtime",
+      value: (m) => m.runtime,
+      cell: (m) =>
+        m.runtimes?.length ? (
+          <span className="inline-flex gap-2">
+            {m.runtimes.map((r) => (
+              <Go key={r} to={to.sessions({ ...scope, model: m.id, runtime: r })}>
+                {runtimeLabel(r)}
+              </Go>
+            ))}
+          </span>
+        ) : (
+          m.runtime
+        ),
+    },
     { key: "id", header: "Id", value: (m) => m.id, mono: true },
     { key: "last", header: "Last used", value: (m) => m.last, cell: (m) => fmt.ago(m.last) },
   ];
   return (
     <DataTable
+      id="usage.models"
       rows={rows}
       columns={columns}
       rowKey={(m) => m.id}
@@ -245,7 +476,7 @@ export function ModelsTable({ rows, prices, empty }: { rows: ModelRow[]; prices:
   );
 }
 
-export function ProjectsTable({ rows, empty }: { rows: ProjectRow[]; empty: string }) {
+export function ProjectsTable({ rows, empty, scope = {} }: { rows: ProjectRow[]; empty: string; scope?: ListFilter }) {
   const columns: Column<ProjectRow>[] = [
     { key: "project", header: "Project", value: (p) => p.projectName },
     {
@@ -255,49 +486,82 @@ export function ProjectsTable({ rows, empty }: { rows: ProjectRow[]; empty: stri
       cell: (p) => {
         if (p.known) return <RowAction action={navAction("Open project", to.realProject(p.project))} />;
         const link = to.project(p.project);
-        return link ? <RowAction action={navAction("See usage", link)} /> : null;
+        // No folder was recorded for these requests, so there is no project screen: the sessions themselves are the record.
+        return <RowAction action={link ? navAction("See usage", link) : navAction("See sessions", to.sessions({ ...scope, project: "" }))} />;
       },
     },
-    sessionCount(),
-    requests(),
+    sessionsCol((p) => ({ ...scope, project: p.project }), (p) => p.projectName),
+    requestsCol((p) => ({ ...scope, project: p.project }), (p) => p.projectName),
     active(),
-    ...sumColumns<ProjectRow>(),
+    ...sumColumns<ProjectRow>(scope.range),
     topModel(),
     { key: "last", header: "Last used", value: (p) => p.last, cell: (p) => fmt.ago(p.last) },
     { key: "folder", header: "Folder", value: (p) => p.project, mono: true },
   ];
   return (
     <DataTable
+      id="usage.projects"
       rows={rows}
       columns={columns}
       rowKey={(p) => p.project || "none"}
-      rowTo={(p) => to.project(p.project)}
+      rowTo={(p) => to.project(p.project) ?? to.sessions({ ...scope, project: "" })}
       projectOf={(p) => p.project || null}
       empty={{ title: empty }}
     />
   );
 }
 
-export function DaysTable({ rows, empty }: { rows: DayRow[]; empty: string }) {
+export function DaysTable({ rows, empty, scope = {} }: { rows: DayRow[]; empty: string; scope?: ListFilter }) {
   const used = rows.filter((d) => d.requests > 0).reverse();
   const columns: Column<DayRow>[] = [
     { key: "day", header: "Day", value: (d) => d.day, cell: (d) => dayLong(d.day) },
     { key: "suggested", header: "Suggested", plain: true, cell: (d) => <RowAction action={navAction("Open day", to.day(d.day))} /> },
-    { key: "cost", header: "Est. cost", value: (d) => d.cost, cell: (d) => (d.cost == null ? <Tag tone="warn">No price</Tag> : costText(d)), align: "right" },
-    sessionCount(),
+    { key: "cost", header: "Est. cost", value: (d) => d.cost, cell: (d) => (d.cost == null ? <NoPrice model={d.topModel} range={scope.range} /> : costText(d)), align: "right" },
+    sessionsCol((d) => ({ ...scope, range: undefined, day: d.day }), (d) => dayLong(d.day)),
     active(),
-    requests(),
-    ...sumColumns<DayRow>().filter((c) => c.key !== "cost"),
+    requestsCol((d) => ({ ...scope, range: undefined, day: d.day }), (d) => dayLong(d.day)),
+    ...sumColumns<DayRow>(scope.range).filter((c) => c.key !== "cost"),
     topProject(),
     topModel(),
   ];
-  return <DataTable rows={used} columns={columns} rowKey={(d) => d.day} rowTo={(d) => to.day(d.day)} empty={{ title: empty }} />;
+  return <DataTable id="usage.days" rows={used} columns={columns} rowKey={(d) => d.day} rowTo={(d) => to.day(d.day)} empty={{ title: empty }} />;
+}
+
+/** Hours of the day with usage, under the bars that draw them, so the same drill is reachable by keyboard. */
+export function HoursTable({ rows, scope = {}, empty }: { rows: HourRow[]; scope?: ListFilter; empty: string }) {
+  const used = rows.filter((h) => h.requests > 0);
+  const columns: Column<HourRow>[] = [
+    { key: "hour", header: "Hour", value: (h) => h.hour, cell: (h) => `${h.hour}:00` },
+    { key: "suggested", header: "Suggested", plain: true, cell: (h) => <RowAction action={navAction("See sessions", to.sessions({ ...scope, hour: h.hour }))} /> },
+    { key: "sessions", header: "Sessions", value: (h) => h.sessions, cell: (h) => <Count n={h.sessions} link={to.sessions({ ...scope, hour: h.hour })} label={`${unit(h.sessions, "session")} at ${h.hour}:00`} />, align: "right" },
+    { key: "requests", header: "Requests", value: (h) => h.requests, cell: (h) => <Count n={h.requests} link={to.requests({ ...scope, hour: h.hour })} label={`${unit(h.requests, "request")} at ${h.hour}:00`} />, align: "right" },
+    { key: "tokens", header: "Tokens", value: (h) => h.tokens, cell: (h) => tokens(h.tokens), align: "right" },
+    {
+      key: "cost",
+      header: "Est. cost",
+      value: (h) => h.cost,
+      cell: (h) =>
+        h.cost == null && h.tokens > 0 ? (
+          unpricedTo(scope) ? (
+            <Go to={unpricedTo(scope)!}>
+              <Tag tone="warn">No price</Tag>
+            </Go>
+          ) : (
+            <Tag tone="warn">No price</Tag>
+          )
+        ) : (
+          costText(h)
+        ),
+      align: "right",
+    },
+  ];
+  return <DataTable id="usage.hours" rows={used} columns={columns} rowKey={(h) => h.hour} rowTo={(h) => to.sessions({ ...scope, hour: h.hour })} empty={{ title: empty }} searchable={false} />;
 }
 
 /** A session by what it was about, or by its id when its transcript has no title. */
-export const sessionName = (s: Pick<SessionRow, "id" | "title">) => s.title || `Session ${s.id.slice(0, 8)}`;
+export const sessionName = (s: Pick<SessionRow, "id" | "title" | "name">) => s.name || s.title || `Session ${s.id.slice(0, 8)}`;
 
-export function SessionsTable({ rows, empty, searchable }: { rows: SessionRow[]; empty: string; searchable?: boolean }) {
+export function SessionsTable({ rows, empty, searchable, scope = {} }: { rows: SessionRow[]; empty: string; searchable?: boolean; scope?: ListFilter }) {
   const columns: Column<SessionRow>[] = [
     { key: "session", header: "Session", value: (s) => sessionName(s) },
     { key: "suggested", header: "Suggested", plain: true, cell: (s) => <RowAction action={navAction("Open session", to.session(s.id))} /> },
@@ -310,17 +574,32 @@ export function SessionsTable({ rows, empty, searchable }: { rows: SessionRow[];
         return link && s.projectName ? <Go to={link}>{s.projectName}</Go> : s.projectName;
       },
     },
-    { key: "runtime", header: "Runtime", value: (s) => s.runtimeLabel },
+    { key: "runtime", header: "Runtime", value: (s) => s.runtimeLabel, cell: (s) => <Go to={to.sessions({ ...scope, runtime: s.runtime })}>{s.runtimeLabel}</Go> },
     topModel(),
     { key: "first", header: "Started", value: (s) => s.first, cell: (s) => fmt.dateTime(s.first) },
     { key: "last", header: "Last request", value: (s) => s.last, cell: (s) => fmt.dateTime(s.last) },
     active(),
-    requests(),
-    ...sumColumns<SessionRow>(),
-    { key: "agents", header: "By agents", value: (s) => (s.tokens ? s.agentTokens / s.tokens : 0), cell: (s) => (s.agentTokens ? percent(s.agentTokens / s.tokens) : ""), align: "right" },
+    // The row's counts are within the table's scope (a day, a model, a range), so its request links keep that scope.
+    requestsCol<SessionRow>((s) => ({ ...scope, session: s.id }), sessionName),
+    ...sumColumns<SessionRow>(scope.range),
+    {
+      key: "agents",
+      header: "By agents",
+      value: (s) => (s.tokens ? s.agentTokens / s.tokens : 0),
+      cell: (s) =>
+        s.agentTokens ? (
+          <Go to={to.requests({ ...scope, session: s.id, agent: true })}>
+            {percent(s.agentTokens / s.tokens)} <Hidden>{`of tokens by sub-agents in ${sessionName(s)}`}</Hidden>
+          </Go>
+        ) : (
+          ""
+        ),
+      align: "right",
+    },
   ];
   return (
     <DataTable
+      id="usage.sessions"
       rows={rows}
       columns={columns}
       rowKey={(s) => `${s.runtime}:${s.id}`}
@@ -330,9 +609,4 @@ export function SessionsTable({ rows, empty, searchable }: { rows: SessionRow[];
       searchable={searchable}
     />
   );
-}
-
-/** The row's one next action. */
-function RowAction({ action }: { action: ActionDef }) {
-  return <ActionButton action={action} />;
 }

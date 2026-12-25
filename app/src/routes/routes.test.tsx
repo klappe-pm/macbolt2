@@ -1,5 +1,5 @@
 /// <reference types="node" />
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { matchRoutes } from "react-router-dom";
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,8 @@ import { built } from "./registry";
 const root = process.cwd();
 
 function files(dir: string, ext: RegExp): string[] {
+  // A domain may be one file without a folder of its own.
+  if (!existsSync(path.join(root, dir))) return [];
   return readdirSync(path.join(root, dir), { recursive: true, encoding: "utf8" })
     .filter((f) => ext.test(f) && !f.includes(".test."))
     .map((f) => path.join(dir, f));
@@ -56,7 +58,7 @@ function pageLinks() {
 /** Links the core puts in its answers (`to`): notifications, search results, suggested actions. */
 function coreLinks() {
   const base = "crates/bolt-core/src/domains";
-  return ["overview", "config", "planning"].flatMap((domain) =>
+  return ["overview", "config", "planning", "projects", "sessions", "agents", "deps", "reports", "views", "workspaces", "inspect"].flatMap((domain) =>
     [`${base}/${domain}.rs`, ...files(`${base}/${domain}`, /\.rs$/)].flatMap((file) => {
       const source = readFileSync(path.join(root, file), "utf8").split("#[cfg(test)]\nmod tests")[0];
       return [...source.matchAll(/"(\/[a-z][^"\s]*)"/g)]

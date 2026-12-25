@@ -5,6 +5,8 @@ import { PlanDetailScreen } from "./plan-detail";
 import { TodoDetailScreen } from "./todo-detail";
 import { TodosScreen } from "./todos";
 
+export { datasets } from "./datasets";
+
 /** Plan, To-dos and Calendar: three of the five views of the working day. */
 export const routes: RouteObject[] = [
   { path: "/plan", element: <PlanScreen /> },

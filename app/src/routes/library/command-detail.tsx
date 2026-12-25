@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -26,7 +27,7 @@ import {
 } from "@/components/bolt";
 import { filled } from "../filled";
 import { commandColumns } from "./commands-list";
-import { NEW, Pick, commandPath, projectPath, runAction, runsInLabel } from "./parts";
+import { FileSource, NEW, Pick, asksForProject, commandPath, dayOf, openFile, projectPath, runAction, runsInLabel } from "./parts";
 import type { CommandDetail, CommandDraft, CommandList, CommandRun } from "./types";
 
 interface ProjectRow {
@@ -37,7 +38,6 @@ interface ProjectRow {
 /** A day such as "2026-12-24" read at noon, so the label is that day in every time zone. */
 const dayLabel = (day: string) => fmt.day(`${day}T12:00`);
 
-const fileName = (path: string) => path.split("/").pop();
 
 /** Tall enough for the text and one more line, so a one-line command does not sit in an empty box. */
 const editorHeight = (text: string) => `${Math.min(320, (text.split("\n").length + 1) * 20 + 16)}px`;
@@ -102,9 +102,9 @@ function useDraftRows(draft: CommandDraft, set: (patch: Partial<CommandDraft>) =
   ];
 }
 
+/** A log of plain facts: no Suggested column. One time per run, with how long ago as a tooltip. */
 const historyColumns: Column<CommandRun & { n: number }>[] = [
-  { key: "at", header: "When", value: (r) => r.at, cell: (r) => fmt.dateTime(r.at) },
-  { key: "ago", header: "Ago", value: (r) => r.at, cell: (r) => fmt.ago(r.at) },
+  { key: "at", header: "When", value: (r) => r.at, cell: (r) => <span title={fmt.ago(r.at)}>{fmt.dateTime(r.at)}</span> },
   {
     key: "project",
     header: "Ran in",
@@ -112,13 +112,20 @@ const historyColumns: Column<CommandRun & { n: number }>[] = [
     cell: (r) => (r.project && r.projectName ? <Go to={projectPath(r.project)}>{r.projectName}</Go> : "Home folder"),
   },
   { key: "text", header: "Ran", value: (r) => r.text, mono: true },
+  // The report a run wrote opens in the editor; the core checks the path is inside a project.
+  { key: "report", header: "Report", hideBlank: true, value: (r) => r.report ?? "", cell: (r) => (r.report ? <FileSource path={r.report}>{r.report.split("/").pop()}</FileSource> : dash) },
   { key: "folder", header: "Folder", value: (r) => r.project ?? "", mono: true },
 ];
+
+const dash = <span className="text-mute/60">–</span>;
 
 function Detail({ id }: { id: string }) {
   const q = useCall<CommandDetail>("commands.get", { id });
   const context = useUi((s) => s.context);
   const navigate = useNavigate();
+  // The day whose runs are shown, from the address, so a bar or a "Last used" link can name it.
+  const [params, setParams] = useSearchParams();
+  const day = params.get("day");
   const [edit, setEdit] = useState<CommandDraft | null>(null);
   const [values, setValues] = useState<Record<string, string>>({});
   const data = q.data;
@@ -171,32 +178,46 @@ function Detail({ id }: { id: string }) {
     disabled: !dirty || !!missing(draft),
     reason: missing(draft) ?? "Nothing has changed.",
   };
+  const inFile = <FileSource path={data.file} />;
+  // The usage file is written by the first run from this app; before that there is nothing to open.
+  const inUsage = data.history.length ? <FileSource path={data.usageFile} /> : <Mono>{data.usageFile}</Mono>;
   const facts: FieldRow[] = [
     ...rows,
-    { field: "Runs next in", value: runsInLabel(data, context), source: data.runsIn === "context" ? "the header" : undefined },
+    { field: "Runs next in", value: runsInLabel(data, context), source: data.runsIn === "context" ? "the header's context" : <span>runsIn in {inFile}</span> },
     { field: "Asks for", value: data.asksFor.length ? data.asksFor.join(", ") : "Nothing", source: "<blanks> in the text" },
-    { field: "Report", value: data.report ? "Yes: what it prints is saved in the project it runs in, in the reports folder" : "No" },
-    { field: "Last used", value: data.lastUsed ? `${fmt.dateTime(data.lastUsed)} (${fmt.ago(data.lastUsed)})` : "Not run from here yet", source: fileName(data.usageFile) },
-    { field: "Used", value: data.timesUsed === 1 ? "1 time" : `${data.timesUsed} times`, source: fileName(data.usageFile) },
-    ...(data.firstUsed ? [{ field: "First used", value: fmt.dateTime(data.firstUsed), source: fileName(data.usageFile) }] : []),
     {
-      field: "File",
-      value: <Mono>{data.file}</Mono>,
-      source: data.categoryPath,
-      action: { label: "Open commands.json", kind: "launch", cmd: "settings.openDoc", args: { which: "commandsFile" } },
+      field: "Report",
+      value: data.report ? "Yes: what it prints is saved in the project it runs in, in the reports folder" : "No",
+      source: data.reportFrom === "file" ? <span>report in {inFile}</span> : "decided from the command text",
     },
+    // The time links to that day's runs below.
+    { field: "Last used", value: data.lastUsed ? <Go to={`${commandPath(data.id)}?day=${fmt.enc(dayOf(data.lastUsed))}`}>{`${fmt.dateTime(data.lastUsed)} (${fmt.ago(data.lastUsed)})`}</Go> : "Not run from here yet", source: inUsage },
+    { field: "Used", value: data.timesUsed === 1 ? "1 time" : `${data.timesUsed} times`, source: inUsage },
+    ...(data.firstUsed ? [{ field: "First used", value: fmt.dateTime(data.firstUsed), source: inUsage }] : []),
+    { field: "Place in the file", value: data.categoryPath, source: inFile },
+    { field: "File", value: <FileSource path={data.file} />, source: "commands.json", action: openFile(data.file, "Open commands.json") },
   ];
-  const history = data.history.map((r, n) => ({ ...r, n }));
+  const all = data.history.map((r, n) => ({ ...r, n }));
+  const history = day ? all.filter((r) => dayOf(r.at) === day) : all;
+  const showDay = (next: string | null) => {
+    const q = new URLSearchParams(params);
+    if (next) q.set("day", next);
+    else q.delete("day");
+    setParams(q, { replace: true });
+  };
   const differs = data.inDefaults && data.defaultCommand != null && data.defaultCommand.trim() !== data.command.trim();
 
   return (
     <Page
-      title={
-        <>
-          {data.title} {data.danger ? <Tag tone="stop">Asks first</Tag> : null}
-        </>
+      title={data.title}
+      sub={
+        <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          {data.danger ? <Tag tone="stop">Asks first</Tag> : null}
+          <span>
+            {data.categoryPath} · {asksForProject(data, context) ? `asks which project${context ? ` in ${context.name}` : ""} to run in` : `runs in ${runsInLabel(data, context)}`}
+          </span>
+        </span>
       }
-      sub={`${data.categoryPath} · ${data.runsIn === "context" && !context ? "asks which project to run in" : `runs in ${runsInLabel(data, context)}`}`}
       crumbs={crumbs}
       actions={[run, remove]}
     >
@@ -236,14 +257,14 @@ function Detail({ id }: { id: string }) {
               }}
             />
             {dirty ? (
-              <button className="underline" onClick={() => setEdit(null)}>
+              <Button size="xs" variant="outline" onClick={() => setEdit(null)}>
                 Discard changes
-              </button>
+              </Button>
             ) : null}
           </span>
         }
       >
-        <CodeEditor value={draft.command} onChange={(command) => setEdit({ ...draft, command })} language="text" height={editorHeight(draft.command)} />
+        <CodeEditor label="Command text" value={draft.command} onChange={(command) => setEdit({ ...draft, command })} language="text" height={editorHeight(draft.command)} />
       </Section>
       <Section title="Details">
         <FieldTable rows={facts} />
@@ -253,15 +274,42 @@ function Detail({ id }: { id: string }) {
           <DiffView left={data.command} right={data.defaultCommand ?? ""} leftLabel="Yours" rightLabel="Default" language="text" height={160} />
         </Section>
       ) : null}
-      <Section title="Runs by day" note={data.timesUsed ? `${data.timesUsed} in all, the last 30 days shown` : undefined}>
-        {history.length ? (
+      <Section
+        title="Runs by day"
+        note={
+          all.length ? (
+            <span className="inline-flex flex-wrap items-center gap-2">
+              {day ? (
+                <>
+                  <span>
+                    {history.length === 1 ? "1 run" : `${history.length} runs`} on {dayLabel(day)}
+                  </span>
+                  <Button size="xs" variant="outline" onClick={() => showDay(null)}>
+                    Show all days
+                  </Button>
+                </>
+              ) : (
+                <span>
+                  {data.timesUsed > all.length ? `${data.timesUsed} in all, the last ${all.length} listed` : `${data.timesUsed} in all`}, the last 30 days charted · pick a bar for that
+                  day's runs
+                </span>
+              )}
+              <FileSource path={data.usageFile} />
+            </span>
+          ) : undefined
+        }
+      >
+        {all.length ? (
           <>
-            <Bars data={data.byDay} series={[{ key: "runs", label: "Runs" }]} height={140} formatX={dayLabel} />
+            <Bars data={data.byDay} series={[{ key: "runs", label: "Runs" }]} height={140} formatX={dayLabel} onPick={(d) => showDay(String(d.day))} />
             <DataTable
+              id="command-runs"
               rows={history}
               columns={historyColumns}
               rowKey={(r) => `${r.at}-${r.n}`}
               rowTo={(r) => (r.project && r.projectName ? projectPath(r.project) : undefined)}
+              projectOf={(r) => r.project}
+              empty={{ title: `No runs on ${day ? dayLabel(day) : "that day"}`, body: data.timesUsed > all.length ? `Runs older than 30 days are not charted. The list keeps the last ${all.length} runs.` : "Runs older than 30 days are not charted, but every run is in the list.", action: { label: "Show all days", kind: "nav", to: commandPath(data.id) } }}
             />
           </>
         ) : (
@@ -270,7 +318,7 @@ function Detail({ id }: { id: string }) {
       </Section>
       {data.siblings.length ? (
         <Section title={`More in ${data.category}`} note={`${data.siblings.length} other commands`}>
-          <DataTable rows={data.siblings} columns={siblingColumns} rowKey={(c) => c.id} rowTo={(c) => commandPath(c.id)} tone={(c) => (c.danger ? "stop" : undefined)} searchable={false} />
+          <DataTable id="command-siblings" rows={data.siblings} columns={siblingColumns} rowKey={(c) => c.id} rowTo={(c) => commandPath(c.id)} tone={(c) => (c.danger ? "stop" : undefined)} searchable={false} />
         </Section>
       ) : null}
     </Page>
@@ -297,7 +345,7 @@ function NewCommand() {
   return (
     <Page title="Add a command" sub="Saved to your library, and shown in MacBolt for Mac too." crumbs={crumbs}>
       <Section title="Command text" note="Write <name> where a value should be asked for each time, such as git switch -c <branch>">
-        <CodeEditor value={draft.command} onChange={(command) => setDraft({ ...draft, command })} language="text" height={editorHeight(draft.command)} />
+        <CodeEditor label="Command text" value={draft.command} onChange={(command) => setDraft({ ...draft, command })} language="text" height={editorHeight(draft.command)} />
       </Section>
       <Section
         title="Details"

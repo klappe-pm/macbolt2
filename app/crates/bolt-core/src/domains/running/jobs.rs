@@ -47,6 +47,10 @@ pub struct PrintInfo {
     pub submitted_by: String,
     pub runs: Option<u64>,
     pub last_exit: Option<i64>,
+    /// `last exit code = (never exited)`: launchd says it has not ended yet.
+    pub never_exited: bool,
+    /// `last exit reason`, such as JETSAM_REASON_MEMORY_IDLE_EXIT. Print writes no exit code for these.
+    pub exit_reason: String,
     pub pid: Option<u32>,
     /// Variable names only. Values are dropped while parsing.
     pub env_names: Vec<String>,
@@ -109,7 +113,15 @@ pub fn parse_print(text: &str) -> PrintInfo {
             }
             "runs" => info.runs = value.parse().ok(),
             "pid" => info.pid = value.parse().ok(),
-            "last exit code" => info.last_exit = value.split(':').next().and_then(|n| n.trim().parse().ok()),
+            "last exit code" => {
+                info.never_exited = value.contains("never exited");
+                info.last_exit = value.split(':').next().and_then(|n| n.trim().parse().ok());
+            }
+            // "Killed: 9" or a bare number: a signal, kept as a negative code like `launchctl list` does.
+            "last terminating signal" if info.last_exit.is_none() => {
+                info.last_exit = value.rsplit(':').next().and_then(|n| n.trim().parse::<i64>().ok()).map(|n| -n.abs());
+            }
+            "last exit reason" => info.exit_reason = value.to_string(),
             _ => {}
         }
     }
@@ -293,7 +305,16 @@ pub fn next_run(cal: &[Cal], now: NaiveDateTime) -> Option<NaiveDateTime> {
 }
 
 fn local_iso(t: NaiveDateTime) -> Option<String> {
-    Local.from_local_datetime(&t).earliest().map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+    local_iso_in(&Local, t)
+}
+
+/// A local time as RFC 3339. A time inside a clock-change gap (02:30 on the spring-forward day) does not
+/// exist; launchd runs the job at the first real minute after it, so that is the time given.
+fn local_iso_in<Tz: TimeZone>(zone: &Tz, t: NaiveDateTime) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    (0..=180).find_map(|m| zone.from_local_datetime(&(t + chrono::Duration::minutes(m))).earliest()).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
 /// One row of the Background jobs screen.
@@ -402,12 +423,15 @@ pub fn build_job(
     let pid = listed.and_then(|l| l.0).or_else(|| print.and_then(|i| i.pid));
     let runs = print.and_then(|i| i.runs);
     // `launchctl print` knows "never exited"; `launchctl list` prints 0 for that, so prefer print.
+    // A job that ended on a signal (crash, SIGKILL, jetsam) has no exit code in print, only in the list.
     let last_exit = match print {
-        Some(info) => info.last_exit,
-        None => listed.and_then(|l| l.1),
+        Some(info) if info.last_exit.is_some() || info.never_exited => info.last_exit,
+        _ => listed.and_then(|l| l.1),
     };
+    // launchd ends idle on-demand jobs to free memory; that is how they are meant to stop.
+    let idle_exit = print.is_some_and(|i| i.exit_reason.contains("IDLE_EXIT"));
     let disabled = p.get("Disabled").and_then(|v| v.as_bool()).unwrap_or(false);
-    let failed = loaded && pid.is_none() && last_exit.unwrap_or(0) != 0;
+    let failed = loaded && pid.is_none() && last_exit.unwrap_or(0) != 0 && !idle_exit;
     let state = if pid.is_some() {
         "Running"
     } else if failed {
@@ -465,7 +489,7 @@ pub fn build_job(
         loaded,
         pid,
         state: state.to_string(),
-        last_exit_text: exit_text(last_exit, pid.is_some(), runs),
+        last_exit_text: if idle_exit && pid.is_none() { "Ended while idle (launchd freed its memory)".to_string() } else { exit_text(last_exit, pid.is_some(), runs) },
         last_exit,
         failed,
         runs,
@@ -501,11 +525,21 @@ fn print_target(scope: &str, uid: u32, label: &str) -> String {
     if scope == "system" { format!("system/{label}") } else { format!("gui/{uid}/{label}") }
 }
 
-fn read_all() -> Read {
+/// Reads the folders and asks launchd. When `launchctl list` itself fails, this is an error: without it
+/// every job would look unloaded and "Load" would be offered for jobs that are running.
+/// What `launchctl list` said, or why it must not be trusted. An empty map would make every job look
+/// unloaded and offer to load it again, so a failed read is an error, not an empty list.
+fn listed_jobs(out: &util::Output) -> Result<HashMap<String, (Option<u32>, Option<i64>)>> {
+    if !out.ok {
+        return Err(anyhow!("launchctl list did not answer (exit {}): {}", out.code, out.stderr.trim()));
+    }
+    Ok(parse_launchctl_list(&out.stdout))
+}
+
+fn read_all() -> Result<Read> {
     let uid = common::my_uid();
-    let (projects, listed) = rayon::join(ProjectIndex::load, || {
-        util::run(LAUNCHCTL, &["list"], None, 8).map(|o| parse_launchctl_list(&o.stdout)).unwrap_or_default()
-    });
+    let (projects, listed) = rayon::join(ProjectIndex::load, || listed_jobs(&util::run(LAUNCHCTL, &["list"], None, 8)?));
+    let listed = listed?;
     // (scope, label, plist path, plist)
     let mut found: Vec<(&'static str, String, Option<PathBuf>, Option<Map<String, Value>>)> = Vec::new();
     for (folder, scope) in folders() {
@@ -565,11 +599,11 @@ fn read_all() -> Read {
         let rank = |j: &Job| (!j.failed, j.pid.is_none(), !j.can_control, j.label.to_lowercase());
         rank(a).cmp(&rank(b))
     });
-    Read { jobs, plists: plist_map, prints: print_map, uid }
+    Ok(Read { jobs, plists: plist_map, prints: print_map, uid })
 }
 
 pub fn list(_args: &Value) -> Result<Value> {
-    let read = read_all();
+    let read = read_all()?;
     let jobs = &read.jobs;
     Ok(json!({
         "counts": {
@@ -614,7 +648,7 @@ fn plist_fields(plist: &Map<String, Value>, source: &str) -> Vec<Value> {
 pub fn get(args: &Value) -> Result<Value> {
     // Takes the row's id ("user:com.me.job") or just the label.
     let id: String = util::arg_opt(args, "id").or_else(|| util::arg_opt(args, "label")).ok_or_else(|| anyhow!("missing argument: id"))?;
-    let read = read_all();
+    let read = read_all()?;
     let Some(job) = read.jobs.iter().find(|j| j.id == id || j.label == id) else {
         return Ok(json!({ "found": false, "id": id, "reason": "That job is not loaded and has no plist file any more." }));
     };
@@ -629,8 +663,8 @@ pub fn get(args: &Value) -> Result<Value> {
         env.extend(names.iter().filter_map(|x| x.as_str().map(|s| s.to_string())));
     }
     let mut logs = Vec::new();
-    let mut by_day = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
+    let mut all_days: Vec<Vec<common::DayCount>> = Vec::new();
     for (kind, path) in [("Output", job.stdout_path.as_deref()), ("Errors", job.stderr_path.as_deref())] {
         let Some(path) = path else { continue };
         if seen.contains(&path) {
@@ -638,11 +672,11 @@ pub fn get(args: &Value) -> Result<Value> {
         }
         seen.push(path);
         let (tail, days) = common::read_log(path, 40);
-        if by_day.is_empty() {
-            by_day = days;
-        }
-        logs.push(json!({ "kind": kind, "which": if kind == "Output" { "out" } else { "err" }, "log": tail }));
+        // Each log carries its own counts, so a day is never said to be "further back" in a log that has no line on it.
+        logs.push(json!({ "kind": kind, "which": if kind == "Output" { "out" } else { "err" }, "log": tail, "byDay": days }));
+        all_days.push(days);
     }
+    let by_day = merge_days(&all_days);
     let target = print_target(&job.scope, read.uid, &job.label);
     Ok(json!({
         "found": true,
@@ -663,6 +697,15 @@ pub fn get(args: &Value) -> Result<Value> {
         "logByDay": by_day,
         "target": target,
     }))
+}
+
+/// The lines of several logs added up per day, oldest day first.
+fn merge_days(logs: &[Vec<common::DayCount>]) -> Vec<common::DayCount> {
+    let mut sum: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for d in logs.iter().flatten() {
+        *sum.entry(d.day.as_str()).or_default() += d.lines;
+    }
+    sum.into_iter().map(|(day, lines)| common::DayCount { day: day.to_string(), lines }).collect()
 }
 
 fn find_controllable<'a>(args: &Value, jobs: &'a [Job]) -> Result<&'a Job> {
@@ -708,7 +751,7 @@ fn start_in(args: &Value, jobs: &[Job], uid: u32) -> Result<Option<(Value, Vec<S
 
 pub fn start(args: &Value) -> Result<Value> {
     util::arg::<String>(args, "id")?;
-    let read = read_all();
+    let read = read_all()?;
     match start_in(args, &read.jobs, read.uid)? {
         Some((_, command, label)) if !command.is_empty() => {
             let refs: Vec<&str> = command.iter().map(|s| s.as_str()).collect();
@@ -749,7 +792,7 @@ fn stop_in(args: &Value, jobs: &[Job], uid: u32) -> Result<Option<(Value, Vec<St
 
 pub fn stop(args: &Value) -> Result<Value> {
     util::arg::<String>(args, "id")?;
-    let read = read_all();
+    let read = read_all()?;
     match stop_in(args, &read.jobs, read.uid)? {
         Some((_, command, label)) if !command.is_empty() => {
             let refs: Vec<&str> = command.iter().map(|s| s.as_str()).collect();
@@ -766,7 +809,7 @@ pub fn stop(args: &Value) -> Result<Value> {
 pub fn open_log(args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let which = util::arg_opt::<String>(args, "which").unwrap_or_else(|| "out".to_string());
-    let read = read_all();
+    let read = read_all()?;
     let job = read.jobs.iter().find(|j| j.id == id).ok_or_else(|| anyhow!("That job is not in the Background jobs list."))?;
     let path = match which.as_str() {
         "err" => job.stderr_path.as_ref().or(job.stdout_path.as_ref()),
@@ -788,12 +831,27 @@ pub fn open_log(args: &Value) -> Result<Value> {
     Ok(util::done(&format!("Opened {}", util::tilde(&full)), Some(&out)))
 }
 
+/// Opens the job's plist file in the editor. The path is the one the folder read gave, never one from the page.
+/// The job the page names and its plist file: the only file `jobs.openFile` and `jobs.reveal` ever touch.
+/// The path comes from the list, never from the page.
+fn plist_of<'a>(args: &Value, jobs: &'a [Job]) -> Result<(&'a Job, &'a str)> {
+    let id: String = util::arg(args, "id")?;
+    let job = jobs.iter().find(|j| j.id == id).ok_or_else(|| anyhow!("That job is not in the Background jobs list."))?;
+    let path = job.plist_path.as_deref().ok_or_else(|| anyhow!("{} has no plist file: it was loaded with launchctl.", job.label))?;
+    Ok((job, path))
+}
+
+/// Opens the job's plist file in the editor (previewed and guarded by `open_in_editor`).
+pub fn open_file(args: &Value) -> Result<Value> {
+    let read = read_all()?;
+    let (_, path) = plist_of(args, &read.jobs)?;
+    util::open_in_editor(args, Path::new(path), None)
+}
+
 /// Shows the job's plist file in Finder.
 pub fn reveal(args: &Value) -> Result<Value> {
-    let id: String = util::arg(args, "id")?;
-    let read = read_all();
-    let job = read.jobs.iter().find(|j| j.id == id).ok_or_else(|| anyhow!("That job is not in the Background jobs list."))?;
-    let path = job.plist_path.as_ref().ok_or_else(|| anyhow!("{} has no plist file: it was loaded with launchctl.", job.label))?;
+    let read = read_all()?;
+    let (job, path) = plist_of(args, &read.jobs)?;
     let preview = Preview { effect: format!("Shows {} in Finder.", job.plist_display.clone().unwrap_or_default()), command: util::shell_line("open", &["-R", path]), cwd: None, destructive: false };
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
@@ -953,6 +1011,75 @@ mod tests {
     }
 
     #[test]
+    fn a_job_ended_by_a_signal_is_failed_unless_launchd_ended_it_while_idle() {
+        let projects = ProjectIndex::from_paths(&[]);
+        // Print writes no `last exit code` for a signal; the list's -9 is the answer.
+        let jetsam = parse_print("gui/501/com.me.crashy = {\n\truns = 4\n\tlast exit reason = JETSAM_REASON_MEMORY_PERPROCESSLIMIT\n}\n");
+        assert_eq!((jetsam.last_exit, jetsam.never_exited), (None, false));
+        let crashed = build_job("loaded", "com.me.crashy", None, None, Some((None, Some(-9))), Some(&jetsam), &projects, now());
+        assert_eq!((crashed.state.as_str(), crashed.failed, crashed.last_exit), ("Failed", true, Some(-9)));
+        assert_eq!(crashed.last_exit_text, "Stopped by signal 9");
+        let segv = build_job("loaded", "com.me.segv", None, None, Some((None, Some(-11))), Some(&parse_print("x = {\n\truns = 1\n}\n")), &projects, now());
+        assert!(segv.failed);
+        // A terminating signal print does give is read too.
+        assert_eq!(parse_print("x = {\n\tlast terminating signal = Killed: 9\n}\n").last_exit, Some(-9));
+        // launchd freeing an idle on-demand job is how it is meant to stop.
+        let idle = parse_print("x = {\n\truns = 1\n\tlast exit reason = JETSAM_REASON_MEMORY_IDLE_EXIT\n}\n");
+        let idle = build_job("loaded", "com.me.idle", None, None, Some((None, Some(-9))), Some(&idle), &projects, now());
+        assert!(!idle.failed);
+        assert_eq!(idle.state, "Waiting");
+        assert!(idle.last_exit_text.contains("idle"));
+        // "(never exited)" still wins over the list's 0.
+        let print = parse_print(PRINT);
+        assert!(print.never_exited);
+        let never = build_job("loaded", "local.reviews", None, None, Some((None, Some(0))), Some(&print), &projects, now());
+        assert_eq!(never.last_exit, None);
+    }
+
+    /// A zone at UTC-8 that skips 02:00-02:59 on 14 Mar 2027 and is UTC-7 after it.
+    #[derive(Clone)]
+    struct SpringForward;
+    impl TimeZone for SpringForward {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &chrono::FixedOffset) -> Self {
+            SpringForward
+        }
+        fn offset_from_local_date(&self, _: &chrono::NaiveDate) -> chrono::LocalResult<chrono::FixedOffset> {
+            chrono::LocalResult::Single(chrono::FixedOffset::west_opt(8 * 3600).unwrap())
+        }
+        fn offset_from_local_datetime(&self, t: &NaiveDateTime) -> chrono::LocalResult<chrono::FixedOffset> {
+            let gap = NaiveDate::from_ymd_opt(2027, 3, 14).unwrap().and_hms_opt(2, 0, 0).unwrap();
+            if *t >= gap && *t < gap + chrono::Duration::hours(1) {
+                chrono::LocalResult::None
+            } else {
+                chrono::LocalResult::Single(chrono::FixedOffset::west_opt(if *t < gap { 8 } else { 7 } * 3600).unwrap())
+            }
+        }
+        fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> chrono::FixedOffset {
+            chrono::FixedOffset::west_opt(8 * 3600).unwrap()
+        }
+        fn offset_from_utc_datetime(&self, t: &NaiveDateTime) -> chrono::FixedOffset {
+            let change = NaiveDate::from_ymd_opt(2027, 3, 14).unwrap().and_hms_opt(10, 0, 0).unwrap();
+            chrono::FixedOffset::west_opt(if *t < change { 8 } else { 7 } * 3600).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_run_time_in_the_spring_forward_gap_moves_to_the_first_real_minute() {
+        let at = NaiveDate::from_ymd_opt(2027, 3, 14).unwrap().and_hms_opt(2, 30, 0).unwrap();
+        assert_eq!(local_iso_in(&SpringForward, at).as_deref(), Some("2027-03-14T03:00:00-07:00"));
+        let before = NaiveDate::from_ymd_opt(2027, 3, 13).unwrap().and_hms_opt(2, 30, 0).unwrap();
+        assert_eq!(local_iso_in(&SpringForward, before).as_deref(), Some("2027-03-13T02:30:00-08:00"));
+    }
+
+    #[test]
+    fn day_counts_of_several_logs_add_up() {
+        let d = |day: &str, lines| common::DayCount { day: day.into(), lines };
+        let merged = merge_days(&[vec![d("2026-12-24", 519)], vec![d("2026-12-23", 2), d("2026-12-24", 1)]]);
+        assert_eq!(merged, vec![d("2026-12-23", 2), d("2026-12-24", 520)]);
+    }
+
+    #[test]
     fn start_and_stop_preview_first_and_refuse_what_is_not_yours() {
         let jobs = sample_jobs();
         // Loaded: run it now.
@@ -976,5 +1103,27 @@ mod tests {
         assert!(start_in(&json!({ "id": "loaded:com.example.ShipIt" }), &jobs, 501).is_err());
         assert!(start_in(&json!({ "id": "user:com.apple.something" }), &jobs, 501).is_err());
         assert!(start_in(&json!({}), &jobs, 501).is_err());
+    }
+
+    #[test]
+    fn a_failed_launchctl_list_is_an_error_not_an_empty_list() {
+        let ok = util::Output { ok: true, code: 0, stdout: "PID\tStatus\tLabel\n-\t0\tcom.me.backup\n".into(), stderr: String::new() };
+        assert!(listed_jobs(&ok).unwrap().contains_key("com.me.backup"));
+        let failed = util::Output { ok: false, code: 1, stdout: String::new(), stderr: "Could not find service".into() };
+        let err = listed_jobs(&failed).unwrap_err().to_string();
+        assert!(err.contains("launchctl list did not answer (exit 1)"), "{err}");
+        assert!(err.contains("Could not find service"));
+    }
+
+    #[test]
+    fn open_file_and_reveal_use_the_plist_from_the_list_only() {
+        let jobs = sample_jobs();
+        let (job, path) = plist_of(&json!({ "id": "user:com.me.drift-report" }), &jobs).unwrap();
+        assert_eq!(job.label, "com.me.drift-report");
+        assert_eq!(path, "/Users/me/Library/LaunchAgents/com.me.drift-report.plist");
+        // Loaded without a file, unknown, or no id: refused before anything is opened.
+        assert!(plist_of(&json!({ "id": "loaded:local.reviews" }), &jobs).unwrap_err().to_string().contains("no plist file"));
+        assert!(plist_of(&json!({ "id": "user:com.nobody.here" }), &jobs).is_err());
+        assert!(plist_of(&json!({ "path": "/etc/passwd" }), &jobs).is_err());
     }
 }

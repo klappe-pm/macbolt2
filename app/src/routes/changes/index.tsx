@@ -4,6 +4,8 @@ import { RepoDetail } from "./repo-detail";
 import { Pulls } from "./pulls";
 import { PullDetail } from "./pull-detail";
 
+export { datasets } from "./datasets";
+
 /** Changes: local repositories against their remotes, and the pull requests that matter. */
 export const routes: RouteObject[] = [
   { path: "/repos", element: <Repos /> },

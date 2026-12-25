@@ -47,6 +47,42 @@ pub struct Data {
     pub sessions: Vec<SessionRef>,
     /// Requests that appeared in more than one transcript (a resumed session copies its history) and were counted once.
     pub duplicates: usize,
+    /// Per transcript file: how many of its requests were already counted from another file.
+    pub duplicates_by_file: HashMap<String, usize>,
+    /// Per transcript file: how many of its requests were counted from it.
+    pub counted_by_file: HashMap<String, usize>,
+}
+
+/// Narrows the requests a report or a session list is built from. Every field is optional; `project`
+/// set to `Some("")` means the requests with no folder recorded.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Filter {
+    /// 0 for Claude Code, 1 for Codex (the order of `RUNTIMES`).
+    pub runtime: Option<u8>,
+    pub hour: Option<u8>,
+    pub model: Option<String>,
+    pub project: Option<String>,
+    pub session: Option<String>,
+    /// Only requests made by sub-agents (true) or by the main transcript (false).
+    pub agent: Option<bool>,
+}
+
+impl Filter {
+    fn keeps(&self, e: &Flat, data: &Data) -> bool {
+        if self.runtime.is_some_and(|r| r != e.runtime) || self.hour.is_some_and(|h| h != e.hour) || self.agent.is_some_and(|a| a != e.agent) {
+            return false;
+        }
+        if self.model.as_ref().is_some_and(|m| &data.models[e.model as usize] != m) {
+            return false;
+        }
+        if self.project.as_ref().is_some_and(|p| &data.projects[e.project as usize].path != p) {
+            return false;
+        }
+        if self.session.as_ref().is_some_and(|s| &data.sessions[e.session as usize].id != s) {
+            return false;
+        }
+        true
+    }
 }
 
 pub const RUNTIMES: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
@@ -63,7 +99,11 @@ pub fn resolve_project(folder: &str, repos: &[PathBuf]) -> ProjectRef {
         Some(r) => (r.to_string_lossy().to_string(), true),
         None => match folder.find("/.claude/worktrees/") {
             Some(i) => (folder[..i].to_string(), false),
-            None => (folder.trim_end_matches('/').to_string(), false),
+            // "/" stays "/": trimmed to "" it would join the group with no folder recorded.
+            None => match folder.trim_end_matches('/') {
+                "" => ("/".to_string(), false),
+                trimmed => (trimmed.to_string(), false),
+            },
         },
     };
     let name = Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| root.clone());
@@ -82,7 +122,7 @@ pub fn flatten(index: &Index, repos: &[PathBuf], clock: &dyn Fn(i64) -> (NaiveDa
     // Main transcripts first, so a request copied into a sub-agent file stays with its session.
     let mut files: Vec<_> = index.files.iter().collect();
     files.sort_by_key(|(path, f)| (f.agent, path.as_str()));
-    for (_, file) in files {
+    for (path, file) in files {
         let runtime = if file.runtime == "codex" { 1u8 } else { 0u8 };
         let session = *session_at.entry((runtime, file.session.clone())).or_insert_with(|| {
             data.sessions.push(SessionRef { id: file.session.clone(), runtime });
@@ -114,9 +154,11 @@ pub fn flatten(index: &Index, repos: &[PathBuf], clock: &dyn Fn(i64) -> (NaiveDa
         for e in &file.events {
             if !seen.insert(e.0) {
                 data.duplicates += 1;
+                *data.duplicates_by_file.entry(path.clone()).or_default() += 1;
                 continue;
             }
             let (Some(model), Some(project)) = (models.get(e.2 as usize), projects.get(e.3 as usize)) else { continue };
+            *data.counted_by_file.entry(path.clone()).or_default() += 1;
             let (day, hour) = clock(e.1);
             data.events.push(Flat { ts: e.1, day, hour: hour.min(23) as u8, model: *model, project: *project, session, runtime, agent: file.agent, t: [e.4, e.5, e.6, e.7] });
         }
@@ -229,6 +271,8 @@ fn iso(ts: i64) -> Option<String> {
 pub enum Scope {
     /// The last N days including today, or everything.
     Range(Option<i64>),
+    /// The days `from..=to`.
+    Span(NaiveDate, NaiveDate),
     Day(NaiveDate),
     Model(String),
     Project(String),
@@ -241,15 +285,16 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn picked(&self, scope: &Scope) -> Vec<&Flat> {
+    fn picked(&self, scope: &Scope, filter: &Filter) -> Vec<&Flat> {
         let data = self.data;
-        let events = data.events.iter();
+        let events = data.events.iter().filter(|e| filter.keeps(e, data));
         match scope {
             Scope::Range(None) => events.collect(),
             Scope::Range(Some(days)) => {
                 let from = self.today - Duration::days((*days - 1).max(0));
                 events.filter(|e| e.day >= from).collect()
             }
+            Scope::Span(from, to) => events.filter(|e| e.day >= *from && e.day <= *to).collect(),
             Scope::Day(day) => events.filter(|e| e.day == *day).collect(),
             Scope::Model(id) => match data.models.iter().position(|m| m == id) {
                 Some(i) => events.filter(|e| e.model == i as u32).collect(),
@@ -299,11 +344,59 @@ impl Ctx<'_> {
         self.data.models.iter().map(|m| self.prices.find(m)).collect()
     }
 
-    /// The full breakdown for a scope. `session_cap` limits the session rows (most tokens first).
-    pub fn report(&self, scope: &Scope, session_cap: usize) -> Value {
+
+    fn scope_json(&self, scope: &Scope, span: Option<(NaiveDate, NaiveDate)>) -> Value {
+        let data = self.data;
+        let today = self.today;
+        match scope {
+            Scope::Range(days) => json!({ "kind": "range", "days": days, "from": span.map(|s| s.0.to_string()), "to": span.map(|s| s.1.to_string()) }),
+            Scope::Span(from, to) => json!({ "kind": "range", "days": Value::Null, "from": from.to_string(), "to": to.to_string() }),
+
+            Scope::Day(day) => {
+                let mut known: Vec<NaiveDate> = data.events.iter().map(|e| e.day).collect::<HashSet<_>>().into_iter().collect();
+                known.sort();
+                json!({
+                    "kind": "day", "day": day.to_string(), "weekday": day.weekday().to_string(),
+                    "previous": known.iter().rev().find(|d| *d < day).map(|d| d.to_string()),
+                    "next": known.iter().find(|d| *d > day).map(|d| d.to_string()),
+                    "isToday": *day == today,
+                })
+            }
+            Scope::Model(id) => {
+                let mut m = self.model_row(id);
+                m.insert("kind".into(), json!("model"));
+                m.insert("seen".into(), json!(data.models.iter().any(|x| x == id)));
+                Value::Object(m)
+            }
+            Scope::Project(path) => {
+                let p = data.projects.iter().find(|p| &p.path == path);
+                json!({
+                    "kind": "project", "project": path,
+                    "projectName": p.map(|p| p.name.clone()).unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone())),
+                    "known": p.map(|p| p.known).unwrap_or(false),
+                    "seen": p.is_some(),
+                })
+            }
+        }
+    }
+
+    /// The filter as the page sent it, so a list can say what it is narrowed to.
+    fn filter_json(filter: &Filter) -> Value {
+        json!({
+            "runtime": filter.runtime.map(|r| RUNTIMES[r as usize].0),
+            "hour": filter.hour.map(|h| format!("{h:02}")),
+            "model": filter.model,
+            "project": filter.project,
+            "session": filter.session,
+            "agent": filter.agent,
+        })
+    }
+
+    /// The full breakdown for a scope, narrowed by `filter`. `session_cap` limits the session rows (most tokens first).
+    pub fn report(&self, scope: &Scope, filter: &Filter, session_cap: usize) -> Value {
         let data = self.data;
         let rates = self.rates();
-        let mut picked = self.picked(scope);
+        let mut picked = self.picked(scope, filter);
 
         // Active time: within one session, the gap before each request when it is short.
         picked.sort_by_key(|e| (e.session, e.ts));
@@ -363,6 +456,7 @@ impl Ctx<'_> {
         // Days, oldest first, with the quiet days in between filled in so charts keep their shape.
         let span: Option<(NaiveDate, NaiveDate)> = match scope {
             Scope::Range(Some(days)) => Some((self.today - Duration::days((*days - 1).max(0)), self.today)),
+            Scope::Span(from, to) => Some((*from, *to)),
             Scope::Day(day) => Some((*day, *day)),
             _ => by_day.keys().next().zip(by_day.keys().next_back()).map(|(a, b)| (*a, *b)),
         };
@@ -392,10 +486,12 @@ impl Ctx<'_> {
             .map(|(id, g)| {
                 let mut row = self.model_row(&data.models[*id as usize]);
                 row.extend(g.json(data, all));
-                let runtimes: HashSet<u8> = g.sessions.iter().map(|s| data.sessions[*s as usize].runtime).collect();
-                let mut labels: Vec<&str> = runtimes.iter().map(|r| RUNTIMES[*r as usize].1).collect();
-                labels.sort();
+                let mut runtimes: Vec<u8> = g.sessions.iter().map(|s| data.sessions[*s as usize].runtime).collect::<HashSet<u8>>().into_iter().collect();
+                runtimes.sort();
+                let labels: Vec<&str> = runtimes.iter().map(|r| RUNTIMES[*r as usize].1).collect();
                 row.insert("runtime".into(), json!(labels.join(", ")));
+                // One value per cell on the page: the runtime ids, each a link to that runtime's sessions.
+                row.insert("runtimes".into(), json!(runtimes.iter().map(|r| RUNTIMES[*r as usize].0).collect::<Vec<_>>()));
                 Value::Object(row)
             })
             .collect();
@@ -472,37 +568,12 @@ impl Ctx<'_> {
         totals.insert("lastDay".into(), json!(by_day.iter().rev().find(|(_, g)| g.requests > 0).map(|(d, _)| d.to_string())));
         totals.insert("busiestHour".into(), json!(busiest));
 
-        let scope_json = match scope {
-            Scope::Range(days) => json!({ "kind": "range", "days": days, "from": span.map(|s| s.0.to_string()), "to": span.map(|s| s.1.to_string()) }),
-            Scope::Day(day) => {
-                let mut known: Vec<NaiveDate> = data.events.iter().map(|e| e.day).collect::<HashSet<_>>().into_iter().collect();
-                known.sort();
-                json!({
-                    "kind": "day", "day": day.to_string(), "weekday": day.weekday().to_string(),
-                    "previous": known.iter().rev().find(|d| *d < day).map(|d| d.to_string()),
-                    "next": known.iter().find(|d| *d > day).map(|d| d.to_string()),
-                    "isToday": *day == self.today,
-                })
-            }
-            Scope::Model(id) => {
-                let mut m = self.model_row(id);
-                m.insert("kind".into(), json!("model"));
-                m.insert("seen".into(), json!(data.models.iter().any(|x| x == id)));
-                Value::Object(m)
-            }
-            Scope::Project(path) => {
-                let p = data.projects.iter().find(|p| &p.path == path);
-                json!({
-                    "kind": "project", "project": path,
-                    "projectName": p.map(|p| p.name.clone()).unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone())),
-                    "known": p.map(|p| p.known).unwrap_or(false),
-                    "seen": p.is_some(),
-                })
-            }
-        };
+        let scope_json = self.scope_json(scope, span);
+        let filter_json = Self::filter_json(filter);
 
         json!({
             "scope": scope_json,
+            "filter": filter_json,
             "totals": totals,
             "series": series,
             "byDay": days,
@@ -512,6 +583,67 @@ impl Ctx<'_> {
             "byHour": hour_rows,
             "sessions": session_rows,
             "sessionCount": session_count,
+        })
+    }
+
+    /// Every request in a scope, newest first, narrowed by `filter` and capped at `cap`. The lowest record the
+    /// index holds: one model call with its tokens and estimated cost. `requestCount` is the true number.
+    pub fn requests(&self, scope: &Scope, filter: &Filter, cap: usize) -> Value {
+        let data = self.data;
+        let rates = self.rates();
+        let mut picked = self.picked(scope, filter);
+        picked.sort_by(|a, b| b.ts.cmp(&a.ts).then(a.session.cmp(&b.session)));
+        let mut total = Group::default();
+        for e in &picked {
+            total.add(e, rates[e.model as usize].map(|p| p.request(e.t)), 0);
+        }
+        let all = total.tokens();
+        let rows: Vec<Value> = picked
+            .iter()
+            .take(cap)
+            .enumerate()
+            .map(|(i, e)| {
+                let model = &data.models[e.model as usize];
+                let p = &data.projects[e.project as usize];
+                let s = &data.sessions[e.session as usize];
+                let price = rates[e.model as usize];
+                let tokens: u64 = e.t.iter().sum();
+                json!({
+                    "key": format!("{}:{}:{}", s.id, e.ts, i),
+                    "time": iso(e.ts),
+                    "day": e.day.to_string(),
+                    "hour": format!("{:02}", e.hour),
+                    "model": model,
+                    "modelName": price.map(|p| p.name.as_str()).unwrap_or(model),
+                    "priced": price.is_some(),
+                    "project": p.path,
+                    "projectName": p.name,
+                    "known": p.known,
+                    "session": s.id,
+                    "runtime": RUNTIMES[s.runtime as usize].0,
+                    "runtimeLabel": RUNTIMES[s.runtime as usize].1,
+                    "agent": e.agent,
+                    "input": e.t[0],
+                    "output": e.t[1],
+                    "cacheWrite": e.t[2],
+                    "cacheRead": e.t[3],
+                    "tokens": tokens,
+                    "cost": price.map(|p| (p.request(e.t) * 1_000_000.0).round() / 1_000_000.0),
+                })
+            })
+            .collect();
+        let span = match scope {
+            Scope::Range(Some(days)) => Some((self.today - Duration::days((*days - 1).max(0)), self.today)),
+            Scope::Span(from, to) => Some((*from, *to)),
+            Scope::Day(day) => Some((*day, *day)),
+            _ => None,
+        };
+        json!({
+            "scope": self.scope_json(scope, span),
+            "filter": Self::filter_json(filter),
+            "totals": total.json(data, all),
+            "requests": rows,
+            "requestCount": picked.len(),
         })
     }
 }
@@ -584,6 +716,8 @@ mod tests {
         assert_eq!(resolve_project("/w/application", &repos), ProjectRef { path: "/w/application".into(), name: "application".into(), known: false });
         assert_eq!(resolve_project("/gone/repo/.claude/worktrees/y", &repos).path, "/gone/repo");
         assert_eq!(resolve_project("", &repos).name, "No folder recorded");
+        // The root folder is a folder, not "no folder recorded".
+        assert_eq!(resolve_project("/", &repos), ProjectRef { path: "/".into(), name: "/".into(), known: false });
     }
 
     #[test]
@@ -600,7 +734,7 @@ mod tests {
         let data = sample_data();
         let prices = sample_prices();
         let ctx = Ctx { data: &data, prices: &prices, today: NaiveDate::from_ymd_opt(2026, 3, 4).unwrap() };
-        let r = ctx.report(&Scope::Range(None), 20);
+        let r = ctx.report(&Scope::Range(None), &Filter::default(), 20);
         let t = &r["totals"];
         assert_eq!(t["input"], 1_000_160);
         assert_eq!(t["output"], 1_000_020);
@@ -657,37 +791,92 @@ mod tests {
     }
 
     #[test]
+    fn filters_keep_only_the_matching_requests() {
+        let data = sample_data();
+        let prices = sample_prices();
+        let ctx = Ctx { data: &data, prices: &prices, today: NaiveDate::from_ymd_opt(2026, 3, 4).unwrap() };
+
+        let codex = ctx.report(&Scope::Range(None), &Filter { runtime: Some(1), ..Filter::default() }, 20);
+        assert_eq!(codex["totals"]["requests"], 1);
+        assert_eq!(codex["sessions"][0]["id"], "cx1");
+        assert_eq!(codex["filter"]["runtime"], "codex");
+
+        let nine = ctx.report(&Scope::Range(None), &Filter { hour: Some(9), ..Filter::default() }, 20);
+        assert_eq!(nine["totals"]["requests"], 3);
+        assert_eq!(nine["filter"]["hour"], "09");
+
+        let agents = ctx.report(&Scope::Range(None), &Filter { agent: Some(true), ..Filter::default() }, 20);
+        assert_eq!(agents["totals"]["tokens"], 50);
+
+        let both = ctx.report(&Scope::Day(NaiveDate::from_ymd_opt(2026, 3, 1).unwrap()), &Filter { model: Some("model-b".into()), ..Filter::default() }, 20);
+        assert_eq!(both["totals"]["requests"], 2);
+        assert_eq!(both["byModel"].as_array().unwrap().len(), 1);
+
+        let span = ctx.report(&Scope::Span(NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(), NaiveDate::from_ymd_opt(2026, 3, 3).unwrap()), &Filter::default(), 20);
+        assert_eq!(span["totals"]["requests"], 2);
+        assert_eq!(span["byDay"].as_array().unwrap().len(), 2);
+        assert_eq!((span["scope"]["kind"].as_str(), span["scope"]["days"].is_null(), span["scope"]["to"].as_str()), (Some("range"), true, Some("2026-03-03")));
+
+        // Models say which runtimes used them, one id per entry.
+        let r = ctx.report(&Scope::Range(None), &Filter::default(), 20);
+        assert_eq!(r["byModel"][0]["runtimes"], json!(["claude"]));
+        assert_eq!(data.duplicates_by_file.get("/c/-w-app/s2.jsonl"), Some(&1));
+        assert_eq!(data.counted_by_file.get("/c/-w-app/s1.jsonl"), Some(&3));
+    }
+
+    #[test]
+    fn requests_are_the_lowest_record() {
+        let data = sample_data();
+        let prices = sample_prices();
+        let ctx = Ctx { data: &data, prices: &prices, today: NaiveDate::from_ymd_opt(2026, 3, 4).unwrap() };
+        let r = ctx.requests(&Scope::Range(None), &Filter::default(), 4);
+        assert_eq!(r["requestCount"], 6);
+        let rows = r["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["time"], "2026-03-03T23:30:00Z");
+        assert_eq!(rows[0]["runtime"], "codex");
+        assert_eq!(rows[0]["cost"], Value::Null);
+        assert_eq!(rows[0]["tokens"], 60);
+        assert_eq!(r["totals"]["requests"], 6);
+        let agent = ctx.requests(&Scope::Range(None), &Filter { agent: Some(true), ..Filter::default() }, 10);
+        assert_eq!(agent["requests"][0]["session"], "s1");
+        assert_eq!(agent["requests"][0]["agent"], true);
+        let priced = ctx.requests(&Scope::Range(None), &Filter { model: Some("model-a".into()), ..Filter::default() }, 10);
+        assert!((priced["requests"][0]["cost"].as_f64().unwrap() - 4.2).abs() < 1e-9); // 1M cache write at 4 + 1M cache read at 0.2
+    }
+
+    #[test]
     fn scopes_narrow_the_report() {
         let data = sample_data();
         let prices = sample_prices();
         let ctx = Ctx { data: &data, prices: &prices, today: NaiveDate::from_ymd_opt(2026, 3, 4).unwrap() };
 
-        let recent = ctx.report(&Scope::Range(Some(2)), 20);
+        let recent = ctx.report(&Scope::Range(Some(2)), &Filter::default(), 20);
         assert_eq!(recent["totals"]["requests"], 2);
         assert_eq!(recent["byDay"].as_array().unwrap().len(), 2);
         assert_eq!(recent["scope"]["from"], "2026-03-03");
 
-        let day = ctx.report(&Scope::Day(NaiveDate::from_ymd_opt(2026, 3, 3).unwrap()), 20);
+        let day = ctx.report(&Scope::Day(NaiveDate::from_ymd_opt(2026, 3, 3).unwrap()), &Filter::default(), 20);
         assert_eq!(day["totals"]["requests"], 2);
         assert_eq!(day["scope"]["previous"], "2026-03-01");
         assert_eq!(day["scope"]["next"], Value::Null);
         assert_eq!(day["byHour"][23]["requests"], 1);
 
-        let model = ctx.report(&Scope::Model("model-b".into()), 20);
+        let model = ctx.report(&Scope::Model("model-b".into()), &Filter::default(), 20);
         assert_eq!(model["totals"]["tokens"], 150);
         assert_eq!(model["scope"]["priced"], false);
         assert_eq!(model["scope"]["seen"], true);
-        assert_eq!(ctx.report(&Scope::Model("nope".into()), 20)["scope"]["seen"], false);
+        assert_eq!(ctx.report(&Scope::Model("nope".into()), &Filter::default(), 20)["scope"]["seen"], false);
 
-        let project = ctx.report(&Scope::Project("/elsewhere/tool".into()), 20);
+        let project = ctx.report(&Scope::Project("/elsewhere/tool".into()), &Filter::default(), 20);
         assert_eq!(project["totals"]["requests"], 1);
         assert_eq!(project["scope"]["known"], false);
         assert_eq!(project["sessions"][0]["id"], "s2");
-        let none = ctx.report(&Scope::Project("/nowhere".into()), 20);
+        let none = ctx.report(&Scope::Project("/nowhere".into()), &Filter::default(), 20);
         assert_eq!(none["scope"]["seen"], false);
         assert_eq!(none["totals"]["tokens"], 0);
 
-        let capped = ctx.report(&Scope::Range(None), 1);
+        let capped = ctx.report(&Scope::Range(None), &Filter::default(), 1);
         assert_eq!(capped["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(capped["sessionCount"], 3);
 

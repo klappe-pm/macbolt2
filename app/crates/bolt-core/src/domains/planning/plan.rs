@@ -18,11 +18,16 @@ pub struct PlanFile {
 
 /// Every plan file of every project, read in parallel. Also returns how many folder files each project left out.
 pub fn read_all() -> (Vec<PlanFile>, Vec<(PathBuf, usize)>) {
+    read_all_capped(source::FOLDER_CAP)
+}
+
+/// `read_all` with the per-folder cap chosen by the caller.
+pub fn read_all_capped(cap: usize) -> (Vec<PlanFile>, Vec<(PathBuf, usize)>) {
     let today = source::today();
     let per_repo: Vec<(Vec<PlanFile>, (PathBuf, usize))> = source::repos()
         .par_iter()
         .map(|repo| {
-            let found = source::find_files(repo, Want::Plans);
+            let found = source::find_files_capped(repo, Want::Plans, cap);
             let files = found
                 .files
                 .iter()
@@ -79,8 +84,11 @@ fn list_row(repo: &Path, file: &Path, item: &Item, modified: Option<&str>) -> Va
     v
 }
 
-pub fn list(_args: &Value) -> Result<Value> {
-    let (files, skipped) = read_all();
+pub fn list(args: &Value) -> Result<Value> {
+    // `{"allFiles": true}` lifts the per-folder cap (still bounded), so the files a count said were "not read" can be read.
+    let all_files = util::arg_opt::<bool>(args, "allFiles").unwrap_or(false);
+    let cap = if all_files { source::FOLDER_CAP_ALL } else { source::FOLDER_CAP };
+    let (files, skipped) = read_all_capped(cap);
     let mut rows: Vec<(u8, std::cmp::Reverse<String>, String, usize, Value)> = Vec::new();
     let mut file_rows = Vec::new();
     let mut projects: Vec<Value> = Vec::new();
@@ -155,7 +163,8 @@ pub fn list(_args: &Value) -> Result<Value> {
         "projects": projects,
         "counts": { "items": open + done, "open": open, "done": done, "blocked": blocked, "due": due, "overdue": overdue, "files": files.len() },
         "reads": "PLAN.md, ROADMAP.md, *-plan.md, plans/**/*.md, docs/plans/**/*.md",
-        "folderCap": source::FOLDER_CAP,
+        "folderCap": cap,
+        "allFiles": all_files,
     }))
 }
 

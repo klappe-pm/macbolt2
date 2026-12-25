@@ -87,6 +87,10 @@ export interface NotHere {
 }
 
 export interface ProjectList {
+  /** False when no code folder is set, with `reason` and `fix`; the lists are then empty. */
+  available?: boolean;
+  reason?: string;
+  fix?: string;
   projects: Project[];
   counts: { all: number; active: number; inactive: number; archived: number; unregistered: number };
   notOnThisMac: NotHere[];
@@ -105,6 +109,10 @@ export interface Field {
   source: string | null;
   /** For a commit: when it was made. */
   at?: string;
+  /** For a commit: its id and who made it, each its own value. */
+  sha?: string;
+  author?: string;
+  /** For a commit: "sha · author", kept for older pages. */
   detail?: string;
   edit?: FieldEdit;
 }
@@ -155,6 +163,8 @@ export interface ProjectDetail {
   project: Project;
   details: Field[];
   git: Field[];
+  /** Set when `git status` failed or ran out of time: the branch, changes and upstream rows are then blank. */
+  gitProblem?: string | null;
   scripts: Script[];
   running: Listener[];
   launch: Field[];
@@ -168,4 +178,16 @@ export interface ProjectDetail {
   editors: string[];
   terminal: string;
   registry: RegistryState;
+}
+
+/** `projects.commits {id, day?, author?}`: the rows behind one bar of the chart or one contributor. */
+export interface CommitsAnswer {
+  project: string;
+  day: string | null;
+  author: string | null;
+  /** The most rows the core returns. */
+  cap: number;
+  /** True when there were more than `cap`: the newest are listed. */
+  truncated: boolean;
+  commits: Commit[];
 }

@@ -9,8 +9,17 @@ use std::collections::{HashMap, HashSet};
 /// The sources the notification list and the counts are built from.
 pub const KEYS: &[&str] = &[
     "sessions", "repos", "pullsYours", "pullsReview", "drift", "jobs", "todos", "plan", "domains", "ds", "accounts", "projects", "running",
-    "containers", "spaces", "setups",
+    "containers", "spaces", "setups", "usageBudget",
 ];
+
+/// Spend against the monthly budget from which on Needs you says to look, and from which on it is over.
+const BUDGET_WARN: f64 = 0.8;
+const BUDGET_OVER: f64 = 1.0;
+
+/// Tones that ask the operator to act: these count toward the bell. "none" is for information only.
+pub fn needs_operator(item: &Value) -> bool {
+    matches!(st(item, "tone"), "act" | "warn" | "stop")
+}
 
 /// A recently ended session is offered for resuming for this long.
 const RESUME_HOURS: i64 = 72;
@@ -143,7 +152,7 @@ fn sessions(src: &Sources, now: DateTime<Local>, out: &mut Vec<Notice>) {
             format!("{} ended with {} on {}", st(s, "runtime"), left.join(" and "), st(repo, "branch")),
             project,
             st(s, "projectName"),
-            "",
+            "none",
             format!("/sessions/{}", enc(id)),
             st(s, "lastActive"),
             launch("Resume session", "sessions.resume", json!({ "id": id }), project, ""),
@@ -209,13 +218,15 @@ fn repos(src: &Sources, out: &mut Vec<Notice>) {
         let to = format!("/repos/{}", enc(id));
         let (ahead, behind, conflicts) = (num(r, "ahead"), num(r, "behind"), num(r, "conflicts"));
         let branch = st(r, "branch");
-        let (rank, tone, title, detail, action) = if conflicts > 0 {
-            (1, "stop", format!("{} in {}", plural(conflicts, "conflict"), st(r, "name")), format!("A merge on {branch} is stuck"), nav("Resolve conflicts", &to))
+        // The state is part of the id, so dismissing "behind" never hides a conflict on the same repository later.
+        let (rank, state, tone, title, detail, action) = if conflicts > 0 {
+            (1, "conflict", "stop", format!("{} in {}", plural(conflicts, "conflict"), st(r, "name")), format!("A merge on {branch} is stuck"), nav("Resolve conflicts", &to))
         } else if ahead > 0 && behind > 0 {
-            (3, "warn", format!("{} has diverged", st(r, "name")), format!("{branch} is {ahead} ahead and {behind} behind {}", st(r, "upstream")), nav("Review diverged branch", &to))
+            (3, "diverged", "warn", format!("{} has diverged", st(r, "name")), format!("{branch} is {ahead} ahead and {behind} behind {}", st(r, "upstream")), nav("Review diverged branch", &to))
         } else if ahead > 0 && follows_other(r) {
             (
                 3,
+                "unpublished",
                 "act",
                 format!("{} not published in {}", plural(ahead, "commit"), st(r, "name")),
                 format!("{branch} follows {}, not a branch of its own", st(r, "upstream")),
@@ -224,6 +235,7 @@ fn repos(src: &Sources, out: &mut Vec<Notice>) {
         } else if ahead > 0 {
             (
                 3,
+                "push",
                 "act",
                 format!("{} to push in {}", plural(ahead, "commit"), st(r, "name")),
                 format!("{branch} is ahead of {}", st(r, "upstream")),
@@ -232,7 +244,8 @@ fn repos(src: &Sources, out: &mut Vec<Notice>) {
         } else if behind > 0 {
             (
                 6,
-                "",
+                "behind",
+                "none",
                 format!("{} is {} behind", st(r, "name"), plural(behind, "commit")),
                 format!("{branch} is behind {}", st(r, "upstream")),
                 change(&format!("Pull {behind}"), "repos.pull", json!({ "id": id }), id, ""),
@@ -240,13 +253,15 @@ fn repos(src: &Sources, out: &mut Vec<Notice>) {
         } else {
             continue;
         };
-        out.push(notice(rank, format!("repo:{id}"), "Repository", title, detail, id, st(r, "projectName"), tone, to, st(r, "lastCommitAt"), action));
+        out.push(notice(rank, format!("repo-{state}:{id}"), "Repository", title, detail, id, st(r, "projectName"), tone, to, st(r, "lastCommitAt"), action));
     }
 }
 
 fn drift(src: &Sources, out: &mut Vec<Notice>) {
     let items = src.list("drift", "items");
     let mut listed = 0usize;
+    // Which items are listed one by one, so the sums below count only the others.
+    let mut shown: HashSet<&str> = HashSet::new();
     let mut rest: Vec<(&str, i64)> = Vec::new();
     for tier in ["block", "decide"] {
         for d in items.iter().filter(|d| st(d, "tier") == tier) {
@@ -255,6 +270,7 @@ fn drift(src: &Sources, out: &mut Vec<Notice>) {
             }
             listed += 1;
             let id = st(d, "id");
+            shown.insert(id);
             let to = format!("/drift/{}", enc(id));
             let how = st(&d["suggested"], "how");
             let label = st(&d["suggested"], "label");
@@ -279,14 +295,12 @@ fn drift(src: &Sources, out: &mut Vec<Notice>) {
         }
     }
     // Everything not listed one by one is summed up per state, so the list stays short.
-    let mut skipped = 0usize;
+    let mut partly: HashSet<&str> = HashSet::new();
     for d in items {
         let tier = st(d, "tier");
-        if tier == "block" || tier == "decide" {
-            skipped += 1;
-            if skipped <= listed {
-                continue;
-            }
+        if (tier == "block" || tier == "decide") && shown.contains(st(d, "id")) {
+            partly.insert(st(d, "state"));
+            continue;
         }
         let state = st(d, "state");
         match rest.iter_mut().find(|(s, _)| *s == state) {
@@ -295,17 +309,20 @@ fn drift(src: &Sources, out: &mut Vec<Notice>) {
         }
     }
     for (state, n) in rest {
+        // "3 more files" when some of the same state are listed above: the list it opens holds those too.
+        let count = |one: &str| if partly.contains(state) { plural(n, one).replacen(' ', " more ", 1) } else { plural(n, one) };
         let (title, detail, action) = match state {
             "missing" => (
-                format!("{} switched on in source but not loaded here", plural(n, "option")),
+                format!("{} switched on in source but not loaded here", count("option")),
                 "A sync delivers them.".to_string(),
                 nav("Review sync", "/config/sync"),
             ),
-            "drifted" => (format!("{} differ from their source", plural(n, "file")), "Edited here or in the source since the last sync.".to_string(), nav("See what differs", "/drift")),
-            "unmanaged" => (format!("{} loaded here but not in the source", plural(n, "option")), "Adopt them into the source or leave them local.".to_string(), nav("Review", "/drift")),
+            "drifted" => (format!("{} differ from their source", count("file")), "Edited here or in the source since the last sync.".to_string(), nav("See what differs", "/drift?state=drifted")),
+            "unmanaged" => (format!("{} loaded here but not in the source", count("option")), "Adopt them into the source or leave them local.".to_string(), nav("Review", "/drift?state=unmanaged")),
             _ => continue,
         };
-        out.push(notice(10, format!("drift-sum:{state}"), "Drift", title, detail, "", "", "warn", "/drift".to_string(), "", action));
+        // The summed count opens exactly the rows it counts: the drift list narrowed to that state.
+        out.push(notice(10, format!("drift-sum:{state}"), "Drift", title, detail, "", "", "warn", format!("/drift?state={state}"), "", action));
     }
 }
 
@@ -320,6 +337,15 @@ fn jobs(src: &Sources, out: &mut Vec<Notice>) {
         let detail = if st(j, "lastExitText").is_empty() { "Its last run failed".to_string() } else { st(j, "lastExitText").to_string() };
         out.push(notice(1, format!("job:{id}"), "Job failed", st(j, "label").to_string(), detail, st(j, "project"), st(j, "projectName"), "stop", to, "", action));
     }
+}
+
+/// The file and line a notice was read from ("TODO.md:3"), as its own field: the page shows it in mono
+/// beside the due words instead of joining the two in one cell.
+fn sourced(source: &str, mut n: Notice) -> Notice {
+    if !source.is_empty() {
+        n.value["source"] = json!(source);
+    }
+    n
 }
 
 /// "Overdue by 2 days", "Due today", "Due in 1 day"; `None` when the date is further away or unreadable.
@@ -342,19 +368,20 @@ fn dated(src: &Sources, now: DateTime<Local>, out: &mut Vec<Notice>) {
         let Some((text, overdue)) = due_text(st(t, "due"), now) else { continue };
         let id = st(t, "id");
         let to = format!("/todos/{}", enc(id));
-        out.push(notice(
+        // The level is part of the id: a dismissed "due soon" comes back once it is overdue.
+        out.push(sourced(st(t, "source"), notice(
             if overdue { 1 } else { 4 },
-            format!("todo:{id}"),
+            format!("todo-{}:{id}", if overdue { "overdue" } else { "due" }),
             "To-do",
             clip(st(t, "text"), 100),
-            format!("{text} · {}", st(t, "source")),
+            text,
             st(t, "project"),
             st(t, "projectName"),
             if overdue { "stop" } else { "warn" },
             to.clone(),
             st(t, "due"),
             nav("Open to-do", &to),
-        ));
+        )));
     }
     for p in src.list("plan", "items") {
         if flag(p, "done") {
@@ -363,19 +390,19 @@ fn dated(src: &Sources, now: DateTime<Local>, out: &mut Vec<Notice>) {
         let Some((text, overdue)) = due_text(st(p, "due"), now) else { continue };
         let id = st(p, "id");
         let to = format!("/plan/{}", enc(id));
-        out.push(notice(
+        out.push(sourced(st(p, "source"), notice(
             if overdue { 1 } else { 4 },
-            format!("plan:{id}"),
+            format!("plan-{}:{id}", if overdue { "overdue" } else { "due" }),
             "Plan",
             clip(st(p, "text"), 100),
-            format!("{text} · {}", st(p, "source")),
+            text,
             st(p, "project"),
             st(p, "projectName"),
             if overdue { "stop" } else { "warn" },
             to.clone(),
             st(p, "due"),
             nav("Open plan item", &to),
-        ));
+        )));
     }
 }
 
@@ -388,12 +415,14 @@ fn renewals(src: &Sources, out: &mut Vec<Notice>) {
         let domain = st(d, "domain");
         let auto = d.get("autoRenew").and_then(|v| v.as_bool());
         let to = format!("/dns/{}", enc(domain));
-        let (tone, detail) = match (days < 0, auto) {
-            (true, _) => ("stop", format!("Expired {} ago", plural(-days, "day"))),
-            (_, Some(true)) => ("", format!("Renews by itself in {}", plural(days, "day"))),
-            _ => (if days <= 7 { "stop" } else { "warn" }, format!("Expires in {}, auto renew is not on", plural(days, "day"))),
+        let (state, tone, detail) = match (days < 0, auto) {
+            (true, _) => ("expired", "stop", format!("Expired {} ago", plural(-days, "day"))),
+            (_, Some(true)) => ("auto", "none", format!("Renews by itself in {}", plural(days, "day"))),
+            _ if days <= 7 => ("urgent", "stop", format!("Expires in {}, auto renew is not on", plural(days, "day"))),
+            _ => ("soon", "warn", format!("Expires in {}, auto renew is not on", plural(days, "day"))),
         };
-        out.push(notice(7, format!("renewal:{domain}"), "Renewal", domain.to_string(), detail, st(d, "project"), st(d, "projectName"), tone, to.clone(), st(d, "expires"), nav("Open domain", &to)));
+        let id = format!("renewal-{state}:{domain}");
+        out.push(notice(7, id, "Renewal", domain.to_string(), detail, st(d, "project"), st(d, "projectName"), tone, to.clone(), st(d, "expires"), nav("Open domain", &to)));
     }
 }
 
@@ -457,7 +486,33 @@ fn accounts(src: &Sources, out: &mut Vec<Notice>) {
     }
 }
 
-/// The whole list, most pressing first, then newest first.
+/// "$12.50", or "$120" once the cents stop mattering.
+fn dollars(usd: f64) -> String {
+    if usd < 10.0 { format!("${usd:.2}") } else { format!("${}", usd.round() as i64) }
+}
+
+/// The month's spend against the budget in Settings: a word at 80 per cent, a red row once it is over.
+fn budget(src: &Sources, out: &mut Vec<Notice>) {
+    let b = &src.get("usageBudget")["budget"];
+    let (Some(limit), Some(spent)) = (b.get("monthlyUsd").and_then(|v| v.as_f64()), b.get("spentThisMonthUsd").and_then(|v| v.as_f64())) else { return };
+    if limit <= 0.0 {
+        return;
+    }
+    let share = spent / limit;
+    if share < BUDGET_WARN {
+        return;
+    }
+    let month = st(b, "month");
+    let (rank, level, tone, title, label) = if share >= BUDGET_OVER {
+        (2, "over", "stop", "Over budget".to_string(), "Over budget")
+    } else {
+        (4, "near", "warn", "Check spend".to_string(), "Check spend")
+    };
+    let detail = format!("{} of {} this month ({}%)", dollars(spent), dollars(limit), (share * 100.0).round() as i64);
+    out.push(notice(rank, format!("budget-{level}:{month}"), "Spend", title, detail, "", "", tone, "/usage".to_string(), "", nav(label, "/usage")));
+}
+
+/// The whole list, most pressing first, then newest first. Every row has a tone; "none" is information only.
 pub fn build(src: &Sources, now: DateTime<Local>) -> Vec<Value> {
     let mut all = Vec::new();
     sessions(src, now, &mut all);
@@ -469,8 +524,39 @@ pub fn build(src: &Sources, now: DateTime<Local>) -> Vec<Value> {
     renewals(src, &mut all);
     design_system(src, &mut all);
     accounts(src, &mut all);
-    all.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| b.when.cmp(&a.when)));
+    budget(src, &mut all);
+    order(&mut all);
     all.into_iter().map(|n| n.value).collect()
+}
+
+/// Most pressing first, then newest first by the real instant: the sources write their times with
+/// different offsets ("Z", "-07:00"), and a due date has no time at all, so the text alone does not sort.
+fn order(all: &mut [Notice]) {
+    all.sort_by_cached_key(|n| (n.rank, std::cmp::Reverse(super::days::instant(&n.when))));
+}
+
+/// The list in three parts: what needs the operator (the bell), what is only worth knowing, and what
+/// was put aside.
+pub struct Split {
+    pub items: Vec<Value>,
+    pub later: Vec<Value>,
+    pub dismissed: Vec<Value>,
+}
+
+pub fn split(all: Vec<Value>, put_aside: &HashMap<String, super::dismissed::Entry>) -> Split {
+    let mut out = Split { items: Vec::new(), later: Vec::new(), dismissed: Vec::new() };
+    for mut item in all {
+        if let Some(e) = put_aside.get(st(&item, "id")) {
+            item["dismissedAt"] = json!(e.at);
+            item["until"] = json!(e.until);
+            out.dismissed.push(item);
+        } else if needs_operator(&item) {
+            out.items.push(item);
+        } else {
+            out.later.push(item);
+        }
+    }
+    out
 }
 
 /// How many of each kind, in the order the kinds first appear.
@@ -527,7 +613,27 @@ pub fn counts(src: &Sources, inbox: usize) -> Value {
     if src.has("setups") {
         m.insert("setups".into(), json!(src.list("setups", "setups").len()));
     }
+    if src.answered("views") {
+        m.insert("views".into(), json!(src.list("views", "views").len()));
+    }
+    if src.answered("agents") {
+        // Live agents: at work, or waiting on the operator. `agents.list` counts its session rows itself
+        // (`counts: {running, waiting, ..}`); the rows are counted only when it did not.
+        let c = &src.get("agents")["counts"];
+        let live = if c.is_object() { num(c, "running") + num(c, "waiting") } else { src.list("agents", "rows").iter().filter(|a| st(a, "kind") != "subagent" && matches!(agent_state(a), "running" | "waiting")).count() as i64 };
+        m.insert("agents".into(), json!(live));
+    }
+    if src.answered("reports") {
+        let r = src.get("reports");
+        m.insert("reports".into(), json!(r.get("total").and_then(|t| t.as_i64()).unwrap_or(rows(r, "reports").len() as i64)));
+    }
     Value::Object(m)
+}
+
+/// The agent manager says `status`; its contract also names the same thing `state`. Either reads.
+fn agent_state(a: &Value) -> &str {
+    let s = st(a, "status");
+    if s.is_empty() { st(a, "state") } else { s }
 }
 
 #[cfg(test)]
@@ -604,12 +710,68 @@ mod tests {
         ] }))]);
         let items = build(&src, now());
         assert_eq!(items.len(), 4);
-        assert_eq!(find(&items, "repo:/p/e")["action"], json!({ "label": "Publish the branch", "kind": "nav", "to": "/repos/%2Fp%2Fe" }), "never a one-click push to main");
-        let push = find(&items, "repo:/p/a");
+        assert_eq!(find(&items, "repo-unpublished:/p/e")["action"], json!({ "label": "Publish the branch", "kind": "nav", "to": "/repos/%2Fp%2Fe" }), "never a one-click push to main");
+        let push = find(&items, "repo-push:/p/a");
         assert_eq!(push["action"], json!({ "label": "Push 2 commits", "kind": "change", "cmd": "repos.push", "args": { "id": "/p/a" }, "project": "/p/a", "tone": "primary" }));
         assert_eq!(push["to"], "/repos/%2Fp%2Fa");
-        assert_eq!(find(&items, "repo:/p/b")["action"]["cmd"], "repos.pull");
-        assert_eq!(find(&items, "repo:/p/c")["action"]["kind"], "nav");
+        let behind = find(&items, "repo-behind:/p/b");
+        assert_eq!(behind["action"]["cmd"], "repos.pull");
+        assert_eq!(behind["tone"], "none", "being behind is worth knowing, not a thing to do");
+        assert!(!needs_operator(behind) && needs_operator(push));
+        assert_eq!(find(&items, "repo-diverged:/p/c")["action"]["kind"], "nav");
+    }
+
+    #[test]
+    fn every_notice_has_a_tone_and_only_the_pressing_ones_count() {
+        let src = Sources::of(vec![
+            ("sessions", json!({ "sessions": [
+                { "id": "s1", "status": "waiting", "title": "Fix", "runtime": "Claude Code", "project": "/p/a", "projectName": "a", "projectKnown": true, "lastActive": "2026-03-10T10:00:00Z", "canResume": true },
+                { "id": "s2", "status": "ended", "title": "Work", "runtime": "Codex", "project": "/p/b", "projectName": "b", "projectKnown": true, "lastActive": "2026-03-10T10:00:00Z", "canResume": true },
+            ] })),
+            ("repos", json!({ "repos": [
+                { "id": "/p/b", "name": "b", "branch": "main", "upstream": "origin/main", "changed": 2, "ahead": 0, "behind": 3, "conflicts": 0 },
+            ] })),
+            ("domains", json!({ "domains": [{ "domain": "auto.dev", "daysLeft": 20, "autoRenew": true }, { "domain": "gone.dev", "daysLeft": -2 }] })),
+        ]);
+        let all = build(&src, now());
+        assert!(all.iter().all(|i| !st(i, "tone").is_empty()), "{all:?}");
+        let s = split(all, &HashMap::new());
+        let ids = |v: &[Value]| v.iter().map(|i| st(i, "id").to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&s.items), vec!["session-waiting:s1", "renewal-expired:gone.dev"]);
+        assert_eq!(ids(&s.later), vec!["session-resume:s2", "repo-behind:/p/b", "renewal-auto:auto.dev"]);
+        assert!(s.dismissed.is_empty());
+    }
+
+    #[test]
+    fn put_aside_notices_are_set_apart_with_when_they_come_back() {
+        let src = Sources::of(vec![("repos", json!({ "repos": [
+            { "id": "/p/a", "name": "a", "branch": "main", "upstream": "origin/main", "ahead": 2, "behind": 0, "changed": 0, "conflicts": 0 },
+            { "id": "/p/b", "name": "b", "branch": "main", "upstream": "origin/main", "ahead": 1, "behind": 0, "changed": 0, "conflicts": 0 },
+        ] }))]);
+        let mut aside = HashMap::new();
+        aside.insert("repo-push:/p/a".to_string(), super::super::dismissed::Entry { at: "2026-03-10T09:00:00Z".into(), until: Some("2026-03-11T09:00:00Z".into()) });
+        aside.insert("repo-conflict:/p/b".to_string(), super::super::dismissed::Entry { at: "2026-03-01T09:00:00Z".into(), until: None });
+        let s = split(build(&src, now()), &aside);
+        assert_eq!(s.items.len(), 1, "a dismissal of another state of the same repository does not hide this one");
+        assert_eq!(s.items[0]["id"], "repo-push:/p/b");
+        assert_eq!(s.dismissed.len(), 1);
+        assert_eq!((s.dismissed[0]["id"].as_str(), s.dismissed[0]["until"].as_str(), s.dismissed[0]["dismissedAt"].as_str()), (Some("repo-push:/p/a"), Some("2026-03-11T09:00:00Z"), Some("2026-03-10T09:00:00Z")));
+    }
+
+    #[test]
+    fn spend_against_the_budget_warns_at_80_per_cent_and_stops_at_100() {
+        let at = |spent: f64| Sources::of(vec![("usageBudget", json!({ "available": true, "budget": { "monthlyUsd": 50, "spentThisMonthUsd": spent, "share": spent / 50.0, "month": "2026-03" } }))]);
+        assert!(build(&at(39.9), now()).is_empty());
+        let warn = build(&at(40.0), now());
+        assert_eq!(warn.len(), 1);
+        assert_eq!((warn[0]["id"].as_str(), warn[0]["tone"].as_str(), warn[0]["title"].as_str(), warn[0]["to"].as_str()), (Some("budget-near:2026-03"), Some("warn"), Some("Check spend"), Some("/usage")));
+        assert_eq!(warn[0]["detail"], "$40 of $50 this month (80%)");
+        let over = build(&at(62.5), now());
+        assert_eq!((over[0]["id"].as_str(), over[0]["tone"].as_str(), over[0]["title"].as_str()), (Some("budget-over:2026-03"), Some("stop"), Some("Over budget")));
+        assert_eq!(over[0]["detail"], "$63 of $50 this month (125%)");
+        assert_eq!(over[0]["action"], json!({ "label": "Over budget", "kind": "nav", "to": "/usage" }));
+        assert!(build(&Sources::of(vec![("usageBudget", json!({ "available": true, "budget": null }))]), now()).is_empty(), "no budget set");
+        assert_eq!(dollars(1.5), "$1.50");
     }
 
     #[test]
@@ -648,7 +810,31 @@ mod tests {
         let sum = find(&items, "drift-sum:missing");
         assert_eq!(sum["title"], "2 options switched on in source but not loaded here");
         assert_eq!(sum["action"], json!({ "label": "Review sync", "kind": "nav", "to": "/config/sync" }));
-        assert_eq!(find(&items, "drift-sum:unmanaged")["to"], "/drift");
+        assert_eq!(find(&items, "drift-sum:unmanaged")["to"], "/drift?state=unmanaged");
+        assert_eq!(find(&items, "drift-sum:unmanaged")["action"]["to"], "/drift?state=unmanaged");
+        assert_eq!(sum["to"], "/drift?state=missing");
+    }
+
+    #[test]
+    fn notices_of_one_rank_are_ordered_by_the_real_time() {
+        let n = |id: &str, at: &str| notice(1, id.into(), "Repository", id.into(), String::new(), "", "", "stop", "/".into(), at, Value::Null);
+        // 23:36 at -07:00 is 06:36 UTC the next day: newer than 04:00 UTC, older than 07:00 UTC.
+        let mut all = vec![n("pull", "2026-12-25T04:00:00Z"), n("repo", "2026-12-24T23:36:04-07:00"), n("later", "2026-12-25T07:00:00Z"), n("due", "2026-12-20"), n("none", "")];
+        order(&mut all);
+        assert_eq!(all.iter().map(|n| n.value["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["later", "repo", "pull", "due", "none"]);
+    }
+
+    #[test]
+    fn drift_sums_only_what_is_not_listed_one_by_one() {
+        let item = |id: String, tier: &str, state: &str| json!({ "id": id, "tier": tier, "state": state, "kindLabel": "Rule", "name": "x", "scopeName": "Global" });
+        // Decide items first in the list, block items after: block is listed first, so 10 decide items are left.
+        let mut items: Vec<Value> = (0..20).map(|i| item(format!("d{i}"), "decide", "missing")).collect();
+        items.extend((0..20).map(|i| item(format!("b{i}"), "block", "drifted")));
+        let src = Sources::of(vec![("drift", json!({ "items": items }))]);
+        let all = build(&src, now());
+        assert_eq!(all.iter().filter(|n| n["id"].as_str().unwrap().starts_with("drift:")).count(), DRIFT_CAP);
+        assert_eq!(find(&all, "drift-sum:missing")["title"], "10 more options switched on in source but not loaded here");
+        assert!(all.iter().all(|n| n["id"] != "drift-sum:drifted"), "every drifted item is listed, none is summed again");
     }
 
     #[test]
@@ -684,13 +870,16 @@ mod tests {
         let items = build(&src, now());
         let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
         assert_eq!(ids.len(), 8, "{ids:?}");
-        let todo = find(&items, "todo:task:/p/a/TODO.md:3:x");
-        assert_eq!((todo["detail"].as_str(), todo["tone"].as_str()), (Some("Overdue by 2 days · TODO.md:3"), Some("stop")));
-        assert_eq!(find(&items, "plan:/p/a/PLAN.md:9:q")["detail"], "Due in 1 day · PLAN.md:9");
+        let todo = find(&items, "todo-overdue:task:/p/a/TODO.md:3:x");
+        assert_eq!((todo["detail"].as_str(), todo["source"].as_str(), todo["tone"].as_str()), (Some("Overdue by 2 days"), Some("TODO.md:3"), Some("stop")));
+        let plan = find(&items, "plan-due:/p/a/PLAN.md:9:q");
+        assert_eq!((plan["detail"].as_str(), plan["source"].as_str()), (Some("Due in 1 day"), Some("PLAN.md:9")));
         let job = find(&items, "job:user:com.me.backup");
         assert_eq!((job["to"].as_str(), job["action"]["cmd"].as_str()), (Some("/jobs/user%3Acom.me.backup"), Some("jobs.start")));
-        assert_eq!(find(&items, "renewal:example.com")["detail"], "Expires in 5 days, auto renew is not on");
-        assert_eq!(find(&items, "renewal:auto.dev")["detail"], "Renews by itself in 20 days");
+        let urgent = find(&items, "renewal-urgent:example.com");
+        assert_eq!((urgent["detail"].as_str(), urgent["tone"].as_str()), (Some("Expires in 5 days, auto renew is not on"), Some("stop")));
+        assert_eq!(find(&items, "renewal-auto:auto.dev")["detail"], "Renews by itself in 20 days");
+        assert_eq!(find(&items, "renewal-auto:auto.dev")["tone"], "none");
         assert_eq!(find(&items, "ds-behind:/p/a")["to"], "/components/projects/%2Fp%2Fa");
         assert_eq!(find(&items, "ds-stale:/p/b")["action"]["cmd"], "ds.sync");
         let account = find(&items, "account:vercel");
@@ -717,6 +906,28 @@ mod tests {
         assert!(counts(&signed_out, 0).get("pulls").is_none(), "unknown is not zero");
         let c = counts(&src, 5);
         assert_eq!(c, json!({ "inbox": 5, "spaces": 1, "projects": 9, "sessions": 3, "pulls": 2, "repos": 2 }));
+    }
+
+    #[test]
+    fn counts_the_new_screens_from_their_own_lists() {
+        let src = Sources::of(vec![
+            ("views", json!({ "views": [{ "id": "a" }, { "id": "b" }] })),
+            // The shape `agents.list` really sends: session and subagent rows under `rows`, each with `state`, and its own counts.
+            ("agents", json!({ "available": true, "rows": [
+                { "id": "a", "kind": "session", "state": "running" }, { "id": "b", "kind": "session", "state": "waiting" }, { "id": "c", "kind": "session", "state": "idle" },
+                { "id": "a/sub", "kind": "subagent", "state": "running" }, { "id": "d", "kind": "session", "state": "finished" },
+            ], "counts": { "running": 1, "waiting": 1, "idle": 1, "finished": 1, "subagents": 1 } })),
+            ("reports", json!({ "total": 7, "reports": [{}] })),
+        ]);
+        let c = counts(&src, 0);
+        assert_eq!((c["views"].as_i64(), c["agents"].as_i64(), c["reports"].as_i64()), (Some(2), Some(2), Some(7)));
+        // Without counts the rows are read, sessions only: a subagent is part of its session, not a second agent.
+        let rows_only = Sources::of(vec![("agents", json!({ "rows": [{ "kind": "session", "state": "running" }, { "kind": "subagent", "state": "running" }, { "kind": "session", "status": "waiting" }] }))]);
+        assert_eq!(counts(&rows_only, 0)["agents"], 2);
+        let no_total = Sources::of(vec![("reports", json!({ "reports": [{}, {}] }))]);
+        assert_eq!(counts(&no_total, 0)["reports"], 2);
+        let broken = Sources::of(vec![("views", json!({ "available": false, "reason": "views.json could not be read", "views": [] }))]);
+        assert!(counts(&broken, 0).get("views").is_none(), "a source that could not be read leaves its number out");
     }
 
     #[test]

@@ -145,6 +145,7 @@ fn row(ctx: &Ctx, f: &AgentFile) -> Value {
     let suggested = match f.state {
         DRIFTED => json!({ "label": "Compare", "to": to, "tone": "primary" }),
         MISSING => json!({ "label": "Preview sync", "to": "/config/sync", "tone": "primary" }),
+        _ if f.source.as_deref().map(files::protected).unwrap_or(false) => json!({ "label": "Open", "to": to, "tone": "plain" }),
         _ => json!({ "label": "Edit", "to": to, "tone": "plain" }),
     };
     json!({
@@ -209,6 +210,8 @@ pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
         _ => vec![],
     };
     let edit_text = if target == "source" { source.clone() } else { loaded.clone() };
+    let edit_path = if target == "source" { source_path.clone() } else { Some(f.path.clone()) };
+    let etag = edit_text.as_ref().and_then(|_| edit_path.as_deref().and_then(files::etag_of));
     let delta = match (&loaded, &source) {
         (Some(l), Some(s)) => {
             let (only_l, only_s) = files::line_delta(l, s);
@@ -233,6 +236,7 @@ pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
             "editable": locked.is_none() && edit_text.is_some(),
             "reason": locked.or_else(|| edit_text.is_none().then(|| "There is no text to edit here.".to_string())),
             "language": "markdown",
+            "etag": etag,
         }),
     );
     o.insert("history".into(), files::history_json(&history));

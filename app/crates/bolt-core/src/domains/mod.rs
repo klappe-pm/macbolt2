@@ -13,8 +13,24 @@ pub mod planning;
 pub mod designsystem;
 pub mod library;
 pub mod overview;
+pub mod workspaces;
+pub mod views;
+pub mod agents;
+pub mod reports;
+pub mod deps;
+pub mod inspect;
 
 use serde_json::Value;
+
+/// The folder a source setting resolves to right now, blank or not. Settings shows it beside the field.
+pub fn source_in_use(key: &str) -> Option<std::path::PathBuf> {
+    match key {
+        "agentRuntimeConfig" => config::source_root(),
+        "stratarcRoot" => config::engine_root(),
+        "modelPricesDir" => Some(usage::prices_dir()),
+        _ => None,
+    }
+}
 
 pub type Handler = fn(&str, &Value) -> Option<anyhow::Result<Value>>;
 
@@ -31,4 +47,10 @@ pub const HANDLERS: &[Handler] = &[
     designsystem::dispatch,
     library::dispatch,
     overview::dispatch,
+    workspaces::dispatch,
+    views::dispatch,
+    agents::dispatch,
+    reports::dispatch,
+    deps::dispatch,
+    inspect::dispatch,
 ];

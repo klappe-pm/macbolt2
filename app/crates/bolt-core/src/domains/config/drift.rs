@@ -100,7 +100,7 @@ fn resolutions(kind: &str, state: &str, managed: bool, opt: Option<&Opt>, scope_
         (UNMANAGED, false) => {
             if opt.map(|o| o.extra.contains_key("retired")).unwrap_or(false) {
                 vec!["take-source"]
-            } else if matches!(kind, "skills" | "rules" | "agents" | "commands" | "mcp" | "plugins") {
+            } else if inventory::ADOPTABLE.contains(&kind) {
                 vec!["adopt"]
             } else {
                 vec![]
@@ -209,8 +209,13 @@ pub fn items(ctx: &Ctx) -> Result<Vec<Item>> {
 }
 
 /// Keeps the day each item was first seen, dropping items that are gone. Returns id to first-seen time.
+/// Where MacBolt remembers when it first saw each item.
+pub fn first_seen_file() -> std::path::PathBuf {
+    util::data_dir().join("config-drift-first-seen.json")
+}
+
 pub fn first_seen(ids: &[String], now: chrono::DateTime<chrono::Utc>) -> BTreeMap<String, String> {
-    let file = util::data_dir().join("config-drift-first-seen.json");
+    let file = first_seen_file();
     let old: BTreeMap<String, String> = util::read_json(&file).unwrap_or_default();
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let next: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), old.get(id).cloned().unwrap_or_else(|| stamp.clone()))).collect();
@@ -226,7 +231,14 @@ fn age_days(since: &str, now: chrono::DateTime<chrono::Utc>) -> f64 {
     chrono::DateTime::parse_from_rfc3339(since).map(|t| ((now - t.with_timezone(&chrono::Utc)).num_seconds().max(0) as f64 / 8640.0).round() / 10.0).unwrap_or(0.0)
 }
 
-fn resolution_json(how: &str, item: &Item) -> Value {
+/// True when taking the source for this item runs the full sync of every runtime and project, not one
+/// project's delivery. `resolve` and the refusal shown beside the button both ask this.
+fn needs_full_sync(ctx: &Ctx, item: &Item) -> bool {
+    !(item.scope != "global" && item.kind != "permissions" && ctx.rel(&format!("projects/roots/{}", item.scope)).is_dir())
+}
+
+/// `refused`: why the full sync would be refused now, for an item whose take-source runs it.
+fn resolution_json(how: &str, item: &Item, refused: Option<&str>) -> Value {
     let (label, destructive, explains) = match (how, item.state, item.managed) {
         ("take-source", MISSING, _) => ("Restore from source", true, "Runs the sync that delivers it."),
         ("take-source", UNMANAGED, _) => ("Sync to remove", true, "Runs the sync, which removes retired files."),
@@ -235,16 +247,17 @@ fn resolution_json(how: &str, item: &Item) -> Value {
         ("adopt", _, true) => ("Switch on in source", false, "Marks it as delivered to this scope in the control plane."),
         _ => ("Adopt into source", false, "Adds it to the source so it is managed from now on."),
     };
-    json!({ "how": how, "label": label, "destructive": destructive, "explains": explains })
+    json!({ "how": how, "label": label, "destructive": destructive, "explains": explains, "refused": if how == "take-source" { refused } else { None } })
 }
 
-fn item_json(ctx: &Ctx, item: &Item, since: &str, now: chrono::DateTime<chrono::Utc>, policy: &Policy) -> Value {
+fn item_json(ctx: &Ctx, item: &Item, since: &str, now: chrono::DateTime<chrono::Utc>, policy: &Policy, sync_refused: Option<&str>) -> Value {
     let age = age_days(since, now);
+    let refused = sync_refused.filter(|_| needs_full_sync(ctx, item));
     let to = format!("/drift/{}", inventory::urlencode(&item.id));
     let suggested = match (item.state, item.resolutions.first()) {
         (DRIFTED, _) => json!({ "label": "Compare", "to": to, "tone": "primary" }),
         (_, Some(how)) => {
-            let r = resolution_json(how, item);
+            let r = resolution_json(how, item, refused);
             json!({ "label": r["label"], "how": how, "tone": "primary" })
         }
         _ => json!({ "label": "Review", "to": to, "tone": "plain" }),
@@ -257,7 +270,7 @@ fn item_json(ctx: &Ctx, item: &Item, since: &str, now: chrono::DateTime<chrono::
         "scope": item.scope,
         "scopeName": item.scope_name,
         "project": item.project.as_ref().map(|p| p.to_string_lossy().to_string()),
-        "projectName": item.project.as_ref().map(|_| item.scope_name.clone()),
+        "projectName": item.project.as_ref().map(|p| if item.scope == "global" { p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| item.scope_name.clone()) } else { item.scope_name.clone() }),
         "state": item.state,
         "tier": item_tier(age, policy),
         "since": since,
@@ -269,7 +282,7 @@ fn item_json(ctx: &Ctx, item: &Item, since: &str, now: chrono::DateTime<chrono::
         "loaded": item.loaded.as_ref().map(|p| ctx.show(p)),
         "managed": item.managed,
         "suggested": suggested,
-        "resolutions": item.resolutions.iter().map(|h| resolution_json(h, item)).collect::<Vec<_>>(),
+        "resolutions": item.resolutions.iter().map(|h| resolution_json(h, item, refused)).collect::<Vec<_>>(),
     })
 }
 
@@ -283,7 +296,8 @@ pub fn list(ctx: &Ctx) -> Result<Value> {
     let now = chrono::Utc::now();
     let seen = first_seen(&all.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), now);
     let policy = policy(ctx);
-    let rows: Vec<Value> = all.iter().map(|i| item_json(ctx, i, seen.get(&i.id).map(|s| s.as_str()).unwrap_or(""), now, &policy)).collect();
+    let refused = sync::refusal(ctx);
+    let rows: Vec<Value> = all.iter().map(|i| item_json(ctx, i, seen.get(&i.id).map(|s| s.as_str()).unwrap_or(""), now, &policy, refused.as_deref())).collect();
     let ages: Vec<f64> = rows.iter().map(|r| r["ageDays"].as_f64().unwrap_or(0.0)).collect();
     let n = |s: &str| all.iter().filter(|i| i.state == s).count();
     let mut summary: BTreeMap<(String, &str), usize> = BTreeMap::new();
@@ -291,7 +305,11 @@ pub fn list(ctx: &Ctx) -> Result<Value> {
         *summary.entry((i.kind.clone(), i.state)).or_default() += 1;
     }
     let mut by_scope: BTreeMap<String, (String, usize, usize, usize)> = BTreeMap::new();
+    let mut scope_paths: BTreeMap<String, String> = BTreeMap::new();
     for i in &all {
+        if let Some(p) = &i.project {
+            scope_paths.entry(i.scope.clone()).or_insert_with(|| p.to_string_lossy().to_string());
+        }
         let e = by_scope.entry(i.scope.clone()).or_insert((i.scope_name.clone(), 0, 0, 0));
         match i.state {
             DRIFTED => e.1 += 1,
@@ -308,7 +326,8 @@ pub fn list(ctx: &Ctx) -> Result<Value> {
         "items": rows,
         "counts": { "total": all.len(), "drifted": n(DRIFTED), "missing": n(MISSING), "unmanaged": n(UNMANAGED) },
         "summary": summary.iter().map(|((kind, state), count)| json!({ "id": format!("{kind}|{state}"), "kind": kind, "kindLabel": inventory::kind_label(kind), "state": state, "count": count })).collect::<Vec<_>>(),
-        "byScope": by_scope.iter().map(|(id, (name, d, m, u))| json!({ "scope": id, "scopeName": name, "drifted": d, "missing": m, "unmanaged": u, "total": d + m + u })).collect::<Vec<_>>(),
+        "byScope": by_scope.iter().map(|(id, (name, d, m, u))| json!({ "scope": id, "scopeName": name, "project": scope_paths.get(id), "drifted": d, "missing": m, "unmanaged": u, "total": d + m + u })).collect::<Vec<_>>(),
+        "firstSeenFile": util::tilde(&first_seen_file()),
         "engineAvailable": sync::Engine::find(ctx).is_some(),
     }))
 }
@@ -325,10 +344,21 @@ fn opt_of(ctx: &Ctx, item: &Item) -> Result<(Vec<Scope>, Opt)> {
 pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let all = items(ctx)?;
-    let item = all.iter().find(|i| i.id == id).cloned().ok_or_else(|| anyhow!("That item is no longer drifting. Refresh the list."))?;
+    let Some(item) = all.iter().find(|i| i.id == id).cloned() else {
+        // Settled (or never drifting): a state, so a screen that just settled it shows that instead of the old record.
+        return Ok(json!({
+            "available": false,
+            "settled": true,
+            "id": id,
+            "reason": "This item is no longer drifting.",
+            "fix": "It was settled, or its loaded copy now matches the source. The Drift list shows what is left.",
+            "resolutions": [],
+        }));
+    };
     let now = chrono::Utc::now();
     let seen = first_seen(&all.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), now);
-    let mut out = item_json(ctx, &item, seen.get(&id).map(|s| s.as_str()).unwrap_or(""), now, &policy(ctx));
+    let refused = sync::refusal(ctx);
+    let mut out = item_json(ctx, &item, seen.get(&id).map(|s| s.as_str()).unwrap_or(""), now, &policy(ctx), refused.as_deref());
     let (mut left, mut right, mut note) = (None, None, None);
     let mut file_rows: Vec<Value> = Vec::new();
     let mut language = files::language_of(item.source.as_deref().unwrap_or(".md"));
@@ -364,13 +394,14 @@ pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
                     if let (Some(src), Some(loaded)) = (opt.source.as_ref().and_then(|s| ctx.rel(s).parent().map(|p| p.to_path_buf())), d.loaded.as_ref()) {
                         for f in inventory::tree_files(&src) {
                             let state = if !loaded.join(&f).exists() { "missing" } else if std::fs::read(loaded.join(&f)).ok() == std::fs::read(src.join(&f)).ok() { "in sync" } else { "drifted" };
-                            file_rows.push(json!({ "path": f, "state": state, "size": std::fs::metadata(src.join(&f)).map(|m| m.len()).ok() }));
+                            let rel = src.join(&f).strip_prefix(&ctx.root).ok().map(|r| r.to_string_lossy().to_string());
+                            file_rows.push(json!({ "path": f, "rel": rel, "state": state, "size": std::fs::metadata(src.join(&f)).map(|m| m.len()).ok() }));
                         }
                     }
                     if !opt.managed {
                         if let Some(loaded) = d.loaded.as_ref() {
                             for f in inventory::tree_files(loaded) {
-                                file_rows.push(json!({ "path": f, "state": "unmanaged", "size": std::fs::metadata(loaded.join(&f)).map(|m| m.len()).ok() }));
+                                file_rows.push(json!({ "path": f, "rel": Value::Null, "loaded": util::tilde(&loaded.join(&f)), "state": "unmanaged", "size": std::fs::metadata(loaded.join(&f)).map(|m| m.len()).ok() }));
                             }
                             left = files::shown_text(&loaded.join("SKILL.md")).0;
                         }
@@ -395,6 +426,9 @@ pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
     o.insert("language".into(), json!(language));
     o.insert("note".into(), json!(note));
     o.insert("files".into(), json!(file_rows));
+    o.insert("firstSeenFile".into(), json!(util::tilde(&first_seen_file())));
+    // The record carries the flag so the screen need not run the whole list to learn it.
+    o.insert("engineAvailable".into(), json!(sync::Engine::find(ctx).is_some()));
     o.insert("history".into(), files::history_json(&history));
     o.insert("optionTo".into(), json!(match item.kind.as_str() {
         "agentfile" => Some(format!("/config/item/agentfile/{}", inventory::urlencode(&item.opt_id))),
@@ -554,7 +588,7 @@ fn adopt(ctx: &Ctx, item: &Item, args: &Value) -> Result<Value> {
                 "runtimes": [runtime],
                 "owner": "operator",
                 "wanted": true,
-                "description": format!("Adopted {} from {} by MacBolt: it was registered there with no entry here. Installed by its own installer, not rendered by the engine.", chrono::Utc::now().format("%Y-%m-%d"), ctx.show(&loaded)),
+                "description": format!("Adopted {} from {} by MacBolt: it was registered there with no entry here. Installed by its own installer, not rendered by the engine.", chrono::Local::now().format("%Y-%m-%d"), ctx.show(&loaded)),
             });
             let path = files::source_file(ctx, "components.json", false)?;
             let text = std::fs::read_to_string(&path)?;
@@ -586,7 +620,7 @@ pub fn resolve(ctx: &Ctx, args: &Value) -> Result<Value> {
     match how.as_str() {
         "take-source" => {
             // The engine is what renders source into a runtime, so taking the source means running it.
-            if item.scope != "global" && ctx.rel(&format!("projects/roots/{}", item.scope)).is_dir() && item.kind != "permissions" {
+            if !needs_full_sync(ctx, &item) {
                 let mut a = args.clone();
                 a["project"] = json!(item.scope);
                 sync::run_project(ctx, &a)

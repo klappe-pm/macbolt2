@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { DataTable, DiffView, Empty, Go, Mono, Page, useCall, fmt, type Column } from "@/components/bolt";
 import { SourceEditor } from "./editor";
 import { MatrixSection } from "./matrix";
-import { Gate, Section, StateTag, SuggestedCell, SYNC_ACTIONS, SyncBanner, rowTone, stateWord, useTabs } from "./shared";
+import { FileRef, Gate, ScopeName, Section, StateTag, SuggestedCell, SYNC_ACTIONS, SyncBanner, rowTone, stateWord, useTabs } from "./shared";
 import type { AgentFile, AgentFileDetail, AgentFiles } from "./types";
 
 export const agentFileTo = (id: string) => `/config/item/agentfile/${fmt.enc(id)}`;
@@ -10,14 +10,14 @@ export const agentFileTo = (id: string) => `/config/item/agentfile/${fmt.enc(id)
 const columns: Column<AgentFile>[] = [
   { key: "name", header: "File", value: (f) => f.name, cell: (f) => <Go to={agentFileTo(f.id)}>{f.name}</Go> },
   { key: "suggested", header: "Suggested", plain: true, cell: (f) => <SuggestedCell suggested={f.suggested} /> },
-  { key: "scope", header: "Scope", value: (f) => f.scopeName },
+  { key: "scope", header: "Scope", value: (f) => f.scopeName, cell: (f) => <ScopeName name={f.scopeName} project={f.project} /> },
   { key: "readBy", header: "Read by", value: (f) => f.readBy },
   { key: "state", header: "State", value: (f) => stateWord(f.state), cell: (f) => <StateTag state={f.state} /> },
   { key: "lines", header: "Lines", value: (f) => f.lines, align: "right" },
   { key: "size", header: "Size", value: (f) => f.size, cell: (f) => fmt.bytes(f.size), align: "right" },
   { key: "modified", header: "Changed", value: (f) => f.modified ?? "", cell: (f) => fmt.ago(f.modified) },
-  { key: "path", header: "Path", value: (f) => f.path, mono: true },
-  { key: "source", header: "Source", value: (f) => f.source ?? "", cell: (f) => (f.source ? <Mono>{f.source}</Mono> : <span className="text-mute">Kept by the project</span>) },
+  { key: "path", header: "Path", value: (f) => f.path, cell: (f) => <FileRef path={f.path} /> },
+  { key: "source", header: "Source", value: (f) => f.source ?? "", cell: (f) => (f.source ? <FileRef rel={f.sourceRel}><Mono>{f.source}</Mono></FileRef> : <span className="text-mute">Kept by the project</span>) },
 ];
 
 /** Loaded beside source, then the editor that saves to the right place. Used on the detail screen. */
@@ -62,7 +62,7 @@ export function AgentFilesScreen() {
       <Gate q={q}>
         {(a) => (
           <>
-            <SyncBanner pending={a.pending} what="instruction files" />
+            <SyncBanner pending={a.pending} what={["instruction file", "instruction files"]} />
             <Section
               title={`${a.files.length} agent files`}
               note={[a.counts.drifted ? `${a.counts.drifted} differ from source` : "", a.counts.missing ? `${a.counts.missing} missing` : "", a.counts.unmanaged ? `${a.counts.unmanaged} kept by their project` : ""].filter(Boolean).join(" · ") || "all in sync"}
@@ -74,6 +74,7 @@ export function AgentFilesScreen() {
                 rowTo={(f) => agentFileTo(f.id)}
                 tone={(f) => rowTone(f.state === "unmanaged" ? undefined : f.state)}
                 projectOf={(f) => f.project}
+                id="config.agentfiles"
                 empty={{ title: "No instruction files found", body: "Run a sync to generate CLAUDE.md and AGENTS.md from the source.", action: { label: "Preview sync", kind: "nav", to: "/config/sync" } }}
               />
             </Section>

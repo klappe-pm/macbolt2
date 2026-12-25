@@ -163,7 +163,31 @@ pub fn owner(text: &str) -> Option<String> {
     if let Some(c) = OWNER_KEYED.captures(text) {
         return Some(c[1].to_string());
     }
-    OWNER_AT.captures(text).map(|c| c[1].to_string()).filter(|n| !n.eq_ignore_ascii_case("due"))
+    // A scoped package (`@types/node`) or anything in backticks is code, not a person.
+    OWNER_AT
+        .captures_iter(text)
+        .filter_map(|c| c.get(1))
+        .find(|m| !text[m.end()..].starts_with('/') && text[..m.start()].matches('`').count() % 2 == 0 && !m.as_str().eq_ignore_ascii_case("due"))
+        .map(|m| m.as_str().to_string())
+}
+
+/// How many `"` in `text` open or close a string: a quote after an odd run of backslashes is escaped.
+fn unescaped_quotes(text: &str) -> usize {
+    let mut count = 0;
+    let mut slashes = 0;
+    for ch in text.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '"' => {
+                if slashes % 2 == 0 {
+                    count += 1;
+                }
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+    }
+    count
 }
 
 /// Turns a status as written ("INPRG", "done; not tested", "BLOCKED") into one of four words.
@@ -495,7 +519,11 @@ pub fn parse_code_note(grep_line: &str) -> Option<CodeNote> {
     let c = NOTE.captures(content)?;
     // An odd number of quotes before the marker means it sits inside a string (a test fixture, a message).
     let before = &content[..c.get(1)?.start()];
-    if before.matches('"').count() % 2 == 1 || before.matches('`').count() % 2 == 1 {
+    if unescaped_quotes(before) % 2 == 1 || before.matches('`').count() % 2 == 1 {
+        return None;
+    }
+    // "TODO, FIXME and HACK ..." or "TODO/FIXME" is prose about the markers, not a note.
+    if content[c.get(1)?.end()..].starts_with([',', '/']) {
         return None;
     }
     let mut text = c[3].trim().to_string();
@@ -731,6 +759,9 @@ mod tests {
         assert_eq!(owner("Review the mocks @kevin").as_deref(), Some("kevin"));
         assert_eq!(owner("Owner: lead").as_deref(), Some("lead"));
         assert_eq!(owner("mail a@b.co"), None);
+        assert_eq!(owner("Upgrade @types/node to 22"), None);
+        assert_eq!(owner("Upgrade @types/node to 22 @kevin").as_deref(), Some("kevin"));
+        assert_eq!(owner("Run `npx @scope` first"), None);
     }
 
     #[test]
@@ -754,6 +785,12 @@ mod tests {
         assert!(parse_code_note("a.ts:9:const re = /TODO|FIXME/;").is_none());
         assert!(parse_code_note("t.py:29:    text = \"Intro. // TODO rewrite this\\nNext line.\"").is_none());
         assert!(parse_code_note("a.ts:3:call(\"x\"); // TODO check the answer").is_some());
+        // An escaped quote does not close the string around the marker.
+        assert!(parse_code_note("p.rs:7:    x(\"t.py:29: text = \\\"Intro. // TODO rewrite\\\"\")").is_none());
+        assert!(parse_code_note("a.rs:1:let s = \"a \\\\\"; // TODO after an escaped backslash").is_some());
+        // Prose about the markers is not a note.
+        assert!(parse_code_note("todos.rs:119:/// TODO, FIXME and HACK comments in the files git tracks.").is_none());
+        assert!(parse_code_note("a.rs:4:// TODO/FIXME scanner").is_none());
     }
 
     #[test]

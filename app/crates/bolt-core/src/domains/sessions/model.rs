@@ -38,6 +38,10 @@ pub struct Summary {
     pub subagents: u32,
     /// True when the last thing in the transcript is the agent finishing its turn.
     pub ended_turn: bool,
+    /// How the transcript ends, for a session whose process is idle: "question" (the agent's last text
+    /// asks something, or it called AskUserQuestion), "permission" (a tool call has no result yet, so the
+    /// runtime is waiting for approval) or "turn-ended" (it finished and said so). Empty when nothing was read.
+    pub last_turn: String,
     pub permission_mode: String,
     pub version: String,
     pub entrypoint: String,
@@ -82,6 +86,8 @@ pub struct Entry {
     pub role: &'static str,
     pub time: String,
     pub text: String,
+    /// The line of the transcript it was read from, counted from 1. Lets the page open the file there.
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -107,6 +113,8 @@ pub struct Parsed {
     pub last_reply_time: String,
     pub timeline: Vec<Entry>,
     pub prs: Vec<PullRequest>,
+    /// The transcript line being read, counted from 1. The parsers set it; `say` records it.
+    pub at_line: usize,
     first: Option<DateTime<Utc>>,
     last: Option<DateTime<Utc>>,
 }
@@ -149,7 +157,7 @@ impl Parsed {
     }
 
     pub fn say(&mut self, role: &'static str, time: &str, text: &str) {
-        self.timeline.push(Entry { role, time: time.to_string(), text: clip(&redact(text), 240) });
+        self.timeline.push(Entry { role, time: time.to_string(), text: clip(&redact(text), 240), line: self.at_line });
     }
 
     /// Fills in the totals once every line has been read.
@@ -182,6 +190,53 @@ impl Parsed {
     pub fn has_content(&self) -> bool {
         self.summary.turns > 0 || self.summary.replies > 0
     }
+}
+
+pub const QUESTION: &str = "question";
+pub const PERMISSION: &str = "permission";
+pub const TURN_ENDED: &str = "turn-ended";
+/// The tool Claude Code uses to put a question to the operator.
+pub const ASK_TOOL: &str = "AskUserQuestion";
+
+/// Tracks the tail of a transcript while it is read, to say what the agent is waiting on at the end.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Tail {
+    /// The tool call with no result yet, by name.
+    pub pending: Option<String>,
+    /// The agent's last text block ends with a question mark.
+    pub asked: bool,
+}
+
+impl Tail {
+    pub fn text(&mut self, text: &str) {
+        self.asked = ends_with_question(text);
+    }
+    pub fn tool_use(&mut self, name: &str) {
+        self.pending = Some(name.to_string());
+    }
+    /// A tool result, an answer or an interruption: the runtime is no longer waiting on a tool.
+    pub fn tool_done(&mut self) {
+        self.pending = None;
+    }
+    /// The operator typed something: the agent's turn starts over.
+    pub fn prompt(&mut self) {
+        self.pending = None;
+        self.asked = false;
+    }
+    pub fn last_turn(&self) -> &'static str {
+        match self.pending.as_deref() {
+            Some(ASK_TOOL) => QUESTION,
+            Some(_) => PERMISSION,
+            None if self.asked => QUESTION,
+            None => TURN_ENDED,
+        }
+    }
+}
+
+/// True when a reply ends on a question, allowing closing markdown and quotes after the mark.
+pub fn ends_with_question(text: &str) -> bool {
+    let t = text.trim_end().trim_end_matches(|c: char| matches!(c, '*' | '_' | ')' | ']' | '"' | '\'' | '”' | '’' | '`') || c.is_whitespace());
+    t.ends_with('?') || t.ends_with('？')
 }
 
 pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
@@ -222,6 +277,10 @@ pub fn clip(text: &str, limit: usize) -> String {
 }
 
 /// Keeps line breaks but caps the length. For text shown in full.
+/// How much of a prompt a parse keeps: one past the most a launch passes on the command line, so
+/// "Use again" can start a session with the prompt exactly as typed, and tell when it is too long.
+pub const PROMPT_KEEP: usize = 60_001;
+
 pub fn cap(text: &str, limit: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= limit {
@@ -298,6 +357,28 @@ mod tests {
     fn clip_makes_one_short_line() {
         assert_eq!(clip("  hello\n\n  world  ", 40), "hello world");
         assert_eq!(clip("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn the_tail_says_what_the_agent_waits_on() {
+        let mut t = Tail::default();
+        assert_eq!(t.last_turn(), TURN_ENDED);
+        t.text("Should I also update the docs?");
+        assert_eq!(t.last_turn(), QUESTION);
+        t.text("Which one: **the first or the second?**");
+        assert_eq!(t.last_turn(), QUESTION, "markdown after the mark does not hide the question");
+        t.text("Done.");
+        assert_eq!(t.last_turn(), TURN_ENDED);
+        t.tool_use("Bash");
+        assert_eq!(t.last_turn(), PERMISSION, "a tool call with no result is waiting for approval");
+        t.tool_done();
+        assert_eq!(t.last_turn(), TURN_ENDED);
+        t.tool_use(ASK_TOOL);
+        assert_eq!(t.last_turn(), QUESTION);
+        t.prompt();
+        assert_eq!(t, Tail::default());
+        assert!(ends_with_question("Ready to merge? "));
+        assert!(!ends_with_question("A question? Not at the end."));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
     match cmd {
-        "dns.providers" => Some(providers_list()),
+        "dns.providers" => Some(providers_list(args)),
         "dns.setKey" => Some(set_key(args)),
         "dns.removeKey" => Some(remove_key(args)),
         "dns.domains" => Some(domains(args)),
@@ -37,34 +37,42 @@ fn creds_for(p: &ProviderDef) -> Option<Creds> {
     Some(out)
 }
 
-fn vercel_signed_in() -> (&'static str, Option<String>) {
+/// Whether the `vercel` CLI is signed in, from the answer `vercel::whoami` keeps for five minutes.
+fn vercel_signed_in(refresh: bool) -> (&'static str, Option<String>) {
     if !util::has_tool("vercel") {
         return ("not-installed", None);
     }
-    match util::run("vercel", &["whoami", "--json", "--non-interactive"], None, 10) {
-        Ok(o) => match serde_json::from_str::<Value>(o.stdout.trim()).ok().and_then(|v| v.get("username").and_then(|u| u.as_str()).map(|s| s.to_string())) {
-            Some(user) => ("signed-in", Some(user)),
-            None => ("signed-out", None),
-        },
+    match vercel::whoami(refresh) {
+        Ok(Some(v)) => ("signed-in", super::str_of(&v, "username")),
+        Ok(None) => ("signed-out", None),
         Err(_) => ("unknown", None),
     }
 }
 
+/// The domain list of the last `dns.domains` read, kept even when a provider failed or the Vercel projects were not
+/// read (`complete: false` then says so). The counts and per-provider lists read this, so they always agree with
+/// the list on screen. Falls back to the whole-answer cache written before this index existed.
+pub(crate) fn last_read(max_age: i64) -> Option<Value> {
+    cache_read("dns-index", max_age).or_else(|| cache_read("dns", max_age))
+}
+
 /// Whether the last read found domains, but none at this provider: then its key is an option, not the next step.
 pub(crate) fn not_needed(provider_id: &str) -> bool {
-    let Some(cached) = cache_read("dns", 60 * 60 * 24 * 30) else { return false };
+    let Some(cached) = last_read(60 * 60 * 24 * 30) else { return false };
     let Some(list) = cached.get("domains").and_then(|d| d.as_array()) else { return false };
     !list.is_empty() && !list.iter().any(|d| at_provider(d, provider_id))
 }
 
-fn at_provider(d: &Value, id: &str) -> bool {
+/// True when a domain row names this provider as its DNS host, its registrar, or one of the providers that reported it.
+/// The one rule behind every "domains at this provider" count, so the counts agree with the filtered list.
+pub(crate) fn at_provider(d: &Value, id: &str) -> bool {
     d["dnsHostId"].as_str() == Some(id) || d["registrarId"].as_str() == Some(id) || d["sources"].as_array().map(|s| s.iter().any(|x| x.as_str() == Some(id))).unwrap_or(false)
 }
 
-fn provider_row(p: &ProviderDef) -> Value {
+fn provider_row(p: &ProviderDef, refresh: bool) -> Value {
     let fields: Vec<Value> = p.fields.iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret })).collect();
     let (state, state_label, who, missing, checked_with): (&str, &str, Option<String>, Vec<&str>, String) = if p.fields.is_empty() {
-        let (state, who) = vercel_signed_in();
+        let (state, who) = vercel_signed_in(refresh);
         let label = match state {
             "signed-in" => "Signed in",
             "signed-out" => "Signed out",
@@ -83,7 +91,7 @@ fn provider_row(p: &ProviderDef) -> Value {
         if ready {
             json!({ "label": "See projects", "kind": "nav", "to": "/vercel", "tone": "plain" })
         } else if state == "unknown" {
-            json!({ "label": "Check again", "kind": "change", "cmd": "dns.providers", "tone": "plain" })
+            json!({ "label": "Check again", "kind": "change", "cmd": "dns.providers", "args": { "refresh": true }, "tone": "plain" })
         } else {
             json!({ "label": "Sign in", "kind": "launch", "cmd": "accounts.signIn", "args": { "id": "vercel" }, "tone": "primary" })
         }
@@ -112,10 +120,14 @@ fn provider_row(p: &ProviderDef) -> Value {
     })
 }
 
-fn providers_list() -> Result<Value> {
-    let mut rows: Vec<Value> = PROVIDERS.par_iter().map(provider_row).collect();
+/// `dns.providers {refresh?}`: every provider MacBolt knows, whether its key is stored, and how many domains the
+/// last read placed there. Not cached itself: the Keychain is quick, and the one slow part (`vercel whoami`) is kept
+/// by `vercel::whoami`. `refresh` asks the CLI again.
+fn providers_list(args: &Value) -> Result<Value> {
+    let refresh = arg_opt::<bool>(args, "refresh").unwrap_or(false);
+    let mut rows: Vec<Value> = PROVIDERS.par_iter().map(|p| provider_row(p, refresh)).collect();
     // How many domains the last read placed at each provider.
-    let cached = cache_read("dns", 60 * 60 * 24 * 30);
+    let cached = last_read(60 * 60 * 24 * 30);
     for row in rows.iter_mut() {
         let id = row["id"].as_str().unwrap_or("").to_string();
         let n = cached.as_ref().and_then(|c| c.get("domains")).and_then(|d| d.as_array()).map(|list| {
@@ -183,6 +195,7 @@ fn set_key(args: &Value) -> Result<Value> {
         util::secret_set(&providers::keychain_account(p.id, key), value).map_err(|_| anyhow!("The Keychain did not accept the {} key", p.name))?;
     }
     cache_clear("dns");
+    cache_clear("dns-index");
     cache_clear("accounts");
     Ok(util::done(&format!("{} key stored in the Keychain", p.name), None))
 }
@@ -209,6 +222,7 @@ fn remove_key(args: &Value) -> Result<Value> {
         util::secret_delete(&providers::keychain_account(p.id, f.key))?;
     }
     cache_clear("dns");
+    cache_clear("dns-index");
     cache_clear("accounts");
     Ok(util::done(&format!("{} key removed from the Keychain", p.name), None))
 }
@@ -269,13 +283,28 @@ fn public_nameservers(domain: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whole days until `iso`, rounded down, so a moment already past is -1 or less, never 0. A bare date (a
+/// registrar that only gives the day, like Namecheap) counts calendar days from today on this Mac.
 fn days_until(iso: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
-    let when = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
-    Some((when.with_timezone(&chrono::Utc) - now).num_days())
+    days_until_in(iso, now, &chrono::Local)
 }
 
-/// One row per domain name, from everything the providers reported about it.
-pub(crate) fn merge(found: &[Domain], ready: &[&str], vercel_projects: &[Value], now: chrono::DateTime<chrono::Utc>) -> Vec<Value> {
+fn days_until_in<Tz: chrono::TimeZone>(iso: &str, now: chrono::DateTime<chrono::Utc>, tz: &Tz) -> Option<i64> {
+    if let Ok(day) = chrono::NaiveDate::parse_from_str(iso, "%Y-%m-%d") {
+        return Some((day - now.with_timezone(tz).date_naive()).num_days());
+    }
+    let when = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
+    Some((when.with_timezone(&chrono::Utc) - now).num_seconds().div_euclid(86_400))
+}
+
+/// The `dig` call that asks the public DNS for a domain's name servers.
+fn ns_dig_line(domain: &str) -> String {
+    util::shell_line("dig", &["+short", "+time=2", "+tries=1", "NS", domain])
+}
+
+/// One row per domain name, from everything the providers reported about it. `dug` names the domains whose
+/// name servers came from the public DNS rather than a provider, so the row can say where they came from.
+pub(crate) fn merge(found: &[Domain], ready: &[&str], vercel_projects: &[Value], dug: &[String], now: chrono::DateTime<chrono::Utc>) -> Vec<Value> {
     let mut by_name: BTreeMap<String, Vec<&Domain>> = BTreeMap::new();
     for d in found {
         by_name.entry(d.domain.clone()).or_default().push(d);
@@ -284,7 +313,15 @@ pub(crate) fn merge(found: &[Domain], ready: &[&str], vercel_projects: &[Value],
         .into_iter()
         .map(|(name, entries)| {
             let registrar = entries.iter().find(|d| d.registered_here);
-            let nameservers: Vec<String> = entries.iter().map(|d| &d.nameservers).find(|n| !n.is_empty()).cloned().unwrap_or_default();
+            let ns_entry = entries.iter().find(|d| !d.nameservers.is_empty());
+            let nameservers: Vec<String> = ns_entry.map(|d| d.nameservers.clone()).unwrap_or_default();
+            let nameservers_with = if nameservers.is_empty() {
+                None
+            } else if dug.contains(&name) {
+                Some(ns_dig_line(&name))
+            } else {
+                ns_entry.and_then(|d| providers::provider(&d.provider)).map(domains_read_with)
+            };
             let host = providers::dns_host(&nameservers);
             let host_id = host.as_ref().map(|h| h.0.clone()).filter(|h| !h.is_empty());
             let host_def = host_id.as_deref().and_then(providers::provider);
@@ -326,6 +363,7 @@ pub(crate) fn merge(found: &[Domain], ready: &[&str], vercel_projects: &[Value],
                 "dnsHostId": host_id,
                 "dnsHost": host.as_ref().map(|h| h.1.clone()),
                 "nameservers": nameservers,
+                "nameserversWith": nameservers_with,
                 "expires": expires,
                 "daysLeft": days_left,
                 "autoRenew": auto_renew,
@@ -341,6 +379,7 @@ pub(crate) fn merge(found: &[Domain], ready: &[&str], vercel_projects: &[Value],
                 "vercelProjectId": used_by.first().map(|p| p["id"].clone()),
                 "project": local.map(|p| p["project"].clone()),
                 "projectName": local.map(|p| p["projectName"].clone()),
+                "linkSource": local.map(|p| p["linkSource"].clone()),
                 "suggested": suggested,
             })
         })
@@ -402,12 +441,16 @@ fn domains(args: &Value) -> Result<Value> {
     names.dedup();
     let lacking: Vec<String> = names.into_iter().filter(|n| !found.iter().any(|d| &d.domain == n && !d.nameservers.is_empty())).take(40).collect();
     let looked_up: Vec<(String, Vec<String>)> = lacking.par_iter().map(|n| (n.clone(), public_nameservers(n))).collect();
+    let mut dug: Vec<String> = Vec::new();
     for (name, ns) in looked_up {
         if let Some(d) = found.iter_mut().find(|d| d.domain == name) {
+            if !ns.is_empty() {
+                dug.push(name.clone());
+            }
             d.nameservers = ns;
         }
     }
-    let mut rows = merge(&found, &ready, &vercel_rows, chrono::Utc::now());
+    let mut rows = merge(&found, &ready, &vercel_rows, &dug, chrono::Utc::now());
     for row in rows.iter_mut() {
         row["projectsRead"] = json!(projects_read);
     }
@@ -418,10 +461,19 @@ fn domains(args: &Value) -> Result<Value> {
         "errors": errors,
         "readAt": now_iso(),
     });
-    if errors.is_empty() && projects_read {
-        cache_write("dns", &data);
-    }
+    keep(&data, errors.is_empty() && projects_read);
     Ok(data)
+}
+
+/// The rows that were read are always kept for the counts and per-provider lists, marked when incomplete.
+/// The whole answer is only kept as the screen's own five-minute answer when nothing failed.
+fn keep(data: &Value, complete: bool) {
+    let mut index = data.clone();
+    index["complete"] = json!(complete);
+    cache_write("dns-index", &index);
+    if complete {
+        cache_write("dns", data);
+    }
 }
 
 /// The row for a domain from the list MacBolt produced. Anything else is refused.
@@ -429,15 +481,16 @@ fn known_domain(domain: &str) -> Result<Value> {
     if !providers::valid_domain(domain) {
         return Err(anyhow!("{domain} is not a domain name"));
     }
-    let list = match cache_read("dns", 60 * 60) {
-        Some(c) => c,
-        None => domains(&json!({}))?,
-    };
-    list.get("domains")
-        .and_then(|d| d.as_array())
-        .and_then(|l| l.iter().find(|r| r["domain"].as_str() == Some(domain)))
-        .cloned()
-        .ok_or_else(|| anyhow!("{domain} is not one of the domains your providers listed"))
+    let find = |list: &Value| list.get("domains").and_then(|d| d.as_array()).and_then(|l| l.iter().find(|r| r["domain"].as_str() == Some(domain))).cloned();
+    let kept = last_read(60 * 60);
+    if let Some(row) = kept.as_ref().and_then(find) {
+        return Ok(row);
+    }
+    // Not in a whole read: refused. Not in one where a provider failed: read again, as it may be that provider's.
+    if kept.as_ref().map(|k| k["complete"] != json!(false)).unwrap_or(false) {
+        return Err(anyhow!("{domain} is not one of the domains your providers listed"));
+    }
+    find(&domains(&json!({ "refresh": true }))?).ok_or_else(|| anyhow!("{domain} is not one of the domains your providers listed"))
 }
 
 const DIG_TYPES: &[&str] = &["A", "AAAA", "CNAME", "MX", "TXT", "NS", "CAA"];
@@ -478,6 +531,10 @@ fn records(args: &Value) -> Result<Value> {
         },
     );
     let provider_json = host.map(|p| json!({ "id": p.id, "name": p.name, "canEdit": p.can_edit, "whyNot": if p.why_not.is_empty() { None } else { Some(p.why_not) }, "types": p.types, "usesKey": !p.fields.is_empty() }));
+    // Where each part of the record came from, shown as the FieldTable's source column. Never a key: the
+    // request lines are built with placeholders and every credential is hidden by `Request::display`.
+    let registrar_with = row["registrarId"].as_str().and_then(providers::provider).map(|p| domains_read_with(p));
+    let records_with = host.map(|p| records_read_with(p, &domain, zone.as_deref()));
     let (available, list, reason, fix, add_key) = match (host, provider_read) {
         (Some(_), Some(Ok(list))) => (true, list, None, None, None),
         (Some(p), Some(Err(message))) => (false, vec![], Some(format!("{} did not return the records: {message}", p.name)), Some(format!("Check the {} key, then reload.", p.name)), Some(p.id)),
@@ -499,6 +556,13 @@ fn records(args: &Value) -> Result<Value> {
             None,
         ),
     };
+    let mut records: Vec<Value> = list.into_iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+    let mut public: Vec<Value> = public.into_iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+    for r in records.iter_mut().chain(public.iter_mut()) {
+        if let Some(obj) = r.as_object_mut() {
+            obj.insert("domain".into(), json!(domain));
+        }
+    }
     Ok(json!({
         "domain": row,
         "provider": provider_json,
@@ -506,11 +570,35 @@ fn records(args: &Value) -> Result<Value> {
         "reason": reason,
         "fix": fix,
         "addKey": add_key,
-        "records": list,
+        "records": records,
+        "recordsWith": records_with,
         "public": public,
         "publicWith": public_with,
+        "registrarWith": registrar_with,
+        "projectsWith": "vercel api '/v9/projects?limit=100'",
         "readAt": now_iso(),
     }))
+}
+
+/// Placeholder key parts, so a request can be written out for display without reading the Keychain.
+fn placeholder_creds(p: &ProviderDef) -> Creds {
+    p.fields.iter().map(|f| (f.key.to_string(), "x".to_string())).collect()
+}
+
+/// The request that listed a provider's domains, with every credential hidden.
+fn domains_read_with(p: &ProviderDef) -> String {
+    if p.id == "vercel" {
+        return "vercel api '/v5/domains?limit=100'".to_string();
+    }
+    providers::domains_request(p.id, &placeholder_creds(p), 1).map(|r| r.display()).unwrap_or_else(|_| format!("{} API", p.name))
+}
+
+/// The request that lists a domain's records at its DNS host, with every credential hidden.
+fn records_read_with(p: &ProviderDef, domain: &str, zone: Option<&str>) -> String {
+    if p.id == "vercel" {
+        return format!("vercel api '/v4/domains/{domain}/records?limit=100'");
+    }
+    providers::records_request(p.id, &placeholder_creds(p), domain, zone, 1).map(|r| r.display()).unwrap_or_else(|_| format!("{} API", p.name))
 }
 
 /// Shows the plan, waits for the yes, then sends it. `creds` is only asked for once confirmed.
@@ -594,7 +682,7 @@ mod tests {
             dom("other.com", "godaddy", true, Some("2027-08-03T12:00:00Z"), Some(true), &["ns01.domaincontrol.com"]),
         ];
         let projects = vec![json!({ "id": "prj_1", "name": "site", "aliases": ["example.dev", "www.example.dev"], "project": "/p/site", "projectName": "site" })];
-        let rows = merge(&found, &["vercel", "porkbun", "godaddy"], &projects, now());
+        let rows = merge(&found, &["vercel", "porkbun", "godaddy"], &projects, &[], now());
         assert_eq!(rows.len(), 2);
         let a = &rows[0];
         assert_eq!(a["domain"], "example.dev");
@@ -604,18 +692,53 @@ mod tests {
         assert_eq!((a["project"].as_str(), a["vercelProject"].as_str()), (Some("/p/site"), Some("site")));
         assert_eq!(a["sources"], json!(["vercel", "porkbun"]));
         assert_eq!(a["canEdit"], true);
+        assert_eq!(a["nameserversWith"], "vercel api '/v5/domains?limit=100'", "the request that listed them, not a label");
+        assert!(a["linkSource"].is_null(), "the project row had no link file");
         let b = &rows[1];
         assert_eq!((b["renewSoon"].as_bool(), b["state"].as_str(), b["suggested"]["label"].as_str()), (Some(false), Some("OK"), Some("See records")));
     }
 
     #[test]
+    fn a_domain_expired_hours_ago_reads_expired() {
+        let found = vec![dom("gone.dev", "porkbun", true, Some("2026-12-24T00:00:00Z"), Some(false), &["ns1.porkbun.com"])];
+        let rows = merge(&found, &["porkbun"], &[], &[], now());
+        assert_eq!((rows[0]["daysLeft"].as_i64(), rows[0]["state"].as_str()), (Some(-1), Some("Expired")));
+        assert_eq!(days_until("2026-12-25T11:00:00Z", now()), Some(0), "23 hours left is less than a day");
+        // A bare date (Namecheap) counts calendar days from the operator's day, wherever that is.
+        let la = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let late = chrono::DateTime::parse_from_rfc3339("2026-12-25T06:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(days_until_in("2026-12-25", late, &la), Some(1), "at 22:00 on the 24th in Los Angeles the 25th is tomorrow");
+        assert_eq!(days_until_in("2026-12-24", late, &la), Some(0));
+        assert_eq!(days_until_in("2026-12-23", late, &la), Some(-1));
+    }
+
+    #[test]
+    fn a_read_with_a_failed_provider_still_feeds_the_counts() {
+        let _g = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", dir.path());
+        let data = json!({ "domains": [{ "domain": "a.dev", "registrarId": "porkbun", "dnsHostId": "porkbun", "sources": ["porkbun"] }], "errors": [{ "provider": "godaddy" }] });
+        keep(&data, false);
+        assert!(cache_read("dns", CACHE_SECS).is_none(), "an incomplete answer is not the screen's kept answer");
+        let index = last_read(60).unwrap();
+        assert_eq!(index["complete"], false);
+        assert_eq!(index["domains"][0]["domain"], "a.dev");
+        assert!(!not_needed("porkbun"));
+        assert!(not_needed("cloudflare"));
+        keep(&data, true);
+        assert!(cache_read("dns", CACHE_SECS).is_some());
+        std::env::remove_var("BOLT_DATA_DIR");
+    }
+
+    #[test]
     fn with_no_key_the_row_claims_nothing() {
         let found = vec![dom("example.dev", "vercel", false, None, None, &["maceio.ns.porkbun.com"])];
-        let rows = merge(&found, &["vercel"], &[], now());
+        let rows = merge(&found, &["vercel"], &[], &["example.dev".to_string()], now());
         let a = &rows[0];
         assert!(a["registrar"].is_null() && a["expires"].is_null() && a["autoRenew"].is_null());
         assert_eq!(a["state"], "Renewal unknown");
         assert_eq!(a["canReadRecords"], false);
+        assert_eq!(a["nameserversWith"], "dig +short +time=2 +tries=1 NS example.dev");
         assert_eq!(a["suggested"], json!({ "label": "See records", "kind": "nav", "to": "/dns/example.dev", "tone": "plain" }));
     }
 
@@ -676,6 +799,18 @@ mod tests {
         let v = run_plan(&json!({ "confirm": true }), p, &plan, &creds).unwrap();
         assert_eq!(v["dryRun"], true);
         assert!(!asked.get(), "the key must not be read before the change is confirmed");
+    }
+
+    #[test]
+    fn sources_are_written_without_any_key() {
+        for p in PROVIDERS {
+            let text = format!("{}\n{}", domains_read_with(p), records_read_with(p, "example.com", Some("0123456789abcdef0123456789abcdef")));
+            assert!(!text.contains("=x") && !text.contains(" x") && !text.contains("Bearer x"), "{}: {text}", p.id);
+        }
+        assert_eq!(domains_read_with(providers::provider("vercel").unwrap()), "vercel api '/v5/domains?limit=100'");
+        assert!(domains_read_with(providers::provider("porkbun").unwrap()).starts_with("GET https://api.porkbun.com/api/json/v3/domain/listAll"));
+        let namecheap = records_read_with(providers::provider("namecheap").unwrap(), "example.com", None);
+        assert!(namecheap.contains("ApiKey=••••••") && namecheap.contains("ClientIp=••••••"), "{namecheap}");
     }
 
     #[test]

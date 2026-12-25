@@ -1,7 +1,7 @@
 import { useNavigate, useParams } from "react-router-dom";
 import { ActionButton, CodeEditor, DataTable, Flow, Go, Loading, Mono, Page, Problem, Section, Split, fmt, useCall, type ActionDef, type Column, type FieldRow, type FlowEdge, type FlowNode } from "@/components/bolt";
 import { FieldTable } from "@/components/bolt";
-import { DAY_TABS, Due, HistoryBlock, PlanStatusCell, changeRows, itemTone, planActions, planSuggested, planTo, projectTo, statusWord } from "./shared";
+import { CountLink, DAY_TABS, Due, HistoryBlock, PlanStatusCell, SourceLink, changeRows, itemTone, planActions, planSuggested, planTo, projectTo, statusWord } from "./shared";
 import type { PlanDetail, PlanItem } from "./types";
 
 const siblingColumns: Column<PlanItem>[] = [
@@ -39,8 +39,19 @@ function waitFlow(d: PlanDetail): { nodes: FlowNode[]; edges: FlowEdge[] } {
   return { nodes, edges };
 }
 
+/** The other items of the same file this one is tied to, as a table: every row leads to its item, by mouse or keyboard. */
+function Related({ id, title, note, rows, current }: { id: string; title: string; note: string; rows: PlanItem[]; current: string }) {
+  if (!rows.length) return null;
+  return (
+    <Section title={title} note={note}>
+      <DataTable id={id} rows={rows} columns={siblingColumns} rowKey={(i) => i.id} rowTo={(i) => (i.id === current ? undefined : planTo(i.id))} tone={(i) => itemTone(i)} searchable={false} />
+    </Section>
+  );
+}
+
 export function PlanDetailScreen() {
-  const id = fmt.dec(useParams().id);
+  // The router has already decoded the param once; decoding again would change a path holding "%41".
+  const id = useParams().id ?? "";
   const navigate = useNavigate();
   const q = useCall<PlanDetail>("plan.get", { id });
   const crumbs = [{ to: "/plan", label: "Plan" }];
@@ -64,40 +75,36 @@ export function PlanDetailScreen() {
   const actions: ActionDef[] = tick ? [tick, open] : [open];
   const flow = waitFlow(d);
   const position = d.siblings.findIndex((s) => s.id === item.id) + 1;
+  const fileItems = (show: "open" | "done") => `/plan?show=${show}&file=${fmt.enc(item.path)}`;
+  // Every value parsed from the line was read at this place in the file; the link opens it there.
+  const at = <SourceLink source={`${item.rel}:${item.line}`} action={open} />;
 
   const fields: FieldRow[] = [
-    { field: "Item", value: item.text, source: `${item.rel}:${item.line}`, action: open },
-    {
-      field: "Status",
-      value: (
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <PlanStatusCell status={item.status} />
-          {item.statusText ? <span className="font-normal text-mute">written as “{item.statusText}”</span> : null}
-        </span>
-      ),
-      source: item.written,
-      action: tick,
-    },
-    { field: "Project", value: <Go to={projectTo(item.project)}>{item.projectName}</Go>, source: item.file.slice(0, item.file.length - item.rel.length - 1) },
-    {
-      field: "Section",
-      value: item.section ? <Go to={`/plan?show=all&file=${fmt.enc(item.path)}`}>{item.section}</Go> : "No heading above it",
-      source: item.rel,
-    },
-    { field: "Order", value: position > 0 ? `${position} of ${d.siblings.length} in this section` : String(item.order) },
+    { field: "Item", value: item.text, source: at, action: open },
+    { field: "Status", value: <PlanStatusCell status={item.status} />, source: at, action: tick },
   ];
-  if (item.label) fields.push({ field: "Ref", value: <Mono>{item.label}</Mono> });
-  fields.push({ field: "Due", value: <Due due={item.due} done={item.done} />, source: item.due ?? "no date written" });
-  fields.push({ field: "Blocked by", value: item.blockedBy ?? "Nothing written", source: item.blockedBy ? `${item.rel}:${item.line}` : undefined });
-  if (item.owner) fields.push({ field: "Owner", value: item.owner });
-  if (item.priority) fields.push({ field: "Priority", value: item.priority });
-  if (item.note) fields.push({ field: "Notes in the row", value: <span className="font-normal">{item.note}</span> });
+  if (item.statusText) fields.push({ field: "Status as written", value: <Mono>{item.statusText}</Mono>, source: at });
+  fields.push({ field: "Written as", value: item.written, source: at });
+  fields.push({ field: "Project", value: <Go to={projectTo(item.project)}>{item.projectName}</Go>, source: item.file.slice(0, item.file.length - item.rel.length - 1) });
   fields.push({
-    field: "Whole file",
-    value: `${d.fileCounts.open} open, ${d.fileCounts.done} done`,
+    field: "Section",
+    value: item.section ? <Go to={`/plan?show=all&file=${fmt.enc(item.path)}`}>{item.section}</Go> : "No heading above it",
+    source: item.rel,
+  });
+  fields.push({ field: "Order", value: position > 0 ? `${position} of ${d.siblings.length} in this section` : String(item.order), source: at });
+  if (item.label) fields.push({ field: "Ref", value: <Mono>{item.label}</Mono>, source: at });
+  fields.push({ field: "Due", value: <Due due={item.due} done={item.done} />, source: item.due ? at : "no date written" });
+  fields.push({ field: "Blocked by", value: item.blockedBy ?? "Nothing written", source: item.blockedBy ? at : undefined });
+  if (item.owner) fields.push({ field: "Owner", value: item.owner, source: at });
+  if (item.priority) fields.push({ field: "Priority", value: item.priority, source: at });
+  if (item.note) fields.push({ field: "Notes in the row", value: <span className="font-normal">{item.note}</span>, source: at });
+  fields.push({
+    field: "Open in file",
+    value: <CountLink n={d.fileCounts.open} to={fileItems("open")} />,
     source: item.file,
     action: { label: "Show the file's items", kind: "nav", to: `/plan?show=all&file=${fmt.enc(item.path)}` },
   });
+  fields.push({ field: "Done in file", value: <CountLink n={d.fileCounts.done} to={fileItems("done")} />, source: item.file });
   fields.push(...changeRows(d.lineChange, item.modified, item.rel));
 
   return (
@@ -109,12 +116,14 @@ export function PlanDetailScreen() {
               <FieldTable rows={fields} />
             </Section>
             {flow.edges.length ? (
-              <Section title="What waits on what" note="Click a box to open that item">
+              <Section title="What waits on what" note="Click a box to open that item, or use the tables below">
                 <Flow nodes={flow.nodes} edges={flow.edges} height={Math.max(160, 70 * Math.max(d.waitsOn.length, d.blocks.length, 1) + 60)} onPick={(to) => navigate(planTo(to))} />
               </Section>
             ) : null}
+            <Related id="plan.waitsOn" title="Waits on" note={`${d.waitsOn.length} ${d.waitsOn.length === 1 ? "item" : "items"} named in “blocked by”`} rows={d.waitsOn} current={item.id} />
+            <Related id="plan.holdsUp" title="Holds up" note={`${d.blocks.length} ${d.blocks.length === 1 ? "item names" : "items name"} this one`} rows={d.blocks} current={item.id} />
             <Section title={item.section ? `Same section: ${item.section}` : "Same file"} note={`${d.siblings.length} items`}>
-              <DataTable
+              <DataTable id="plan.siblings"
                 rows={d.siblings}
                 columns={[
                   {
@@ -124,7 +133,7 @@ export function PlanDetailScreen() {
                   ...siblingColumns.slice(1),
                 ]}
                 rowKey={(i) => i.id}
-                rowTo={(i) => planTo(i.id)}
+                rowTo={(i) => (i.id === item.id ? undefined : planTo(i.id))}
                 tone={(i) => itemTone(i)}
                 initialSort={{ key: "order" }}
               />
@@ -142,7 +151,7 @@ export function PlanDetailScreen() {
             </Section>
             <Section title="File changes by day" note={d.history.tracked ? `${d.history.commits.length} ${d.history.commits.length === 1 ? "commit" : "commits"}` : undefined}>
               {d.history.tracked ? (
-                <HistoryBlock history={d.history} unit="commits" project={item.project} />
+                <HistoryBlock id="plan.history" history={d.history} unit="commits" project={item.project} />
               ) : (
                 <p className="px-4 py-2 text-mute">
                   {item.rel} has no commits yet, so there is no history to chart. It was last saved {fmt.ago(item.modified)}.

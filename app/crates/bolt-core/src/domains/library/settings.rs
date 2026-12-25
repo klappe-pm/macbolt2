@@ -20,7 +20,40 @@ const EDITORS: &[&str] = &["BBEdit", "Cursor", "Nova", "Sublime Text", "Visual S
 /// Folders the setup of the SwiftUI app offers when they exist.
 const SUGGESTED_ROOTS: &[&str] = &["~/Developer", "~/Projects", "~/Code", "~/GitHub", "~/repos", "~/src", "~/projects"];
 /// Keys this screen shows and edits. Everything else in the file is listed read-only.
-const KNOWN_KEYS: &[&str] = &["repoRoots", "scanDepth", "shortcut", "sound", "alphabetize", "reportsFolder", "terminalApp", "editorApp"];
+const KNOWN_KEYS: &[&str] = &[
+    "repoRoots", "scanDepth", "shortcut", "sound", "alphabetize", "reportsFolder", "monthlyBudgetUsd", "terminalApp", "editorApp",
+    "agentRuntimeConfig", "stratarcRoot", "modelPricesDir", "sharedComponentsRoot", "designSystemRoot",
+];
+
+/// Settings that name a folder MacBolt reads: the key and what the folder holds. `folder_in_use` says what
+/// is used when the key is blank.
+const FOLDER_KEYS: &[(&str, &str)] = &[
+    ("agentRuntimeConfig", "Agent configuration"),
+    ("stratarcRoot", "stratarc engine (tool or checkout)"),
+    ("modelPricesDir", "Model prices"),
+    ("sharedComponentsRoot", "Shared components"),
+    ("designSystemRoot", "Design system"),
+];
+
+/// The folder settings whose value the screens read today, through `domains::source_in_use`. The two
+/// checkouts are not here yet: the design-system screens still find them by repository name, so what this
+/// screen shows for them is the setting or its default, not what is in use (`inEffect: false`).
+const READ_BY_DOMAINS: &[&str] = &["agentRuntimeConfig", "stratarcRoot", "modelPricesDir"];
+
+/// Where a central checkout is read from now: the setting when it names a folder, else the usual place.
+/// The three agent-runtime folders are resolved by their own domains (`domains::source_in_use`); the two
+/// checkouts have a fixed default under ~/projects.
+fn folder_in_use(key: &str, set: &str) -> Option<PathBuf> {
+    let chosen = |default: &str| Some(if set.trim().is_empty() { util::home().join(default) } else { util::expand(set.trim()) });
+    match key {
+        "sharedComponentsRoot" => chosen("projects/shared-components"),
+        "designSystemRoot" => chosen("projects/active/design-system"),
+        _ => crate::domains::source_in_use(key),
+    }
+}
+
+/// The cached `settings.update` answer: `git fetch` can take 25 seconds, so one answer is kept five minutes.
+const UPDATE_CACHE: &str = "settings-update";
 
 /// Tool, what MacBolt uses it for, and how to install it.
 const TOOLS: &[(&str, &str, &str)] = &[
@@ -126,18 +159,19 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The roots as written in the file, else the one MacBolt falls back to.
+/// The folder MacBolt searches when no folder in `repoRoots` exists (`util::repo_roots`).
+const FALLBACK_ROOT: &str = "~/projects";
+
+/// The roots as written in the file, and whether MacBolt searches the fallback instead because none of
+/// them exists. The listed roots come back either way, so missing ones can be seen and removed.
 fn listed_roots(map: &Map<String, Value>) -> (Vec<String>, bool) {
     let listed: Vec<String> = map
         .get("repoRoots")
         .and_then(|r| r.as_array())
         .map(|list| list.iter().filter_map(|r| r.as_str()).map(String::from).collect())
         .unwrap_or_default();
-    if listed.iter().any(|r| util::expand(r).is_dir()) {
-        (listed, false)
-    } else {
-        (vec!["~/projects".to_string()], true)
-    }
+    let fallback = !listed.iter().any(|r| util::expand(r).is_dir());
+    (listed, fallback)
 }
 
 /// How many projects sit under each root. Roots can overlap (`~` and `~/projects`), so a project
@@ -186,6 +220,9 @@ fn what_is(name: &str) -> &'static str {
         "cache" => "Indexes MacBolt rebuilds when needed",
         "run" => "Scripts handed to the terminal, removed as they run",
         "wallpapers" => "Desktop pictures for spaces",
+        "install.json" => "Where this build came from, for the update check",
+        "previous-app" => "The version the last install replaced, for a rollback",
+        "ui" => "Saved views and workspaces, and what you dismissed or snoozed",
         _ => "",
     }
 }
@@ -226,14 +263,23 @@ fn stored_view(dir: &Path, apps: &Apps, repos: &[PathBuf]) -> Value {
         Stored::Missing => (Map::new(), None),
         Stored::Invalid(why) => (Map::new(), Some(why)),
     };
-    let (roots, default_roots) = listed_roots(&map);
+    let (mut roots, default_roots) = listed_roots(&map);
+    let listed = roots.len();
+    if default_roots && !roots.iter().any(|r| util::expand(r) == util::expand(FALLBACK_ROOT)) {
+        roots.push(FALLBACK_ROOT.to_string());
+    }
     let paths: Vec<PathBuf> = roots.iter().map(|r| util::expand(r)).collect();
     let counts = count_by_root(&paths, repos);
+    // `short` is the `~` form the projects list uses for its paths, so a link to `/projects?root=` matches.
+    // `fallback` marks the folder searched because none of the listed ones exists; it is not in the file.
     let root_rows: Vec<Value> = roots
         .iter()
         .zip(&paths)
         .zip(&counts)
-        .map(|((root, path), count)| json!({ "root": root, "path": path.to_string_lossy(), "exists": path.is_dir(), "projects": count }))
+        .enumerate()
+        .map(|(i, ((root, path), count))| {
+            json!({ "root": root, "path": path.to_string_lossy(), "short": short(path), "exists": path.is_dir(), "projects": count, "fallback": i >= listed })
+        })
         .collect();
     let suggested: Vec<&str> = SUGGESTED_ROOTS
         .iter()
@@ -282,10 +328,24 @@ fn stored_view(dir: &Path, apps: &Apps, repos: &[PathBuf]) -> Value {
         "sound": map.get("sound").and_then(|v| v.as_bool()).unwrap_or(true),
         "alphabetize": map.get("alphabetize").and_then(|v| v.as_bool()).unwrap_or(true),
         "reportsFolder": map.get("reportsFolder").and_then(|v| v.as_str()).unwrap_or("docs/reports"),
+        "monthlyBudgetUsd": map.get("monthlyBudgetUsd").and_then(|v| v.as_f64()).filter(|n| *n > 0.0),
         "terminalApp": chosen_terminal,
         "terminalInUse": terminal_in_use,
         "editorApp": chosen_editor,
         "editorInUse": editor_in_use,
+        "sources": FOLDER_KEYS.iter().map(|(key, what)| {
+            let set = text(key);
+            let in_use = folder_in_use(key, &set);
+            // `exists`, not `is_dir`: the stratarc engine is the tool's binary when it is installed.
+            json!({
+                "key": key,
+                "what": what,
+                "value": set,
+                "inUse": in_use.as_ref().map(|p| util::tilde(p)),
+                "exists": in_use.as_ref().map(|p| p.exists()).unwrap_or(false),
+                "inEffect": READ_BY_DOMAINS.contains(key),
+            })
+        }).collect::<Vec<_>>(),
         "terminals": app_rows(&apps.terminals),
         "editors": app_rows(&apps.editors),
         "other": other,
@@ -295,15 +355,152 @@ fn stored_view(dir: &Path, apps: &Apps, repos: &[PathBuf]) -> Value {
             "cachePath": util::tilde(&cache),
             "cacheBytes": cache_bytes,
             "cacheFiles": cache_files,
+            "cached": if cache.is_dir() { data_files(&cache) } else { Vec::new() },
         },
     })
 }
 
+/// What the installer recorded: where the app was built from and which commit it was.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Installed {
+    source: String,
+    #[serde(default)]
+    commit: String,
+    #[serde(default)]
+    branch: String,
+    #[serde(default, rename = "installedAt")]
+    installed_at: String,
+}
+
+fn installed() -> Option<Installed> {
+    util::read_json::<Installed>(&util::data_dir().join("install.json")).ok()
+}
+
+/// The source checkout the installed app came from, when it is still there and is a git repository.
+fn source_checkout(i: &Installed) -> Option<PathBuf> {
+    let root = util::expand(&i.source);
+    (root.join("app/scripts/install.sh").is_file() && root.join(".git").exists()).then_some(root)
+}
+
+/// `settings.update {fetch?, refresh?}`: whether newer code is available where the app was built from. `fetch`
+/// (default true) asks the remote first; without a network the last fetched state is reported as such. The
+/// answer is kept five minutes in `cache/` and says so with `cachedAt`; `refresh: true` asks again now.
+pub fn update(args: &Value) -> Result<Value> {
+    let refresh = util::arg_opt::<bool>(args, "refresh").unwrap_or(false);
+    if !refresh {
+        if let Some(kept) = crate::domains::connections::cache_read(UPDATE_CACHE, crate::domains::connections::CACHE_SECS) {
+            // A kept answer is about the copy that was installed when it was read. After the installer has
+            // replaced the app, install.json names another commit and the answer is stale whatever its age.
+            let same_install = kept.get("installedCommit").and_then(|v| v.as_str()).map(str::to_string) == installed().map(|i| i.commit);
+            if same_install {
+                return Ok(kept);
+            }
+        }
+    }
+    let answer = update_in(args, installed())?;
+    // Only a real reading is worth keeping: "not installed by the script" is quick to say again.
+    if answer["known"] == true {
+        crate::domains::connections::cache_write(UPDATE_CACHE, &answer);
+    }
+    Ok(answer)
+}
+
+fn update_in(args: &Value, installed: Option<Installed>) -> Result<Value> {
+    let Some(i) = installed else {
+        return Ok(json!({ "known": false, "reason": "This copy was not installed by scripts/install.sh, so MacBolt does not know where its code lives.", "fix": "Install it with scripts/install.sh from the macbolt checkout." }));
+    };
+    let Some(root) = source_checkout(&i) else {
+        return Ok(json!({ "known": false, "source": i.source, "reason": format!("{} is no longer a macbolt checkout.", i.source), "fix": "Clone it again and run scripts/install.sh." }));
+    };
+    let fetch = util::arg_opt::<bool>(args, "fetch").unwrap_or(true);
+    let git = |a: &[&str], secs: u64| util::run("git", &[&["--no-optional-locks", "-c", "core.hooksPath=/dev/null"], a].concat(), Some(&root), secs);
+    let fetched = if fetch { git(&["fetch", "--quiet"], 25).map(|o| o.ok).unwrap_or(false) } else { false };
+    let text = |a: &[&str]| git(a, 10).ok().filter(|o| o.ok).map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+    let head = text(&["rev-parse", "HEAD"]);
+    let branch = text(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    let upstream = text(&["rev-parse", "--abbrev-ref", "@{upstream}"]);
+    let counts = if upstream.is_empty() { String::new() } else { text(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) };
+    let (ahead, behind) = counts.split_once(char::is_whitespace).map(|(a, b)| (a.trim().parse().unwrap_or(0u64), b.trim().parse().unwrap_or(0u64))).unwrap_or((0, 0));
+    let newest: Vec<Value> = if behind > 0 {
+        text(&["log", "--format=%h%x1f%cI%x1f%s", "-8", "HEAD..@{upstream}"]).lines().filter_map(|l| {
+            let mut p = l.split('\u{1f}');
+            Some(json!({ "hash": p.next()?, "at": p.next()?, "subject": p.next().unwrap_or("") }))
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let dirty = !text(&["status", "--porcelain", "--ignore-submodules=dirty", "--", "app"]).is_empty();
+    let installed_commit_present = !i.commit.is_empty() && git(&["cat-file", "-e", &format!("{}^{{commit}}", i.commit)], 5).map(|o| o.ok).unwrap_or(false);
+    // Code newer than the installed app, counting what is already checked out and not yet installed.
+    let local_newer = if installed_commit_present && head != i.commit { text(&["rev-list", "--count", &format!("{}..HEAD", i.commit)]).parse().unwrap_or(0u64) } else { 0 };
+    let state = if behind > 0 { "behind" } else if local_newer > 0 { "built-from-older" } else { "current" };
+    Ok(json!({
+        "known": true,
+        "previous": previous_version(),
+        "source": util::tilde(&root),
+        "installedCommit": i.commit,
+        "installedBranch": i.branch,
+        "installedAt": i.installed_at,
+        "head": head,
+        "branch": branch,
+        "upstream": upstream,
+        "fetched": fetched,
+        "ahead": ahead,
+        "behind": behind,
+        "localNewer": local_newer,
+        "newest": newest,
+        "dirty": dirty,
+        "state": state,
+        "checkedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    }))
+}
+
+/// The copy the last install replaced, kept by scripts/install.sh for a rollback, when it is there.
+fn previous_version() -> Option<Value> {
+    let app = util::data_dir().join("previous-app/MacBolt 2.app");
+    let plist = app.join("Contents/Info.plist");
+    if !plist.is_file() {
+        return None;
+    }
+    let version = util::run("/usr/libexec/PlistBuddy", &["-c", "Print :CFBundleShortVersionString", &plist.to_string_lossy()], None, 5).ok().filter(|o| o.ok).map(|o| o.stdout.trim().to_string());
+    let kept = std::fs::metadata(&app).and_then(|m| m.modified()).ok().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    Some(json!({ "version": version, "keptAt": kept, "path": util::tilde(&app) }))
+}
+
+/// `settings.runUpdate {mode?}`: opens a terminal running the installer. `mode` is "update" (default: pull,
+/// test, build and replace this app) or "rollback" (put back the version the last install replaced).
+pub fn run_update(args: &Value) -> Result<Value> {
+    let root = installed().as_ref().and_then(source_checkout).ok_or_else(|| anyhow!("MacBolt does not know where its code lives. Install it with scripts/install.sh from the macbolt checkout."))?;
+    let app = root.join("app");
+    let rollback = util::arg_opt::<String>(args, "mode").as_deref() == Some("rollback");
+    if rollback && previous_version().is_none() {
+        bail!("There is no previous version to put back: the installer keeps one only after it replaces a copy.");
+    }
+    let command = if rollback { "zsh scripts/install.sh --rollback" } else { "zsh scripts/install.sh --update" };
+    let preview = Preview {
+        effect: if rollback {
+            "Opens a terminal that quits MacBolt 2 and puts back the version the last install replaced. Settings and data stay as they are.".to_string()
+        } else {
+            "Opens a terminal that pulls the latest code, runs the tests, builds MacBolt 2 and replaces this app with the new build. This window closes when it is replaced; the previous version is kept for a rollback.".to_string()
+        },
+        command: format!("cd {} && {command}", util::shell_quote(&app.to_string_lossy())),
+        cwd: Some(util::tilde(&app)),
+        destructive: true,
+    };
+    if let Some(v) = guard(args, &preview) {
+        return Ok(v);
+    }
+    // The installer changes what is installed, so the kept answer is old now.
+    crate::domains::connections::cache_clear(UPDATE_CACHE);
+    let out = util::open_in_terminal(&app, Some(command), if rollback { "MacBolt 2 rollback" } else { "MacBolt 2 update" })?;
+    Ok(done(if rollback { "The rollback is running in your terminal" } else { "The update is running in your terminal" }, Some(&out)))
+}
+
+/// `settings.get`: the file, the folders, the apps and this Mac. The tools and their versions are a separate,
+/// slower reading (`settings.tools`), so this answers as soon as the projects are counted.
 pub fn get(_args: &Value) -> Result<Value> {
     let dir = util::data_dir();
-    let (repos, (tool_rows, macos)) = rayon::join(util::find_repos, || {
-        rayon::join(tools, || util::run("/usr/bin/sw_vers", &["-productVersion"], None, 4).ok().map(|o| o.stdout.trim().to_string()).filter(|s| !s.is_empty()))
-    });
+    let (repos, macos) = rayon::join(util::find_repos, || util::run("/usr/bin/sw_vers", &["-productVersion"], None, 4).ok().map(|o| o.stdout.trim().to_string()).filter(|s| !s.is_empty()));
     let mut out = stored_view(&dir, &installed_apps(), &repos);
     out["mac"] = json!({
         "appVersion": util::app_version(),
@@ -312,9 +509,14 @@ pub fn get(_args: &Value) -> Result<Value> {
         "home": util::home().to_string_lossy(),
         "dataDir": util::tilde(&dir),
     });
-    out["tools"] = json!(tool_rows);
     out["docs"] = json!(LINKS.iter().map(|(which, label, target)| json!({ "which": which, "label": label, "target": target })).collect::<Vec<_>>());
     Ok(out)
+}
+
+/// `settings.tools`: the command-line tools MacBolt uses, each with whether it is on this Mac, its version and
+/// where it is. Ten `--version` runs in parallel, four seconds each at most.
+pub fn tools_list(_args: &Value) -> Result<Value> {
+    Ok(json!({ "tools": tools() }))
 }
 
 // MARK: - Saving
@@ -389,6 +591,38 @@ fn apply_patch(existing: Option<Map<String, Value>>, patch: &Map<String, Value>,
                 }
                 Some(json!(s))
             }
+            // Dollars a month before Needs you says to look at spend. The page sends text; blank or 0 means none.
+            "monthlyBudgetUsd" => {
+                let number = match value {
+                    Value::Null => None,
+                    Value::String(s) if s.trim().is_empty() => None,
+                    Value::Number(n) => Some(n.as_f64()),
+                    Value::String(s) => Some(s.trim().trim_start_matches('$').replace(',', "").parse::<f64>().ok()),
+                    _ => Some(None),
+                };
+                match number {
+                    None => None,
+                    Some(Some(n)) if n.is_finite() && (0.0..=10_000_000.0).contains(&n) => {
+                        if n == 0.0 { None } else { Some(json!((n * 100.0).round() / 100.0)) }
+                    }
+                    Some(_) => bail!("The monthly budget must be a number of dollars, such as 50, or blank for none."),
+                }
+            }
+            "agentRuntimeConfig" | "stratarcRoot" | "modelPricesDir" | "sharedComponentsRoot" | "designSystemRoot" => match value.as_str().map(str::trim) {
+                None if value.is_null() => None,
+                Some("") => None,
+                Some(text) => {
+                    let path = util::expand(text);
+                    if !path.is_absolute() || text.chars().any(|c| c.is_control()) || text.len() > 400 {
+                        bail!("Give a full path, such as ~/agent-runtime-config.");
+                    }
+                    if !path.is_dir() {
+                        bail!("{} is not a folder on this Mac.", short(&path));
+                    }
+                    Some(json!(text))
+                }
+                None => bail!("{key} must be a folder path."),
+            },
             "terminalApp" | "editorApp" => {
                 let list = if key == "terminalApp" { &apps.terminals } else { &apps.editors };
                 match value.as_str().map(str::trim) {
@@ -456,10 +690,16 @@ pub fn save(args: &Value) -> Result<Value> {
     save_in(&util::data_dir(), &patch, args, &installed_apps(), None, false)
 }
 
+/// The roots in the file, else the fallback.
 fn current_roots(dir: &Path) -> Vec<String> {
-    match read_stored(dir) {
+    let listed = match read_stored(dir) {
         Stored::Ok(map) => listed_roots(&map).0,
-        _ => listed_roots(&Map::new()).0,
+        _ => Vec::new(),
+    };
+    if listed.is_empty() {
+        vec![FALLBACK_ROOT.to_string()]
+    } else {
+        listed
     }
 }
 
@@ -498,13 +738,19 @@ fn remove_root_in(dir: &Path, path: &str, args: &Value) -> Result<Value> {
         bail!("{} is not one of your project folders.", short(&folder));
     }
     // Folders that no longer exist are dropped along the way; the rest must leave something to search.
-    let kept: Vec<String> = kept.into_iter().filter(|r| util::expand(r).is_dir()).collect();
+    let mut kept: Vec<String> = kept.into_iter().filter(|r| util::expand(r).is_dir()).collect();
+    let mut effect = format!("Stops searching {} for git projects. No files are touched.", short(&folder));
     if kept.is_empty() {
-        bail!("Add another project folder first. MacBolt needs at least one to search.");
+        // None of the listed folders exists and this one is gone too: MacBolt already searches the fallback,
+        // so the list becomes that folder and nothing searched changes.
+        if folder.is_dir() || !util::expand(FALLBACK_ROOT).is_dir() {
+            bail!("Add another project folder first. MacBolt needs at least one to search.");
+        }
+        kept.push(FALLBACK_ROOT.to_string());
+        effect = format!("Takes {} off the list. It is gone, so MacBolt goes on searching {FALLBACK_ROOT}. No files are touched.", short(&folder));
     }
     let mut patch = Map::new();
     patch.insert("repoRoots".into(), json!(kept));
-    let effect = format!("Stops searching {} for git projects. No files are touched.", short(&folder));
     save_in(dir, &patch, args, &Apps { terminals: vec![], editors: vec![] }, Some(effect), true)
 }
 
@@ -546,7 +792,8 @@ fn clear_cache_in(dir: &Path, args: &Value) -> Result<Value> {
     Ok(done(&format!("Cleared {files} cached files ({})", plain_size(bytes)), None))
 }
 
-/// What `which` opens: a fixed web address, or one of MacBolt's own files.
+/// What `which` opens: a fixed web address, one of MacBolt's own files or folders, or a commit on the
+/// repository (`which: "commit"` with a `hash`). Never an address from the page.
 fn doc_target(which: &str, dir: &Path) -> Option<(String, String)> {
     if let Some((_, label, url)) = LINKS.iter().find(|(key, _, _)| *key == which) {
         return Some((label.to_string(), url.to_string()));
@@ -561,27 +808,57 @@ fn doc_target(which: &str, dir: &Path) -> Option<(String, String)> {
     Some((util::tilde(&local), local.to_string_lossy().to_string()))
 }
 
+/// The page of one commit on the source repository, for a hash that is only hex digits.
+fn commit_target(hash: &str) -> Option<(String, String)> {
+    let hash = hash.trim();
+    let hex = (7..=40).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_hexdigit());
+    let (_, _, repository) = LINKS.iter().find(|(key, _, _)| *key == "repository")?;
+    hex.then(|| (format!("commit {}", &hash[..7]), format!("{repository}/commit/{hash}")))
+}
+
+/// `settings.openDoc {which, hash?}`: opens a fixed web link in the browser, the data folder in the Finder, or
+/// one of MacBolt's own files in the editor (through `util::open_in_editor`, so the `editorApp` setting counts).
 pub fn open_doc(args: &Value) -> Result<Value> {
     let which: String = arg(args, "which")?;
     let dir = util::data_dir();
-    let (label, target) = doc_target(&which, &dir).ok_or_else(|| anyhow!("MacBolt has nothing to open named {which}."))?;
+    let (label, target) = if which == "commit" {
+        commit_target(&util::arg_opt::<String>(args, "hash").unwrap_or_default()).ok_or_else(|| anyhow!("That is not a commit hash."))?
+    } else {
+        doc_target(&which, &dir).ok_or_else(|| anyhow!("MacBolt has nothing to open named {which}."))?
+    };
     let web = target.starts_with("https://");
     if !web && !Path::new(&target).exists() {
         bail!("{label} does not exist yet.");
     }
-    // Files open as text; a web address or a folder opens the Mac's own way.
-    let argv: Vec<&str> = if !web && Path::new(&target).is_file() { vec!["-t", &target] } else { vec![&target] };
+    if !web && Path::new(&target).is_file() {
+        return util::open_in_editor(args, Path::new(&target), None);
+    }
     let preview = Preview {
-        effect: if web { format!("Opens {label} ({target}) in your browser.") } else { format!("Opens {label}.") },
-        command: util::shell_line("open", &argv),
+        effect: if web { format!("Opens {label} ({target}) in your browser.") } else { format!("Opens {label} in the Finder.") },
+        command: util::shell_line("open", &[&target]),
         cwd: None,
         destructive: false,
     };
     if let Some(v) = guard(args, &preview) {
         return Ok(v);
     }
-    let out = util::run("/usr/bin/open", &argv, None, 15)?;
+    let out = util::run("/usr/bin/open", &[&target], None, 15)?;
     Ok(done(&format!("Opened {label}"), Some(&out)))
+}
+
+/// `settings.app {name}`: shows a terminal or editor from the fixed lists in the Finder. Apps live outside the
+/// folders `inspect.reveal` may open, so this is the one way to reach them, and only by a listed name.
+pub fn app(args: &Value) -> Result<Value> {
+    let wanted: String = arg(args, "name")?;
+    let name = TERMINALS.iter().chain(EDITORS).find(|n| **n == wanted).ok_or_else(|| anyhow!("MacBolt does not open launches or files with an app named {wanted}."))?;
+    let path = util::app_path(name).ok_or_else(|| anyhow!("{name} is not installed on this Mac."))?;
+    let shown = path.to_string_lossy().to_string();
+    let preview = Preview { effect: format!("Shows {name} in the Finder."), command: util::shell_line("open", &["-R", &shown]), cwd: None, destructive: false };
+    if let Some(v) = guard(args, &preview) {
+        return Ok(v);
+    }
+    let out = util::run("/usr/bin/open", &["-R", &shown], None, 15)?;
+    Ok(done(&format!("Showed {name}"), Some(&out)))
 }
 
 /// Shows an installed tool in the Finder, or installs a missing one in a terminal after a yes.
@@ -620,8 +897,81 @@ mod tests {
         }
     }
 
+    /// A checkout with a remote one commit ahead of it, laid out like the macbolt repository.
+    fn checkout_behind_its_remote() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |cwd: &Path, a: &[&str]| {
+            let o = util::run("git", &[&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"], a].concat(), Some(cwd), 20).unwrap();
+            assert!(o.ok, "git {a:?}: {}", o.stderr);
+            o.stdout.trim().to_string()
+        };
+        let origin = dir.path().join("origin.git");
+        git(dir.path(), &["init", "--bare", "-b", "main", origin.to_str().unwrap()]);
+        let author = dir.path().join("author");
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), author.to_str().unwrap()]);
+        std::fs::create_dir_all(author.join("app/scripts")).unwrap();
+        std::fs::write(author.join("app/scripts/install.sh"), "#!/bin/zsh\n").unwrap();
+        git(&author, &["add", "."]);
+        git(&author, &["commit", "-q", "-m", "first"]);
+        git(&author, &["push", "-q", "-u", "origin", "main"]);
+        let mine = dir.path().join("mine");
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), mine.to_str().unwrap()]);
+        let installed_commit = git(&mine, &["rev-parse", "HEAD"]);
+        std::fs::write(author.join("README.md"), "newer").unwrap();
+        git(&author, &["add", "."]);
+        git(&author, &["commit", "-q", "-m", "Fix the thing"]);
+        git(&author, &["push", "-q"]);
+        (dir, mine, installed_commit)
+    }
+
+    #[test]
+    fn the_update_check_sees_what_the_remote_has_and_what_is_installed() {
+        let (_dir, mine, commit) = checkout_behind_its_remote();
+        let record = Installed { source: mine.to_string_lossy().to_string(), commit: commit.clone(), branch: "main".into(), installed_at: "2026-12-24T10:00:00Z".into() };
+        let out = update_in(&json!({}), Some(record.clone())).unwrap();
+        assert_eq!(out["known"], true);
+        assert_eq!(out["fetched"], true, "{out}");
+        assert_eq!(out["behind"], 1);
+        assert_eq!(out["state"], "behind");
+        assert_eq!(out["newest"][0]["subject"], "Fix the thing");
+        assert_eq!(out["dirty"], false);
+
+        // Pulled but not installed yet: the code on disk is newer than the app.
+        let o = util::run("git", &["pull", "-q"], Some(&mine), 20).unwrap();
+        assert!(o.ok, "{}", o.stderr);
+        let out = update_in(&json!({ "fetch": false }), Some(record)).unwrap();
+        assert_eq!(out["behind"], 0);
+        assert_eq!(out["localNewer"], 1);
+        assert_eq!(out["state"], "built-from-older");
+
+        // Not installed by the script, or the checkout is gone: said plainly, never an error.
+        assert_eq!(update_in(&json!({}), None).unwrap()["known"], false);
+        let gone = Installed { source: "/nowhere/at/all".into(), commit: String::new(), branch: String::new(), installed_at: String::new() };
+        let out = update_in(&json!({}), Some(gone)).unwrap();
+        assert_eq!(out["known"], false);
+        assert!(out["reason"].as_str().unwrap().contains("no longer a macbolt checkout"));
+    }
+
     fn patch(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    /// Points `BOLT_DATA_DIR` at a folder for one test and puts the old value back after, even when it fails.
+    struct DataDir(Option<String>);
+    impl DataDir {
+        fn at(path: &Path) -> DataDir {
+            let old = std::env::var("BOLT_DATA_DIR").ok();
+            std::env::set_var("BOLT_DATA_DIR", path);
+            DataDir(old)
+        }
+    }
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("BOLT_DATA_DIR", v),
+                None => std::env::remove_var("BOLT_DATA_DIR"),
+            }
+        }
     }
 
     #[test]
@@ -654,6 +1004,26 @@ mod tests {
     fn the_app_version_comes_from_the_window_config() {
         let v = util::app_version();
         assert!(VERSION_RE.is_match(&v), "{v}");
+    }
+
+    #[test]
+    fn the_monthly_budget_is_dollars_or_blank() {
+        let (object, changes) = apply_patch(None, &patch(json!({ "monthlyBudgetUsd": "50" })), &apps()).unwrap();
+        assert_eq!(object["monthlyBudgetUsd"], 50.0);
+        assert_eq!(changes, ["monthlyBudgetUsd = 50.0"]);
+        let (object, _) = apply_patch(Some(object), &patch(json!({ "monthlyBudgetUsd": 12.345 })), &apps()).unwrap();
+        assert_eq!(object["monthlyBudgetUsd"], 12.35, "cents are enough");
+        let (object, _) = apply_patch(Some(object), &patch(json!({ "monthlyBudgetUsd": "$1,200" })), &apps()).unwrap();
+        assert_eq!(object["monthlyBudgetUsd"], 1200.0);
+        // Blank, null or zero take the budget away.
+        for off in [json!(""), json!(null), json!(0), json!("0")] {
+            let (gone, changes) = apply_patch(Some(object.clone()), &patch(json!({ "monthlyBudgetUsd": off })), &apps()).unwrap();
+            assert!(gone.get("monthlyBudgetUsd").is_none(), "{off}");
+            assert_eq!(changes, ["monthlyBudgetUsd: back to automatic"]);
+        }
+        for bad in [json!("fifty"), json!(-5), json!(true), json!(1e12)] {
+            assert!(apply_patch(None, &patch(json!({ "monthlyBudgetUsd": bad })), &apps()).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -798,6 +1168,81 @@ mod tests {
         assert_eq!(doc_target("settingsFile", dir).unwrap().1, "/data/settings.json");
         assert!(doc_target("https://example.com", dir).is_none());
         assert!(doc_target("../../etc/passwd", dir).is_none());
+        // A commit opens on the repository only when the hash is hex.
+        assert_eq!(commit_target("9cdabbb1").unwrap().1, "https://github.com/klappe-pm/macbolt/commit/9cdabbb1");
+        assert_eq!(commit_target("9cdabbb1").unwrap().0, "commit 9cdabbb");
+        assert!(commit_target("../x").is_none());
+        assert!(commit_target("abc").is_none());
+        assert!(commit_target("9cdabbb1?x=1").is_none());
+        assert!(open_doc(&json!({ "which": "commit", "hash": "not-hex", "dryRun": true })).is_err());
+        let v = open_doc(&json!({ "which": "commit", "hash": "9cdabbb1", "dryRun": true })).unwrap();
+        assert!(v["preview"]["command"].as_str().unwrap().ends_with("/commit/9cdabbb1"));
+        assert!(open_doc(&json!({ "which": "nope", "dryRun": true })).is_err());
+    }
+
+    #[test]
+    fn a_file_opens_in_the_editor_and_a_folder_in_the_finder() {
+        let _lock = crate::util::test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _data = DataDir::at(tmp.path());
+        std::fs::write(settings_file(tmp.path()), "{}").unwrap();
+        let v = open_doc(&json!({ "which": "settingsFile", "dryRun": true })).unwrap();
+        let command = v["preview"]["command"].as_str().unwrap();
+        assert!(!command.contains("open -t"), "files go through the editor setting, not the Mac's text app: {command}");
+        assert!(command.contains("settings.json"), "{command}");
+        let v = open_doc(&json!({ "which": "dataFolder", "dryRun": true })).unwrap();
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("Finder"));
+        assert!(open_doc(&json!({ "which": "usageFile", "dryRun": true })).unwrap_err().to_string().contains("does not exist yet"));
+    }
+
+    #[test]
+    fn only_listed_apps_are_shown_in_the_finder() {
+        assert!(app(&json!({ "name": "Calculator", "dryRun": true })).unwrap_err().to_string().contains("does not open"));
+        assert!(app(&json!({ "name": "/bin/sh", "dryRun": true })).is_err());
+        // Terminal ships with every Mac.
+        let v = app(&json!({ "name": "Terminal", "dryRun": true })).unwrap();
+        assert_eq!(v["preview"]["destructive"], false);
+        assert!(v["preview"]["command"].as_str().unwrap().contains("-R"));
+        assert!(v["preview"]["command"].as_str().unwrap().contains("Terminal.app"));
+    }
+
+    #[test]
+    fn the_update_check_is_kept_five_minutes_and_read_again_on_request() {
+        let _lock = crate::util::test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _data = DataDir::at(tmp.path());
+        // Nothing installed by the script: said at once, and not worth keeping.
+        let v = update(&json!({})).unwrap();
+        assert_eq!(v["known"], false);
+        assert!(v.get("cachedAt").is_none());
+        assert!(!tmp.path().join("cache").join(format!("{UPDATE_CACHE}.json")).exists());
+        // A kept answer is served with the time it was read, until asked to look again.
+        crate::domains::connections::cache_write(UPDATE_CACHE, &json!({ "known": true, "state": "current", "behind": 0 }));
+        let kept = update(&json!({})).unwrap();
+        assert_eq!(kept["state"], "current");
+        assert!(kept["cachedAt"].is_string());
+        let fresh = update(&json!({ "refresh": true })).unwrap();
+        assert_eq!(fresh["known"], false, "refresh reads again instead of serving the kept answer");
+        // An answer read for another installed commit is not served: the installer has replaced the app since.
+        crate::domains::connections::cache_write(UPDATE_CACHE, &json!({ "known": true, "state": "current", "installedCommit": "abc1234" }));
+        let after_install = update(&json!({})).unwrap();
+        assert_eq!(after_install["known"], false, "a kept answer about another install is stale");
+    }
+
+    #[test]
+    fn central_checkouts_resolve_to_the_setting_or_the_usual_place() {
+        let home = util::home();
+        assert_eq!(folder_in_use("sharedComponentsRoot", "").unwrap(), home.join("projects/shared-components"));
+        assert_eq!(folder_in_use("designSystemRoot", " ").unwrap(), home.join("projects/active/design-system"));
+        assert_eq!(folder_in_use("designSystemRoot", "~/ds").unwrap(), home.join("ds"));
+        assert!(folder_in_use("madeUp", "").is_none());
+        let tmp = tempfile::tempdir().unwrap();
+        let (object, changes) = apply_patch(None, &patch(json!({ "sharedComponentsRoot": tmp.path().to_string_lossy() })), &apps()).unwrap();
+        assert_eq!(object["sharedComponentsRoot"], tmp.path().to_string_lossy().to_string());
+        assert_eq!(changes.len(), 1);
+        assert!(apply_patch(None, &patch(json!({ "designSystemRoot": "/no/such/folder/anywhere" })), &apps()).is_err());
+        let (gone, _) = apply_patch(Some(object), &patch(json!({ "sharedComponentsRoot": "" })), &apps()).unwrap();
+        assert!(!gone.contains_key("sharedComponentsRoot"));
     }
 
     #[test]
@@ -829,7 +1274,53 @@ mod tests {
         assert!(!v.to_string().contains("do-not-show"));
         assert_eq!(v["data"]["cacheBytes"], 10);
         assert_eq!(v["data"]["cacheFiles"], 1);
+        assert_eq!(v["data"]["cached"][0]["name"], "index.json", "each cached file is listed so the count leads somewhere");
+        assert_eq!(v["data"]["cached"][0]["bytes"], 10);
+        let sources = v["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 5);
+        let shared = sources.iter().find(|s| s["key"] == "sharedComponentsRoot").unwrap();
+        assert_eq!(shared["value"], "");
+        assert!(shared["inUse"].as_str().unwrap().ends_with("projects/shared-components"));
+        assert!(shared["exists"].is_boolean());
+        assert_eq!(shared["inEffect"], false, "the design-system screens do not read this setting yet");
+        let prices = sources.iter().find(|s| s["key"] == "modelPricesDir").unwrap();
+        assert_eq!(prices["inEffect"], true);
         assert!(v["data"]["files"].as_array().unwrap().iter().any(|f| f["name"] == "settings.json" && f["kind"] == "file"));
+    }
+
+    #[test]
+    fn folders_that_are_all_gone_still_show_and_can_be_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(settings_file(dir), json!({ "repoRoots": ["/no/such/folder/a", "/no/such/folder/b"] }).to_string()).unwrap();
+        let v = stored_view(dir, &apps(), &[]);
+        assert_eq!(v["usingDefaultRoots"], true);
+        let rows = v["roots"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "both listed folders, then the one searched instead");
+        assert_eq!(rows[0]["root"], "/no/such/folder/a");
+        assert_eq!(rows[0]["exists"], false);
+        assert_eq!(rows[0]["fallback"], false);
+        assert_eq!(rows[2]["root"], "~/projects");
+        assert_eq!(rows[2]["fallback"], true);
+        // Removing one that is gone searches nothing less. With every listed folder gone, the list becomes
+        // the fallback MacBolt searches anyway (when there is one on this Mac).
+        let r = remove_root_in(dir, "/no/such/folder/a", &json!({}));
+        if util::expand(FALLBACK_ROOT).is_dir() {
+            let effect = r.unwrap()["preview"]["effect"].as_str().unwrap().to_string();
+            assert!(effect.contains("goes on searching ~/projects"), "{effect}");
+        } else {
+            assert!(r.unwrap_err().to_string().contains("Add another"));
+        }
+    }
+
+    #[test]
+    fn a_root_row_carries_the_short_form_the_projects_list_uses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = util::home();
+        std::fs::write(settings_file(tmp.path()), json!({ "repoRoots": [home.to_string_lossy()] }).to_string()).unwrap();
+        let v = stored_view(tmp.path(), &apps(), &[]);
+        assert_eq!(v["roots"][0]["short"], "~");
+        assert_eq!(v["roots"][0]["fallback"], false);
     }
 
     #[test]

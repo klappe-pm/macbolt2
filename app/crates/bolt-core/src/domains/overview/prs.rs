@@ -80,10 +80,21 @@ fn read_range(range: &str) -> Result<(Vec<Value>, bool), String> {
     Ok((rows, after.is_none()))
 }
 
+/// A missing or signed-out `gh` is a state, not an error: said with the one thing to do about it.
+fn unavailable(reason: &str, fix: &str) -> Value {
+    json!({ "available": false, "reason": reason, "fix": fix, "pulls": [], "complete": true })
+}
+
+/// True when GitHub's answer means `gh` is not signed in.
+pub fn signed_out(problem: &str) -> bool {
+    let p = problem.to_lowercase();
+    p.contains("gh auth login") || p.contains("not logged in") || p.contains("http 401") || p.contains("bad credentials")
+}
+
 /// Every pull request of the operator that changed in the last `days` days.
 pub fn collect_value(days: i64) -> Result<Value, String> {
     if !util::has_tool("gh") {
-        return Err("The GitHub tool (gh) is not installed".to_string());
+        return Ok(unavailable("The GitHub tool (gh) is not installed", "brew install gh"));
     }
     let ranges = ranges(Local::now().date_naive(), days);
     let answers: Vec<_> = std::thread::scope(|s| {
@@ -92,7 +103,10 @@ pub fn collect_value(days: i64) -> Result<Value, String> {
     });
     let (mut pulls, mut complete) = (Vec::new(), true);
     for answer in answers {
-        let (rows, all) = answer?;
+        let (rows, all) = match answer {
+            Err(problem) if signed_out(&problem) => return Ok(unavailable("GitHub is not signed in", "gh auth login")),
+            other => other?,
+        };
         pulls.extend(rows);
         complete &= all;
     }
@@ -116,6 +130,15 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
         assert_eq!(ranges(d, 30), vec!["updated:>=2026-03-31", "updated:2026-03-29..2026-03-30", "updated:2026-03-24..2026-03-28", "updated:2026-03-15..2026-03-23", "updated:2026-03-01..2026-03-14"]);
         assert_eq!(ranges(d, 5), vec!["updated:>=2026-03-31", "updated:2026-03-29..2026-03-30", "updated:2026-03-26..2026-03-28"]);
+    }
+
+    #[test]
+    fn a_missing_or_signed_out_gh_is_a_state_with_its_fix() {
+        let v = unavailable("The GitHub tool (gh) is not installed", "brew install gh");
+        assert_eq!((v["available"].as_bool(), v["fix"].as_str(), v["complete"].as_bool()), (Some(false), Some("brew install gh"), Some(true)));
+        assert!(signed_out("To get started with GitHub CLI, please run:  gh auth login"));
+        assert!(signed_out("HTTP 401: Bad credentials (https://api.github.com/graphql)"));
+        assert!(!signed_out("Rate limited"));
     }
 
     #[test]

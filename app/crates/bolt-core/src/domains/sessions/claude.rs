@@ -4,7 +4,7 @@
 //! whose type is not needed are skipped before any JSON is parsed, and the rest are read into structs that
 //! name only the fields used: everything else is passed over without being copied.
 
-use super::model::{clean_prompt, clip, AgentCall, Parsed, PromptAt, PullRequest, CLAUDE};
+use super::model::{clean_prompt, clip, AgentCall, Parsed, PromptAt, PullRequest, Tail, CLAUDE};
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -255,6 +255,16 @@ fn describe(name: &str, input: Option<&Input>) -> String {
 
 /// Reads one transcript. `id` is the session id (the file's name).
 pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
+    parse_with(id, bytes, false)
+}
+
+/// Reads a subagent's transcript (`<session>/subagents/agent-<id>.jsonl`). Every line of one is marked
+/// as a sidechain, so those lines are kept here where `parse` leaves them out.
+pub fn parse_agent(id: &str, bytes: &[u8]) -> Parsed {
+    parse_with(id, bytes, true)
+}
+
+fn parse_with(id: &str, bytes: &[u8], sidechain: bool) -> Parsed {
     let mut p = Parsed::default();
     p.summary.id = id.to_string();
     p.summary.runtime = CLAUDE.to_string();
@@ -263,8 +273,10 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
     let mut unnamed = 0u64;
     let (mut custom, mut generated, mut named) = (String::new(), String::new(), String::new());
     let mut active_ms = 0f64;
+    let mut tail = Tail::default();
 
-    for raw in bytes.split(|b| *b == b'\n') {
+    for (n, raw) in bytes.split(|b| *b == b'\n').enumerate() {
+        p.at_line = n + 1;
         if raw.len() < 2 {
             continue;
         }
@@ -293,7 +305,7 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
                 }
             }
             "system" => {
-                if line.is_sidechain == Some(true) {
+                if line.is_sidechain == Some(true) && !sidechain {
                     continue;
                 }
                 p.see(line.timestamp.as_deref());
@@ -302,7 +314,7 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
                 }
             }
             "user" | "assistant" => {
-                if line.is_sidechain == Some(true) {
+                if line.is_sidechain == Some(true) && !sidechain {
                     continue; // an older transcript's subagent lines: not this session's own turns
                 }
                 let hour = p.see(line.timestamp.as_deref());
@@ -324,15 +336,18 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
                 let Some(msg) = line.message else { continue };
                 if kind == "user" {
                     let (text, is_result) = user_text(&msg.content);
-                    if is_result && text.trim().is_empty() {
-                        continue;
-                    }
                     if line.is_meta == Some(true) || line.is_compact_summary == Some(true) {
                         continue;
                     }
+                    // A tool's result, or the operator cutting in, means no tool call is still waiting.
+                    tail.tool_done();
+                    if is_result && text.trim().is_empty() {
+                        continue;
+                    }
                     let Some(prompt) = clean_prompt(&text) else { continue };
+                    tail.prompt();
                     p.say("You", &time, &prompt);
-                    p.prompts.push(PromptAt { time, text: super::model::cap(&prompt, 4000) });
+                    p.prompts.push(PromptAt { time, text: super::model::cap(&prompt, super::model::PROMPT_KEEP) });
                     if let Some(b) = p.bucket(hour) {
                         b.prompts += 1;
                     }
@@ -357,12 +372,14 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
                             match b.kind.as_deref() {
                                 Some("text") => {
                                     let Some(t) = b.text.as_deref().filter(|t| !t.trim().is_empty()) else { continue };
+                                    tail.text(t);
                                     p.say("Agent", &time, t);
                                     p.last_reply = super::model::cap(t, 6000);
                                     p.last_reply_time = time.clone();
                                 }
                                 Some("tool_use") => {
                                     let name = b.name.as_deref().unwrap_or("tool");
+                                    tail.tool_use(name);
                                     p.tool(name, &time);
                                     if let Some(bk) = p.bucket(hour) {
                                         bk.tools += 1;
@@ -405,6 +422,9 @@ pub fn parse(id: &str, bytes: &[u8]) -> Parsed {
         }
     }
     p.summary.active_secs = (active_ms / 1000.0).round() as i64;
+    if p.summary.replies > 0 {
+        p.summary.last_turn = tail.last_turn().to_string();
+    }
     let title = [custom, generated, named].into_iter().find(|t| !t.trim().is_empty()).unwrap_or_default();
     p.summary.title = clip(&title, 100);
     p.finish();
@@ -476,6 +496,40 @@ mod tests {
         assert!(odd.prs.is_empty(), "only GitHub pull request addresses are kept");
         assert_eq!(p.buckets.len(), 2, "two different hours");
         assert!(p.timeline.iter().any(|e| e.role == "Tool" && e.text.starts_with("Edit: /Users/me")));
+    }
+
+    /// A short transcript: one prompt, then the assistant lines given.
+    fn tail_of(assistant_lines: &[&str]) -> String {
+        let mut text = String::from(r#"{"type":"user","message":{"role":"user","content":"go on"},"timestamp":"2026-12-23T16:30:00.000Z","cwd":"/Users/me/projects/jobbing"}"#);
+        text.push('\n');
+        for l in assistant_lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn says_how_the_transcript_ends() {
+        let said = |stop: &str, text: &str| format!(r#"{{"type":"assistant","message":{{"id":"m","model":"claude-opus-5-6","stop_reason":"{stop}","content":[{{"type":"text","text":"{text}"}}]}},"timestamp":"2026-12-23T16:31:00.000Z"}}"#);
+        let used = |name: &str| format!(r#"{{"type":"assistant","message":{{"id":"m2","model":"claude-opus-5-6","stop_reason":"tool_use","content":[{{"type":"tool_use","id":"t1","name":"{name}","input":{{}}}}]}},"timestamp":"2026-12-23T16:32:00.000Z"}}"#);
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"timestamp":"2026-12-23T16:33:00.000Z"}"#;
+        let reminder = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<system-reminder>x</system-reminder>"},"timestamp":"2026-12-23T16:33:30.000Z"}"#;
+        let interrupted = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]},"timestamp":"2026-12-23T16:34:00.000Z"}"#;
+
+        assert_eq!(parse("s", SAMPLE.as_bytes()).summary.last_turn, "turn-ended");
+        assert_eq!(parse("s", tail_of(&[&said("end_turn", "Should I push it?")]).as_bytes()).summary.last_turn, "question");
+        assert_eq!(parse("s", tail_of(&[&said("end_turn", "Pushed. **Shall I open the PR?**")]).as_bytes()).summary.last_turn, "question");
+        assert_eq!(parse("s", tail_of(&[&said("end_turn", "Pushed.")]).as_bytes()).summary.last_turn, "turn-ended");
+        let waiting = tail_of(&[&said("tool_use", "Running the tests."), &used("Bash")]);
+        assert_eq!(parse("s", waiting.as_bytes()).summary.last_turn, "permission", "a tool call with no result yet");
+        let answered = tail_of(&[&said("tool_use", "Running the tests."), &used("Bash"), reminder, result, &said("end_turn", "All green.")]);
+        assert_eq!(parse("s", answered.as_bytes()).summary.last_turn, "turn-ended");
+        let asked = tail_of(&[&said("tool_use", "One thing first."), &used("AskUserQuestion")]);
+        assert_eq!(parse("s", asked.as_bytes()).summary.last_turn, "question");
+        let cut = tail_of(&[&said("tool_use", "Running the tests."), &used("Bash"), interrupted]);
+        assert_eq!(parse("s", cut.as_bytes()).summary.last_turn, "turn-ended", "the operator cut in, so nothing waits for approval");
+        assert_eq!(parse("s", tail_of(&[]).as_bytes()).summary.last_turn, "", "no reply yet, nothing to say");
     }
 
     #[test]

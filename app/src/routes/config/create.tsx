@@ -24,7 +24,17 @@ const EVENTS = [
 ];
 
 /** What a typed name becomes in the source: lowercase words joined by dashes. */
-export const kebab = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+// Accents are dropped first ("café" becomes "cafe", not "caf"), and the name is cut to 64 before the dashes
+// at its ends are removed, so a cut never leaves a trailing dash the core refuses.
+export const kebab = (text: string) =>
+  text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 64)
+    .replace(/-+$/, "");
 
 /** The "New skill" button and its form. Saves to the source, then opens the new item so its text can be written. */
 export function CreateItem({ kind, scopes }: { kind: string; scopes: Scope[] }) {
@@ -41,6 +51,8 @@ export function CreateItem({ kind, scopes }: { kind: string; scopes: Scope[] }) 
   if (!k) return null;
   const id = kebab(name);
   const ready = !!id && !!description.trim() && !busy;
+  // Why Create is off, said beside it rather than left to guess.
+  const why = busy ? null : !name.trim() ? "Type a name." : !id ? "The name needs at least one letter or digit from a to z or 0 to 9." : !description.trim() ? `Say ${k.what.toLowerCase()}.` : null;
   const forTool = kind === "hooks" && event.endsWith("ToolUse");
 
   const submit = async (e: FormEvent) => {
@@ -82,6 +94,8 @@ export function CreateItem({ kind, scopes }: { kind: string; scopes: Scope[] }) 
                 <p className="text-xs text-mute">
                   Saved as <Mono>{id}</Mono>
                 </p>
+              ) : name.trim() && !id ? (
+                <p className="text-xs text-warn">{why}</p>
               ) : null}
             </div>
             <div className="space-y-1">
@@ -104,6 +118,7 @@ export function CreateItem({ kind, scopes }: { kind: string; scopes: Scope[] }) 
                     ))}
                   </SelectContent>
                 </Select>
+                <p className="text-xs text-mute">These four events are the ones this form can register. For another (Stop, Notification, SubagentStart and the like) add the hook here, then move its entry in hooks/hooks.json by hand.</p>
               </div>
             ) : (
               <div className="space-y-1">
@@ -129,10 +144,11 @@ export function CreateItem({ kind, scopes }: { kind: string; scopes: Scope[] }) 
               </div>
             ) : null}
             <DialogFooter>
+              {why && id ? <span className="mr-auto self-center text-xs text-mute">{why}</span> : null}
               <Button type="button" variant="outline" onClick={() => setOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={!ready}>
+              <Button type="submit" disabled={!ready} title={why ?? undefined}>
                 Create {k.noun}
               </Button>
             </DialogFooter>

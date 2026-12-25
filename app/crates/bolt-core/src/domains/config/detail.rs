@@ -64,6 +64,8 @@ fn edit_block(ctx: &Ctx, rel: Option<&str>) -> Value {
         "language": files::language_of(rel),
         "lines": text.as_ref().map(|t| t.lines().count()),
         "modified": files::modified_iso(&path),
+        // Sent back with a save, so the core can tell when the file changed on disk in between.
+        "etag": text.as_ref().and(files::etag_of(&path)),
     })
 }
 
@@ -198,8 +200,9 @@ fn option_detail(ctx: &Ctx, kind: &str, id: &str, want_scope: Option<String>) ->
     if opt.managed {
         fields.push(field("Delivery", format!("On in {} of {} scopes", opt.deliveries.iter().filter(|d| d.on).count(), opt.deliveries.len()), MATRIX_FILE));
     }
-    if !opt.group.is_empty() {
-        fields.push(field(match kind { "rules" => "Tier", "hooks" => "Runs at", "mcp" | "plugins" => "Owner", _ => "Group" }, opt.group.clone(), match kind { "rules" => "rules/tiers.json", "hooks" => "hooks/hooks.json", "mcp" | "plugins" => "components.json", _ => MATRIX_FILE }));
+    // A hook's event comes from hooks.json below; its group would say the same thing twice.
+    if !opt.group.is_empty() && kind != "hooks" {
+        fields.push(field(match kind { "rules" => "Tier", "mcp" | "plugins" => "Owner", _ => "Group" }, opt.group.clone(), match kind { "rules" => "rules/tiers.json", "mcp" | "plugins" => "components.json", _ => MATRIX_FILE }));
     }
     for (k, v) in &opt.extra {
         let label = match k.as_str() {
@@ -210,8 +213,17 @@ fn option_detail(ctx: &Ctx, kind: &str, id: &str, want_scope: Option<String>) ->
             "disable_model_invocation" => "Only when asked for",
             "matcher" => "Matches tools",
             "timeoutSeconds" => "Timeout, seconds",
+            "event" => "Runs at",
             "registeredInSource" => "Registered in hooks.json",
             "registeredHere" => "Registered in ~/.claude/settings.json",
+            "registeredInProjects" => "Registered by projects",
+            "scriptDeployed" => "Script in ~/.claude/hooks",
+            "deploymentLabel" => "Deployment",
+            "blocks" => "Can block a tool call",
+            "blocksNote" => "Blocks",
+            "doc" => "Documented in",
+            "writesCount" => "Writes, documented paths",
+            "workerSkip" => "In beads worker sessions",
             "wanted" => "Wanted",
             "runtimes" => "Runtimes",
             "declared" => "Declared in components.json",
@@ -224,14 +236,49 @@ fn option_detail(ctx: &Ctx, kind: &str, id: &str, want_scope: Option<String>) ->
             _ => continue,
         };
         if !v.is_null() && v.as_str() != Some("") {
+            if k == "registeredInProjects" && v.as_array().map(|a| a.is_empty()).unwrap_or(false) {
+                continue;
+            }
+            // A hook this Mac or a project registers outside the source has its facts in that settings file.
+            let settings = opt.extra.get("settingsFile").and_then(|v| v.as_str()).unwrap_or("~/.claude/settings.json");
+            let script_here = format!("~/.claude/hooks/{}", opt.source.as_deref().and_then(|s| s.rsplit('/').next()).unwrap_or(""));
             let source = match k.as_str() {
-                "matcher" | "timeoutSeconds" | "registeredInSource" => "hooks/hooks.json",
+                "event" | "matcher" | "timeoutSeconds" | "deploymentLabel" if !opt.managed => settings,
+                "event" | "matcher" | "timeoutSeconds" | "registeredInSource" => "hooks/hooks.json",
                 "registeredHere" => "~/.claude/settings.json",
+                // Each project's own .claude/settings*.json; no one file to open from here.
+                "registeredInProjects" => "",
+                // The deployed script is the source of a Yes; a No has no file to open.
+                "scriptDeployed" => if v == &json!(true) { script_here.as_str() } else { "" },
+                "deploymentLabel" => "hooks/hooks.json",
+                "blocks" | "blocksNote" => "docs/hooks/README.md",
+                "doc" => v.as_str().unwrap_or(""),
+                "writesCount" => opt.extra.get("doc").and_then(|d| d.as_str()).or(opt.source.as_deref()).unwrap_or(""),
+                // The script is where the skip is decided; the line is in the value, since a source opens the file only.
+                "workerSkip" => opt.source.as_deref().unwrap_or(""),
                 "wanted" | "runtimes" | "declared" => "components.json",
                 "target" | "engineEnabled" => "stratarc.toml",
                 _ => opt.source.as_deref().unwrap_or(""),
             };
-            fields.push(field(label, v.clone(), source));
+            let shown = if k == "workerSkip" {
+                let at = opt.extra.get("workerSkipAt").and_then(|a| a.as_str()).and_then(|a| a.rsplit(':').next()).map(|n| format!(" (line {n})")).unwrap_or_default();
+                if v == &json!(true) {
+                    json!(format!("Skipped when BEADS_WORKER is set in a linked worktree{at}"))
+                } else {
+                    json!("Runs: its script does not check BEADS_WORKER")
+                }
+            } else if k == "writesCount" {
+                match (v.as_u64(), opt.extra.get("writesKnown").and_then(|w| w.as_bool())) {
+                    // The page was read and no sentence with a writing word named a path; that is not proof it writes nothing.
+                    (Some(0), Some(true)) => json!("No write found on its page"),
+                    (_, Some(false)) => json!("Not documented"),
+                    (Some(n), _) => json!(format!("{n} {}", if n == 1 { "path" } else { "paths" })),
+                    _ => v.clone(),
+                }
+            } else {
+                v.clone()
+            };
+            fields.push(field(label, shown, source));
         }
     }
     let files_list: Vec<Value> = if kind == "skills" {
@@ -280,8 +327,9 @@ fn file_detail(ctx: &Ctx, rel: &str) -> Result<Value> {
         "fields": [
             field("Kind", "Source file", ""),
             field("Path", ctx.show(&path), rel),
-            field("Size", std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), rel),
-            field("Changed", files::modified_iso(&path).unwrap_or_default(), rel),
+            // Null when the file is not on disk, so the page says so instead of showing 0 bytes.
+            field("Size", std::fs::metadata(&path).map(|m| m.len()).ok(), rel),
+            field("Changed", files::modified_iso(&path), rel),
         ],
         "diff": null, "snippet": null,
         "edit": edit_block(ctx, Some(rel)),
@@ -303,6 +351,7 @@ fn permission_detail(ctx: &Ctx, id: &str) -> Result<Value> {
     let source: Value = util::read_json(&ctx.rel("permissions.json"))?;
     let reg = inventory::registered(ctx, "permissions");
     let history = files::history(&ctx.root, "permissions.json");
+    let (left, right) = (pretty_lists(reg.permissions.as_ref()), pretty_lists(Some(&source)));
     Ok(json!({
         "available": true, "kind": "permissions", "id": id, "name": rule["rule"], "label": "Permission",
         "state": rule["state"], "managed": rule["managed"],
@@ -318,17 +367,21 @@ fn permission_detail(ctx: &Ctx, id: &str) -> Result<Value> {
         ],
         "diff": {
             "scope": "global",
-            "left": pretty_lists(reg.permissions.as_ref()),
-            "right": pretty_lists(Some(&source)),
+            "same": left == right,
+            "left": left,
+            "right": right,
             "leftLabel": "Loaded: ~/.claude/settings.json (permissions)",
             "rightLabel": format!("Source: {}", ctx.show(&ctx.rel("permissions.json"))),
             "language": "json",
             "note": if reg.permissions.is_none() { Some("Claude Code has no permissions block loaded, so every source rule is missing until you sync.") } else { None },
-            "same": false,
         },
         "snippet": null,
         "edit": edit_block(ctx, Some("permissions.json")),
-        "editNote": "Here you can only add Always Blocked and Asks First entries. Existing protections and settings must stay as they are.",
+        "editNote": if rule["managed"] == false {
+            "This rule is loaded from ~/.claude/settings.json and is not in permissions.json. MacBolt has no step that adopts a permission rule: add it to the Always Blocked or Asks First list here if it belongs in the source, or remove it from the settings file by hand."
+        } else {
+            "Here you can only add Always Blocked and Asks First entries. Existing protections and settings must stay as they are."
+        },
         "deliveries": [], "files": [],
         "history": files::history_json(&history),
         "source": ctx.show(&ctx.rel("permissions.json")), "sourceRel": "permissions.json",
@@ -364,10 +417,16 @@ fn model_detail(ctx: &Ctx, id: &str) -> Result<Value> {
     .into_iter()
     .filter(|f| !f["value"].is_null() && f["value"].as_str() != Some(""))
     .collect();
+    // The agents whose frontmatter names this model, one row each on the record, so a count on the list drills down to them.
+    let used_by: Vec<Value> = inventory::agents_using(&inventory::agent_models(ctx), s("family").as_str().unwrap_or(""), s("model_id").as_str().unwrap_or(""))
+        .into_iter()
+        .map(|a| json!({ "name": a, "rel": format!("agents/{a}.md") }))
+        .collect();
     Ok(json!({
         "available": true, "kind": "models", "id": id, "name": s("display_name"), "label": "Model", "state": "in sync", "managed": true,
         "description": s("strengths"),
         "fields": fields,
+        "usedByAgents": used_by,
         "diff": null,
         "snippet": { "label": "Its entry in models/index.json", "text": serde_json::to_string_pretty(m).unwrap_or_default(), "language": "json" },
         "edit": edit_block(ctx, Some(&rel)),

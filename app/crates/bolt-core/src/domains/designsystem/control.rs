@@ -15,7 +15,15 @@ const SCHEMA: &str = "component-control/1";
 const REGISTER: &str = "registry/projects.json";
 const CLI_SECS: u64 = 20;
 
-fn checkout() -> Option<PathBuf> {
+/// The `sharedComponentsRoot` setting wins, but only for a git checkout that holds the component-control command line,
+/// since MacBolt runs that script: a typo must not point it at some other folder's code.
+pub(super) fn checkout() -> Option<PathBuf> {
+    if let Some(set) = util::settings().get("sharedComponentsRoot").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let p = util::expand(set);
+        if p.join(".git").exists() && cli_of(&p).is_some() {
+            return Some(p);
+        }
+    }
     util::find_repos().into_iter().find(|r| !is_worktree(r) && name_of(r) == "shared-components")
 }
 
@@ -105,7 +113,7 @@ pub(super) fn overview(_args: &Value) -> Result<Value> {
     Ok(overview_in(checkout()))
 }
 
-fn overview_in(checkout: Option<PathBuf>) -> Value {
+pub(super) fn overview_in(checkout: Option<PathBuf>) -> Value {
     let path = checkout.as_deref().map(util::tilde);
     let project = checkout.as_ref().map(|c| c.to_string_lossy().to_string());
     let none = |reason: String, fix: String| json!({ "available": false, "reason": reason, "fix": fix, "checkout": path, "project": project, "components": [], "projects": [] });
@@ -119,12 +127,13 @@ fn overview_in(checkout: Option<PathBuf>) -> Value {
             let template = ask(&repo, &cli, &words(&["template"]));
             (list.join().unwrap_or_else(|_| Err(anyhow!("component-control stopped"))), template)
         });
+        let projects = register(&repo, &cli)?;
         Ok(json!({
             "available": true,
             "checkout": path,
             "project": project,
-            "components": list?["components"],
-            "projects": register(&repo, &cli)?,
+            "components": with_users(list?["components"].take(), &projects),
+            "projects": projects,
             // A register with a broken template still has a list worth showing.
             "template": template.ok(),
         }))
@@ -132,13 +141,44 @@ fn overview_in(checkout: Option<PathBuf>) -> Value {
     read().unwrap_or_else(|e| none(e.to_string(), "Pull shared-components, then read again.".into()))
 }
 
+/// Each component with `usedBy` (`{name, project}` per registered project that has it on) and `projects`,
+/// their count, so the page and the dependencies domain need not work it out from the register.
+fn with_users(mut components: Value, projects: &[Value]) -> Value {
+    if let Some(list) = components.as_array_mut() {
+        for c in list.iter_mut() {
+            let name = c["name"].as_str().unwrap_or("").to_string();
+            let used: Vec<Value> = projects
+                .iter()
+                .filter(|p| p["components"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name.as_str()))))
+                .map(|p| json!({ "name": p["name"], "project": p["project"] }))
+                .collect();
+            c["projects"] = json!(used.len());
+            c["usedBy"] = Value::Array(used);
+        }
+    }
+    components
+}
+
 /// ds.controlProject { name }: what is on and off for one registered project.
 pub(super) fn project(args: &Value) -> Result<Value> {
     let name: String = util::arg(args, "name")?;
     let (repo, cli) = located()?;
-    let mut v = ask(&repo, &cli, &[words(&["show"]), vec![format!("--project={name}")]].concat())?;
-    let entry = register(&repo, &cli)?.into_iter().find(|p| p["name"] == json!(name));
-    v["entry"] = entry.unwrap_or(Value::Null);
+    project_in(&repo, &cli, &name)
+}
+
+/// A name the register does not hold is a state with a way back, not a failure.
+fn project_in(repo: &Path, cli: &Path, name: &str) -> Result<Value> {
+    let Some(entry) = register(repo, cli)?.into_iter().find(|p| p["name"] == json!(name)) else {
+        return Ok(json!({
+            "available": false,
+            "project": name,
+            "reason": format!("{name} is not in the register"),
+            "fix": format!("Pick a project from the component picker. The register is {REGISTER} in shared-components."),
+        }));
+    };
+    let mut v = ask(repo, cli, &[words(&["show"]), vec![format!("--project={name}")]].concat())?;
+    v["available"] = json!(true);
+    v["entry"] = entry;
     Ok(v)
 }
 
@@ -230,6 +270,15 @@ fn apply_in(repo: &Path, args: &Value, gh: &str) -> Result<Value> {
         return Ok(v);
     }
 
+    // gh opens the pull request after the push, so it is checked first: a branch on GitHub with no pull request
+    // would otherwise be left behind, and the same change refused from then on.
+    if !util::has_tool(gh) {
+        return Ok(not_ready("gh is not installed, so no pull request can be opened. Nothing was sent", "brew install gh"));
+    }
+    if !util::run(gh, &["auth", "status"], Some(repo), 30).map(|o| o.ok).unwrap_or(false) {
+        return Ok(not_ready("gh is not signed in to GitHub, so no pull request can be opened. Nothing was sent", "gh auth login"));
+    }
+
     let step = |program: &str, a: &[&str], cwd: &Path, secs: u64, what: &str| -> Result<Output> {
         let out = util::run(program, a, Some(cwd), secs)?;
         if out.ok { Ok(out) } else { Err(anyhow!("{what}: {}", last_line(&out))) }
@@ -237,7 +286,24 @@ fn apply_in(repo: &Path, args: &Value, gh: &str) -> Result<Value> {
     step("git", &["fetch", "origin", "main"], repo, 60, "GitHub could not be read")?;
     let exists = util::run("git", &["ls-remote", "--exit-code", "--heads", "origin", &branch], Some(repo), 30)?;
     if exists.ok {
-        return Err(anyhow!("This change was already sent as the branch {branch}. Look for its pull request."));
+        // Sent before: say where its pull request is, or that it has none yet and how to open one.
+        let listed = step(gh, &["pr", "list", "--head", &branch, "--state", "all", "--json", "url", "--jq", ".[0].url"], repo, 60, "gh")?;
+        let url = listed.stdout.lines().map(str::trim).find(|l| l.starts_with("https://")).map(String::from);
+        return match url {
+            Some(url) => {
+                let mut v = util::done(&format!("This change was already sent: {url}"), None);
+                v["url"] = json!(url);
+                v["branch"] = json!(branch);
+                Ok(v)
+            }
+            None => {
+                // A state with its fix: the exact command, kept whole (an error's text is cut short on screen).
+                let mut v = not_ready(&format!("The branch {branch} is on GitHub but has no pull request"), &format!("cd {} && {}", util::shell_quote(&repo.to_string_lossy()), line("gh", &pr)));
+                v["message"] = json!(format!("{branch} is on GitHub but has no pull request yet"));
+                v["branch"] = json!(branch);
+                Ok(v)
+            }
+        };
     }
     std::fs::create_dir_all(tree.parent().unwrap_or(&tree))?;
     step("git", &["worktree", "add", "-b", &branch, &tree_s, "origin/main"], repo, 60, "A temporary copy could not be made")?;
@@ -286,6 +352,11 @@ fn apply_in(repo: &Path, args: &Value, gh: &str) -> Result<Value> {
         }
         Err(e) => Err(anyhow!("The branch {branch} is on GitHub, but the pull request was not opened ({e}). Open it from that branch.")),
     }
+}
+
+/// An action that could not start because a tool is missing or signed out: a state with its fix, and nothing done.
+fn not_ready(reason: &str, fix: &str) -> Value {
+    json!({ "available": false, "ok": false, "reason": reason, "fix": fix, "message": format!("{reason}. {fix}") })
 }
 
 #[cfg(test)]
@@ -386,6 +457,19 @@ else if (cmd === 'plan' || cmd === 'apply') {
     }
 
     #[test]
+    fn counts_the_projects_that_have_each_component_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = overview_in(Some(repo(dir.path())));
+        assert_eq!(v["components"][0]["projects"], 0);
+        let projects = vec![json!({ "name": "shop", "project": "/p/shop", "components": ["waitlist"] }), json!({ "name": "blog", "project": null, "components": [] })];
+        let c = with_users(json!([{ "name": "waitlist" }, { "name": "billing" }]), &projects);
+        assert_eq!(c[0]["projects"], 1);
+        assert_eq!(c[0]["usedBy"][0]["project"], "/p/shop");
+        assert_eq!(c[1]["projects"], 0);
+        assert_eq!(c[1]["usedBy"], json!([]));
+    }
+
+    #[test]
     fn another_format_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
@@ -427,8 +511,10 @@ else if (cmd === 'plan' || cmd === 'apply') {
         live(dir.path(), || {
             let v = apply_in(&repo, &args, &gh).unwrap();
             assert_eq!(v["url"], "https://example.com/pull/1");
-            // The same change again is recognised.
-            assert!(apply_in(&repo, &args, &gh).unwrap_err().to_string().contains("already sent"));
+            // The same change again is recognised, and its pull request named.
+            let again = apply_in(&repo, &args, &gh).unwrap();
+            assert!(again["message"].as_str().unwrap().contains("already sent"), "{again}");
+            assert_eq!(again["url"], "https://example.com/pull/1");
         });
         let branch = branch_for("shop", &diff);
         let origin = dir.path().join("origin.git");
@@ -470,11 +556,48 @@ else if (cmd === 'plan' || cmd === 'apply') {
     fn says_where_the_branch_is_when_the_pull_request_fails() {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
-        let gh = fake_gh(dir.path(), "echo not signed in >&2; exit 1");
+        // Signed in, lists no pull request, and fails to create one.
+        let gh = fake_gh(dir.path(), r#"case "$1 $2" in "auth status"|"pr list") exit 0;; esac; echo could not create >&2; exit 1"#);
         let diff = format!("+waitlist {}", fs::read_to_string(repo.join(REGISTER)).unwrap().len());
+        let args = json!({ "name": "shop", "on": ["waitlist"], "diff": diff, "confirm": true });
         live(dir.path(), || {
-            let e = apply_in(&repo, &json!({ "name": "shop", "on": ["waitlist"], "diff": diff, "confirm": true }), &gh).unwrap_err().to_string();
-            assert!(e.contains("is on GitHub") && e.contains("not signed in"), "{e}");
+            let e = apply_in(&repo, &args, &gh).unwrap_err().to_string();
+            assert!(e.contains("is on GitHub") && e.contains("could not create"), "{e}");
+            // Sending it again says the branch has no pull request and how to open one, not "look for it".
+            let again = apply_in(&repo, &args, &gh).unwrap();
+            assert_eq!(again["ok"], false);
+            assert!(again["reason"].as_str().unwrap().contains("has no pull request"), "{again}");
+            assert!(again["fix"].as_str().unwrap().contains("gh pr create --base main"), "{again}");
         });
+    }
+
+    #[test]
+    fn checks_gh_before_pushing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let diff = format!("+waitlist {}", fs::read_to_string(repo.join(REGISTER)).unwrap().len());
+        let args = json!({ "name": "shop", "on": ["waitlist"], "diff": diff, "confirm": true });
+        let signed_out = fake_gh(dir.path(), "echo not logged in >&2; exit 1");
+        live(dir.path(), || {
+            let v = apply_in(&repo, &args, &signed_out).unwrap();
+            assert_eq!(v["available"], false);
+            assert_eq!(v["fix"], "gh auth login");
+            let v = apply_in(&repo, &args, &dir.path().join("no-gh").to_string_lossy()).unwrap();
+            assert_eq!(v["fix"], "brew install gh");
+        });
+        assert_eq!(git(&dir.path().join("origin.git"), &["branch", "--list"]), "* main", "nothing was pushed");
+    }
+
+    #[test]
+    fn a_name_not_in_the_register_is_a_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let cli = repo.join("component-control/src/cli.mjs");
+        let v = project_in(&repo, &cli, "nope").unwrap();
+        assert_eq!(v["available"], false);
+        assert_eq!(v["reason"], "nope is not in the register");
+        let shop = project_in(&repo, &cli, "shop").unwrap();
+        assert_eq!(shop["available"], true);
+        assert_eq!(shop["entry"]["name"], "shop");
     }
 }

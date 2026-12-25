@@ -75,6 +75,9 @@ fn installed() -> Vec<Runtime> {
     out
 }
 
+/// The fix for an engine with no known start command: advice to read, not a command to run.
+const START_ADVICE: &str = "Start your Docker engine, then come back.";
+
 impl Runtime {
     fn run(&self, args: &[&str], timeout: u64) -> Result<util::Output> {
         util::run(&self.program.to_string_lossy(), args, None, timeout)
@@ -86,7 +89,7 @@ impl Runtime {
             Engine::Podman => "Podman is installed, but its machine is not running.".to_string(),
             Engine::Docker => format!("{} is installed, but its engine is not running.", self.name),
         };
-        let fix = if self.start_command.is_empty() { "Start your Docker engine, then come back.".to_string() } else { self.start_command.to_string() };
+        let fix = if self.start_command.is_empty() { START_ADVICE.to_string() } else { self.start_command.to_string() };
         (reason, fix)
     }
 }
@@ -117,7 +120,47 @@ pub struct Container {
     pub running_for: String,
     pub networks: String,
     pub size: String,
+    /// The size as a number, so a table can sort on it. `size` stays the runtime's own words.
+    pub size_bytes: Option<u64>,
     pub engine: String,
+}
+
+/// "438MB", "1.2GB", "0B (virtual 150MB)", "12.3kB" as bytes. Docker's units are powers of ten.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let first = text.split_whitespace().next()?;
+    let digits: String = first.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let number: f64 = digits.parse().ok()?;
+    let unit = first[digits.len()..].trim().to_lowercase();
+    let factor: f64 = match unit.as_str() {
+        "b" | "" => 1.0,
+        "kb" | "k" => 1e3,
+        "mb" | "m" => 1e6,
+        "gb" | "g" => 1e9,
+        "tb" | "t" => 1e12,
+        "kib" => 1024.0,
+        "mib" => 1024.0 * 1024.0,
+        "gib" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((number * factor).round() as u64)
+}
+
+/// Images that listen on a port but do not serve web pages, so there is no address worth opening.
+/// Matched as whole words in the image name, the compose service and the container name.
+const NOT_WEB: [&str; 18] = [
+    "postgres", "postgresql", "pgvector", "timescaledb", "mysql", "mariadb", "redis", "valkey", "memcached", "mongo", "mongodb", "rabbitmq", "kafka", "zookeeper", "clickhouse",
+    "db", "database", "cache",
+];
+
+/// Whether a container's published port is a page worth opening in a browser.
+pub fn serves_pages(image: &str, service: Option<&str>, name: &str) -> bool {
+    // "ghcr.io/org/postgres:16" -> "postgres".
+    let repo = image.rsplit('/').next().unwrap_or(image).split(':').next().unwrap_or("");
+    let words = |text: &str| text.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    let mut all = words(repo);
+    all.extend(words(service.unwrap_or("")));
+    all.extend(words(name));
+    !all.iter().any(|w| NOT_WEB.contains(&w.as_str()))
 }
 
 fn text(v: Option<&Value>) -> String {
@@ -236,24 +279,31 @@ pub fn parse_docker_ps(text: &str, engine: &str, projects: &ProjectIndex) -> Vec
         let compose_dir = labels.get("com.docker.compose.project.working_dir").cloned();
         let project = compose_dir.as_deref().and_then(|d| projects.of(d));
         let running = state == "running";
+        let name = text_of(o, &["Names", "Name"]).split(',').next().unwrap_or("").trim_start_matches('/').to_string();
+        let image = text_of(o, &["Image"]);
+        let compose_service = labels.get("com.docker.compose.service").cloned();
+        // A database publishes a port too, but there is no page behind it.
+        let web = serves_pages(&image, compose_service.as_deref(), &name);
+        let size = text_of(o, &["Size"]);
         out.push(Container {
             short_id: id.chars().take(12).collect(),
-            name: text_of(o, &["Names", "Name"]).split(',').next().unwrap_or("").trim_start_matches('/').to_string(),
-            image: text_of(o, &["Image"]),
+            name,
+            image,
             running,
             exit_code: exit_code_of(&status),
-            url: if running { host_ports.first().map(|p| format!("http://localhost:{p}")) } else { None },
+            url: if running && web { host_ports.first().map(|p| format!("http://localhost:{p}")) } else { None },
             host_ports,
             ports,
             compose_project: labels.get("com.docker.compose.project").cloned(),
-            compose_service: labels.get("com.docker.compose.service").cloned(),
+            compose_service,
             compose_dir,
             project_name: project.as_ref().map(|(_, n)| n.clone()),
             project: project.map(|(p, _)| p),
             created: parse_created(&text_of(o, &["CreatedAt", "Created"])),
             running_for: text_of(o, &["RunningFor"]),
             networks: text_of(o, &["Networks"]),
-            size: text_of(o, &["Size"]),
+            size_bytes: parse_size(&size),
+            size,
             engine: engine.to_string(),
             state,
             status,
@@ -308,10 +358,35 @@ pub struct Image {
     pub repository: String,
     pub tag: String,
     pub size: String,
+    pub size_bytes: Option<u64>,
     pub created: Option<String>,
     pub created_since: String,
     /// How many containers above were made from it.
     pub used_by: usize,
+}
+
+/// Whether a container was made from an image: by "repo:tag" (a bare repo means "repo:latest", as
+/// docker reads it), or by an image id the container names. A "repo@sha256:" digest names no tag, so
+/// it matches no tag row. The page uses the same rule, so its count and its table agree.
+pub fn image_used_by(c: &Container, repository: &str, tag: &str, id: &str) -> bool {
+    if c.image.is_empty() {
+        return false;
+    }
+    if id.contains(&c.image) {
+        return true;
+    }
+    if c.image.contains('@') {
+        return false;
+    }
+    let last = c.image.rsplit('/').next().unwrap_or("");
+    let (repo, want) = match last.rfind(':') {
+        Some(i) => {
+            let cut = c.image.len() - last.len() + i;
+            (&c.image[..cut], &c.image[cut + 1..])
+        }
+        None => (c.image.as_str(), "latest"),
+    };
+    repo == repository && want == tag
 }
 
 /// Parses `docker images --format '{{json .}}'`.
@@ -326,12 +401,13 @@ pub fn parse_docker_images(text: &str, containers: &[Container]) -> Vec<Image> {
         if id.is_empty() {
             continue;
         }
-        let full = format!("{repository}:{tag}");
-        let used_by = containers.iter().filter(|c| c.image == full || c.image == repository || (!c.image.is_empty() && id.contains(&c.image))).count();
+        let used_by = containers.iter().filter(|c| image_used_by(c, &repository, &tag, &id)).count();
+        let size = text_of(o, &["Size"]);
         out.push(Image {
             repository,
             tag,
-            size: text_of(o, &["Size"]),
+            size_bytes: parse_size(&size),
+            size,
             created: parse_created(&text_of(o, &["CreatedAt"])),
             created_since: text_of(o, &["CreatedSince"]),
             used_by,
@@ -422,6 +498,7 @@ pub fn list(_args: &Value) -> Result<Value> {
         State::Missing { reason, fix, runtime, start_command } => Ok(json!({
             "available": false,
             "reason": reason,
+            "fixIsCommand": fix != START_ADVICE,
             "fix": fix,
             "runtime": runtime,
             "canStartRuntime": start_command.is_some(),
@@ -431,9 +508,14 @@ pub fn list(_args: &Value) -> Result<Value> {
             "counts": { "containers": 0, "running": 0, "images": 0, "composeProjects": 0 },
         })),
         State::Ready(rt, containers) => {
-            let images = match rt.engine {
-                Engine::Docker | Engine::Podman => rt.run(&["images", "--format", "{{json .}}"], 6).map(|o| parse_docker_images(&o.stdout, &containers)).unwrap_or_default(),
-                Engine::Apple => Vec::new(),
+            // The images list stays a list; when it could not be read, `imagesProblem` says why.
+            let (images, images_problem) = match rt.engine {
+                Engine::Docker | Engine::Podman => match rt.run(&["images", "--format", "{{json .}}"], 6) {
+                    Ok(o) if o.ok => (parse_docker_images(&o.stdout, &containers), None),
+                    Ok(o) => (Vec::new(), Some(format!("{} images did not answer: {}", rt.tool, first_line(&o.stderr)))),
+                    Err(e) => (Vec::new(), Some(format!("{} images could not be read: {e}", rt.tool))),
+                },
+                Engine::Apple => (Vec::new(), Some("Apple container does not list images here.".to_string())),
             };
             let compose = compose_projects(&containers);
             let running = containers.iter().filter(|c| c.running).count();
@@ -445,11 +527,18 @@ pub fn list(_args: &Value) -> Result<Value> {
                 "counts": { "containers": containers.len(), "running": running, "images": images.len(), "composeProjects": compose.len() },
                 "containers": containers,
                 "images": images,
+                "imagesProblem": images_problem,
                 "composeProjects": compose,
                 "source": format!("{} ps -a", rt.tool),
+                "sources": { "list": format!("{} ps -a", rt.tool), "images": format!("{} images", rt.tool), "compose": "the com.docker.compose labels on each container" },
             }))
         }
     }
+}
+
+/// The first non-empty line of a tool's complaint, clipped, for an empty state.
+fn first_line(text: &str) -> String {
+    clip(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no message"), 200)
 }
 
 /// An id or name is only accepted when it is plain and is in the list just read from the runtime.
@@ -628,29 +717,49 @@ pub fn merge_logs(stdout: &str, stderr: &str) -> Vec<String> {
     let stamped = lines.iter().all(|l| l.len() > 20 && l.as_bytes()[4] == b'-' && l.as_bytes()[10] == b'T');
     if stamped {
         lines.sort_by_key(|l| l.split(' ').next().unwrap_or("").to_string());
+        // Docker stamps in UTC. Shown and counted by day in local time, so a line at 19:00 here is not "tomorrow".
+        return lines.into_iter().map(|l| clip(&common::redact(&local_stamp(&chrono::Local, l)), 2000)).collect();
     }
     lines.into_iter().map(|l| clip(&common::redact(l), 2000)).collect()
 }
 
-fn read_logs(rt: &Runtime, id: &str, tail: usize) -> (Vec<String>, Vec<DayCount>) {
+/// A `docker logs --timestamps` line with its leading RFC 3339 stamp moved into `zone`.
+fn local_stamp<Tz: chrono::TimeZone>(zone: &Tz, line: &str) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let (stamp, rest) = line.split_once(' ').map_or((line, None), |(s, r)| (s, Some(r)));
+    match DateTime::parse_from_rfc3339(stamp) {
+        Ok(t) => {
+            let local = t.with_timezone(zone).to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+            rest.map_or(local.clone(), |r| format!("{local} {r}"))
+        }
+        Err(_) => line.to_string(),
+    }
+}
+
+/// The last `tail` log lines, how many lines each day wrote, and why nothing could be read when that is so.
+/// A runtime's own complaint on stderr is never passed off as a line the container wrote.
+fn read_logs(rt: &Runtime, id: &str, tail: usize) -> (Vec<String>, Vec<DayCount>, Option<String>) {
     // Always read the last 2000 lines so the by-day counts cover more than the lines shown.
     let out = match rt.engine {
         Engine::Docker | Engine::Podman => rt.run(&["logs", "--timestamps", "--tail", "2000", id], 8),
         Engine::Apple => rt.run(&["logs", "-n", "2000", id], 8),
     };
     match out {
-        Ok(o) => {
+        Ok(o) if o.ok => {
             let lines = merge_logs(&o.stdout, &o.stderr);
             let by_day = common::lines_by_day(&lines.join("\n"));
             let from = lines.len().saturating_sub(tail);
-            (lines[from..].to_vec(), by_day)
+            (lines[from..].to_vec(), by_day, None)
         }
-        Err(_) => (Vec::new(), Vec::new()),
+        Ok(o) => (Vec::new(), Vec::new(), Some(format!("{} logs did not answer: {}", rt.tool, first_line(&o.stderr)))),
+        Err(e) => (Vec::new(), Vec::new(), Some(format!("{} logs could not be read: {e}", rt.tool))),
     }
 }
 
 fn missing(reason: String, fix: String, runtime: Option<String>, can_start: bool) -> Value {
-    json!({ "available": false, "found": false, "reason": reason, "fix": fix, "runtime": runtime, "canStartRuntime": can_start })
+    json!({ "available": false, "found": false, "reason": reason, "fixIsCommand": fix != START_ADVICE, "fix": fix, "runtime": runtime, "canStartRuntime": can_start })
 }
 
 pub fn get(args: &Value) -> Result<Value> {
@@ -663,7 +772,7 @@ pub fn get(args: &Value) -> Result<Value> {
     let Some(c) = pick(&id, &containers) else {
         return Ok(json!({ "available": true, "found": false, "id": id, "reason": "That container is not in the runtime's list any more." }));
     };
-    let (inspect, (lines, by_day)) = rayon::join(
+    let (inspect, (lines, by_day, log_problem)) = rayon::join(
         || match rt.engine {
             Engine::Docker | Engine::Podman => rt.run(&["inspect", &c.id], 6).ok().and_then(|o| parse_inspect(&o.stdout, &projects)),
             Engine::Apple => None,
@@ -682,6 +791,7 @@ pub fn get(args: &Value) -> Result<Value> {
         "siblings": siblings,
         "logLines": lines,
         "logByDay": by_day,
+        "logProblem": log_problem,
         "sources": {
             "list": format!("{} ps -a", rt.tool),
             "inspect": format!("{} inspect {}", rt.tool, c.name),
@@ -701,8 +811,8 @@ pub fn logs(args: &Value) -> Result<Value> {
     let Some(c) = pick(&id, &containers) else {
         return Ok(json!({ "available": true, "found": false, "id": id, "lines": [], "byDay": [] }));
     };
-    let (lines, by_day) = read_logs(&rt, &c.id, tail);
-    Ok(json!({ "available": true, "found": true, "id": c.id, "name": c.name, "lines": lines, "byDay": by_day, "source": format!("{} logs --tail {tail} {}", rt.tool, c.name) }))
+    let (lines, by_day, log_problem) = read_logs(&rt, &c.id, tail);
+    Ok(json!({ "available": true, "found": true, "id": c.id, "name": c.name, "lines": lines, "byDay": by_day, "logProblem": log_problem, "source": format!("{} logs --tail {tail} {}", rt.tool, c.name) }))
 }
 
 fn change_preview(tool: &str, verb: Verb, c: &Container) -> Preview {
@@ -763,6 +873,13 @@ fn open_in(args: &Value, containers: &[Container]) -> Result<Value> {
     let Some(c) = pick(&id, containers) else {
         return Err(anyhow!("That container is not in the runtime's list any more."));
     };
+    // `url` is only the guess behind the row's Suggested cell: a database's port is no page. The guess goes by
+    // words in the names, so it misses a web UI such as mongo-express; any published port of a running container
+    // can therefore be opened from the ports table and the flowchart. The address is still built from the
+    // runtime's list, never from the page.
+    if !c.running {
+        return Err(anyhow!("{} is not running, so there is no page to open.", c.name));
+    }
     let port = match util::arg_opt::<u16>(args, "port") {
         Some(want) => *c.host_ports.iter().find(|p| **p == want).ok_or_else(|| anyhow!("{} does not publish port {want}.", c.name))?,
         None => *c.host_ports.first().ok_or_else(|| anyhow!("{} does not publish a port, so there is nothing to open.", c.name))?,
@@ -812,6 +929,7 @@ mod tests {
 {"Command":"\"node server.js\"","CreatedAt":"2026-12-20 10:11:13 +0100 CET","ID":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","Image":"speakr-app","Labels":"com.docker.compose.project=speakr,com.docker.compose.service=app,com.docker.compose.project.working_dir=/p/speakr","Names":"speakr-app-1","Networks":"speakr_default","Ports":"0.0.0.0:8899->3000/tcp, 9229/tcp","RunningFor":"4 days ago","Size":"0B","State":"exited","Status":"Exited (137) 2 hours ago"}
 not json
 {"ID":"0123456789abcdef","Image":"redis:7","Labels":"","Names":"scratch","Ports":"","State":"created","Status":"Created"}
+{"ID":"feedfacefeedface","Image":"nginx:1.27","Labels":"","Names":"site-web","Ports":"0.0.0.0:8080->80/tcp","State":"running","Status":"Up 3 minutes","Size":"1.2GB (virtual 190MB)"}
 "#;
 
     fn projects() -> ProjectIndex {
@@ -821,13 +939,17 @@ not json
     #[test]
     fn parses_docker_ps_lines() {
         let rows = parse_docker_ps(PS, "OrbStack", &projects());
-        assert_eq!(rows.len(), 3);
-        let db = &rows[0];
-        assert_eq!(db.name, "speakr-db-1");
+        assert_eq!(rows.len(), 4);
+        let db = rows.iter().find(|c| c.name == "speakr-db-1").unwrap();
         assert!(db.running);
         assert_eq!(db.short_id, "3f1c2d9a7b6e");
         assert_eq!(db.host_ports, vec![5432]);
-        assert_eq!(db.url.as_deref(), Some("http://localhost:5432"));
+        // A database publishes a port but has no page to open.
+        assert_eq!(db.url, None);
+        let web = rows.iter().find(|c| c.name == "site-web").unwrap();
+        assert_eq!(web.url.as_deref(), Some("http://localhost:8080"));
+        assert_eq!(web.size_bytes, Some(1_200_000_000));
+        assert_eq!(db.size_bytes, Some(0));
         assert_eq!(db.compose_project.as_deref(), Some("speakr"));
         assert_eq!(db.compose_service.as_deref(), Some("db"));
         assert_eq!(db.project.as_deref(), Some("/p/speakr"));
@@ -878,6 +1000,46 @@ not json
         assert_eq!(images[1].used_by, 1);
         assert_eq!(images[0].used_by, 0);
         assert_eq!(images[1].created.as_deref(), Some("2026-11-01T08:00:00+00:00"));
+        assert_eq!((images[1].size_bytes, images[0].size_bytes), (Some(438_000_000), Some(4_000_000)));
+    }
+
+    #[test]
+    fn advice_to_start_an_engine_is_not_offered_as_a_command() {
+        assert_eq!(missing("off".into(), START_ADVICE.into(), Some("Docker".into()), false)["fixIsCommand"], false);
+        assert_eq!(missing("none".into(), "brew install --cask orbstack".into(), None, false)["fixIsCommand"], true);
+    }
+
+    #[test]
+    fn a_bare_image_name_means_its_latest_tag_only() {
+        let made_from = |image: &str| Container { image: image.into(), ..Default::default() };
+        // `docker run postgres` is postgres:latest, not every postgres tag.
+        assert!(image_used_by(&made_from("postgres"), "postgres", "latest", "sha256:aaa"));
+        assert!(!image_used_by(&made_from("postgres"), "postgres", "15", "sha256:bbb"));
+        assert!(image_used_by(&made_from("postgres:15"), "postgres", "15", "sha256:bbb"));
+        // A registry port is not a tag.
+        assert!(image_used_by(&made_from("localhost:5000/app"), "localhost:5000/app", "latest", "sha256:ccc"));
+        assert!(image_used_by(&made_from("localhost:5000/app:2"), "localhost:5000/app", "2", "sha256:ccc"));
+        // A digest names no tag; an id still matches.
+        assert!(!image_used_by(&made_from("postgres@sha256:abc"), "postgres", "latest", "sha256:aaa"));
+        assert!(image_used_by(&made_from("aaa111"), "postgres", "15", "sha256:aaa111"));
+    }
+
+    #[test]
+    fn reads_sizes_and_tells_pages_from_databases() {
+        assert_eq!(parse_size("438MB"), Some(438_000_000));
+        assert_eq!(parse_size("12.3kB"), Some(12_300));
+        assert_eq!(parse_size("0B (virtual 150MB)"), Some(0));
+        assert_eq!(parse_size("2GiB"), Some(2_147_483_648));
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("N/A"), None);
+        assert!(serves_pages("nginx:1.27", Some("web"), "site-web"));
+        assert!(serves_pages("speakr-app", Some("app"), "speakr-app-1"));
+        assert!(!serves_pages("postgres:16", Some("db"), "speakr-db-1"));
+        assert!(!serves_pages("ghcr.io/org/pgvector:pg16", None, "vectors"));
+        assert!(!serves_pages("redis:7", None, "scratch"));
+        assert!(!serves_pages("custom-image", Some("cache"), "x"));
+        // "db" has to be a whole word: a dashboard is a page.
+        assert!(serves_pages("grafana/grafana", Some("dashboard"), "dbviz"));
     }
 
     #[test]
@@ -930,6 +1092,17 @@ not json
     }
 
     #[test]
+    fn log_stamps_move_to_local_time_so_days_are_local_days() {
+        // 02:00 UTC on the 25th is 19:00 on the 24th at UTC-7: counted and filtered on the 24th.
+        let zone = chrono::FixedOffset::west_opt(7 * 3600).unwrap();
+        let line = local_stamp(&zone, "2026-12-25T02:00:00.000000000Z GET /health");
+        assert_eq!(line, "2026-12-24T19:00:00-07:00 GET /health");
+        assert_eq!(common::lines_by_day(&line), vec![DayCount { day: "2026-12-24".into(), lines: 1 }]);
+        assert_eq!(local_stamp(&zone, "2026-12-25T02:00:00.5Z"), "2026-12-24T19:00:00.500-07:00");
+        assert_eq!(local_stamp(&zone, "not a stamp here"), "not a stamp here");
+    }
+
+    #[test]
     fn changes_preview_first_and_only_touch_listed_containers() {
         let rows = parse_docker_ps(PS, "OrbStack", &projects());
         let (v, run) = change_in(&json!({ "id": "speakr-db-1" }), Verb::Stop, "docker", Engine::Docker, &rows).unwrap().unwrap();
@@ -943,9 +1116,19 @@ not json
         assert!(change_in(&json!({ "id": "--all" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
         assert!(change_in(&json!({ "id": "speakr-db-1; rm -rf /" }), Verb::Stop, "docker", Engine::Docker, &rows).is_err());
         assert!(change_in(&json!({ "id": "speakr-db-1" }), Verb::Restart, "container", Engine::Apple, &rows).is_err());
-        let v = open_in(&json!({ "id": "speakr-db-1", "context": {} }), &rows).unwrap();
-        assert_eq!(v["preview"]["command"], "open http://localhost:5432");
+        let v = open_in(&json!({ "id": "site-web", "context": {} }), &rows).unwrap();
+        assert_eq!(v["preview"]["command"], "open http://localhost:8080");
+        // Not running, or publishing no port: nothing to open.
         assert!(open_in(&json!({ "id": "scratch" }), &rows).is_err());
-        assert!(open_in(&json!({ "id": "speakr-db-1", "port": 22 }), &rows).is_err());
+        assert!(open_in(&json!({ "id": "aa11bb22cc33" }), &rows).is_err());
+        // A database's port is no page in the Suggested cell (`url` is None), but the person may still open a
+        // published port by number: the words rule misses web UIs such as mongo-express or rabbitmq:management.
+        let db = rows.iter().find(|c| c.name == "speakr-db-1").unwrap();
+        assert_eq!(db.url, None);
+        let v = open_in(&json!({ "id": "speakr-db-1", "port": db.host_ports[0] }), &rows).unwrap();
+        assert_eq!(v["preview"]["command"], format!("open http://localhost:{}", db.host_ports[0]));
+        assert_eq!(v["preview"]["destructive"], false);
+        // Only a port the runtime reported for that container.
+        assert!(open_in(&json!({ "id": "site-web", "port": 22 }), &rows).is_err());
     }
 }

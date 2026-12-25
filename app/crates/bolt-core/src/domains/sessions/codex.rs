@@ -1,6 +1,6 @@
 //! Reads a Codex session (`~/.codex/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`).
 
-use super::model::{cap, clean_prompt, clip, Parsed, PromptAt, CODEX};
+use super::model::{cap, clean_prompt, clip, Parsed, PromptAt, Tail, CODEX};
 use serde_json::Value;
 
 fn text_parts(payload: &Value) -> Vec<&str> {
@@ -32,8 +32,10 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
     p.summary.id = fallback_id.to_string();
     p.summary.runtime = CODEX.to_string();
     let mut active_ms = 0f64;
+    let mut tail = Tail::default();
 
-    for raw in bytes.split(|b| *b == b'\n') {
+    for (n, raw) in bytes.split(|b| *b == b'\n').enumerate() {
+        p.at_line = n + 1;
         if raw.len() < 2 {
             continue;
         }
@@ -77,7 +79,7 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
             }
             "token_usage_record" => {
                 let hour = p.see(stamp);
-                let n = |k: &str| payload.pointer(&format!("/usage/{k}")).and_then(|v| v.as_u64()).unwrap_or(0);
+                let n = |k: &str| payload.get("usage").and_then(|u| u.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
                 let cached = n("cached_input_tokens");
                 let fresh = n("input_tokens").saturating_sub(cached);
                 p.summary.tokens_in += fresh;
@@ -99,9 +101,14 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
                         if !last.trim().is_empty() {
                             p.last_reply = cap(last, 6000);
                             p.last_reply_time = time.clone();
+                            tail.text(last);
                         }
+                        tail.tool_done();
                     }
-                    "turn_aborted" => p.summary.ended_turn = true,
+                    "turn_aborted" => {
+                        p.summary.ended_turn = true;
+                        tail.tool_done();
+                    }
                     _ => {}
                 }
             }
@@ -112,8 +119,9 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
                         "user" => {
                             for part in text_parts(payload) {
                                 let Some(prompt) = clean_prompt(part) else { continue };
+                                tail.prompt();
                                 p.say("You", &time, &prompt);
-                                p.prompts.push(PromptAt { time: time.clone(), text: cap(&prompt, 4000) });
+                                p.prompts.push(PromptAt { time: time.clone(), text: cap(&prompt, super::model::PROMPT_KEEP) });
                                 if let Some(b) = p.bucket(hour) {
                                     b.prompts += 1;
                                 }
@@ -123,6 +131,7 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
                             let text = text_parts(payload).join("\n");
                             if !text.trim().is_empty() {
                                 p.summary.replies += 1;
+                                tail.text(&text);
                                 p.say("Agent", &time, &text);
                                 p.last_reply = cap(&text, 6000);
                                 p.last_reply_time = time.clone();
@@ -130,9 +139,11 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
                         }
                         _ => {}
                     },
+                    "custom_tool_call_output" | "function_call_output" => tail.tool_done(),
                     "custom_tool_call" | "function_call" => {
                         let name = text_of("name");
                         let name = if name.is_empty() { "tool" } else { name };
+                        tail.tool_use(name);
                         p.tool(name, &time);
                         if let Some(b) = p.bucket(hour) {
                             b.tools += 1;
@@ -156,6 +167,9 @@ pub fn parse(fallback_id: &str, bytes: &[u8]) -> Parsed {
         }
     }
     p.summary.active_secs = (active_ms / 1000.0).round() as i64;
+    if p.summary.replies > 0 || p.summary.tool_calls > 0 {
+        p.summary.last_turn = tail.last_turn().to_string();
+    }
     p.finish();
     p
 }
@@ -197,6 +211,18 @@ mod tests {
         assert_eq!(p.files["/Users/me/projects/casework/src/notes.ts"].edits, 1);
         assert_eq!(p.files["/Users/me/projects/casework/src/autosave.ts"].writes, 1);
         assert!(p.last_reply.starts_with("Autosave is in."));
+        assert_eq!(s.last_turn, "question", "the last reply asks something");
+    }
+
+    #[test]
+    fn says_how_the_session_ends() {
+        let head: String = SAMPLE.lines().take(5).map(|l| format!("{l}\n")).collect();
+        let call = r#"{"timestamp":"2026-12-21T17:51:05.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c2","arguments":"{\"cmd\":\"rm -rf dist\"}"}}"#;
+        let output = r#"{"timestamp":"2026-12-21T17:51:06.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"ok"}}"#;
+        let done = r#"{"timestamp":"2026-12-21T17:52:02.000Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":1000,"last_agent_message":"Removed the build output."}}"#;
+        assert_eq!(parse("f", format!("{head}{call}\n").as_bytes()).summary.last_turn, "permission", "a command with no output yet waits for approval");
+        assert_eq!(parse("f", format!("{head}{call}\n{output}\n{done}\n").as_bytes()).summary.last_turn, "turn-ended");
+        assert_eq!(parse("f", head.as_bytes()).summary.last_turn, "", "nothing answered yet");
     }
 
     #[test]

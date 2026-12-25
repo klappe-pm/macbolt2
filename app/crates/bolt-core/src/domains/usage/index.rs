@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-pub const VERSION: u32 = 1;
+/// 2: each file entry records when it was read (`read_at`). An older saved index is read again in full.
+pub const VERSION: u32 = 2;
 
 /// One model request:
 /// (request key, unix seconds, model index, folder index, input, output, cache write, cache read).
@@ -32,6 +33,11 @@ pub struct FileEntry {
     pub models: Vec<String>,
     pub folders: Vec<String>,
     pub events: Vec<Event>,
+    /// When this file was last read: the index's `built_at` of that refresh, so the files behind the last
+    /// read are the ones whose `read_at` equals the index's `built_at`, whichever call did the reading. The
+    /// stamp is to the second, so two refreshes within one second count as one read.
+    #[serde(default)]
+    pub read_at: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -300,7 +306,7 @@ fn read_file(path: &Path, runtime: &str, size: u64, mtime: i64) -> Option<FileEn
         let (session, agent) = claude_session_of(path);
         (parse_claude(&text), session, agent)
     };
-    Some(FileEntry { size, mtime, runtime: runtime.to_string(), session, agent, models: parsed.models, folders: parsed.folders, events: parsed.events })
+    Some(FileEntry { size, mtime, runtime: runtime.to_string(), session, agent, models: parsed.models, folders: parsed.folders, events: parsed.events, read_at: String::new() })
 }
 
 fn transcripts(root: &Path) -> Vec<PathBuf> {
@@ -343,11 +349,13 @@ pub fn refresh(index: &mut Index, roots: &Roots) -> Refresh {
     index.files.retain(|k, _| present.contains(k));
     let removed = before - index.files.len();
     let count = parsed.len();
-    for (key, entry) in parsed {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for (key, mut entry) in parsed {
+        entry.read_at = now.clone();
         index.files.insert(key, entry);
     }
     if count > 0 || removed > 0 || index.built_at.is_empty() {
-        index.built_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        index.built_at = now;
     }
     index.version = VERSION;
     Refresh { parsed: count, removed, took_ms: started.elapsed().as_millis() }
@@ -492,9 +500,14 @@ mod tests {
         let entry = &index.files[&sub.to_string_lossy().to_string()];
         assert!(entry.agent);
         assert_eq!(entry.session, "s1");
+        // Each file remembers the refresh that read it, as the index's own time stamp.
+        assert!(!index.built_at.is_empty());
+        assert!(index.files.values().all(|f| f.read_at == index.built_at));
 
+        let built = index.built_at.clone();
         let again = refresh(&mut index, &roots);
         assert_eq!((again.parsed, again.removed), (0, 0));
+        assert_eq!(index.built_at, built, "a refresh that reads nothing leaves the time stamp alone");
 
         // A longer file is read again; a deleted one is forgotten.
         let more = [claude_line("r1", "model-a", "2026-03-01T12:00:00Z", "/w/app", [1, 2, 3, 4]), claude_line("r3", "model-a", "2026-03-01T12:02:00Z", "/w/app", [1, 1, 1, 1])].join("\n");
@@ -503,6 +516,7 @@ mod tests {
         let third = refresh(&mut index, &roots);
         assert_eq!((third.parsed, third.removed), (1, 1));
         assert_eq!(index.files[&main.to_string_lossy().to_string()].events.len(), 2);
+        assert_eq!(index.files[&main.to_string_lossy().to_string()].read_at, index.built_at);
 
         // The index survives a round trip through its file.
         let file = dir.path().join("cache/usage-index.json");

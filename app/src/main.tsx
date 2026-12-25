@@ -7,6 +7,7 @@ import { ActionProvider } from "@/lib/actions";
 import { applyTheme } from "@/lib/store";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
+import { ScreenBoundary } from "@/components/bolt/primitives";
 import "./index.css";
 
 applyTheme();
@@ -17,15 +18,18 @@ const queryClient = new QueryClient({
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <HashRouter>
-        <TooltipProvider delayDuration={300}>
-          <ActionProvider>
-            <App />
-          </ActionProvider>
-          <Toaster />
-        </TooltipProvider>
-      </HashRouter>
-    </QueryClientProvider>
+    {/* The last net: a fault outside any screen still leaves something to read and a way back. */}
+    <ScreenBoundary title="MacBolt hit a problem">
+      <QueryClientProvider client={queryClient}>
+        <HashRouter>
+          <TooltipProvider delayDuration={300}>
+            <ActionProvider>
+              <App />
+            </ActionProvider>
+            <Toaster />
+          </TooltipProvider>
+        </HashRouter>
+      </QueryClientProvider>
+    </ScreenBoundary>
   </React.StrictMode>,
 );

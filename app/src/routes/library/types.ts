@@ -8,6 +8,8 @@ export interface Command {
   command: string;
   danger: boolean;
   report: boolean;
+  /** Where `report` came from: a `report` key on the node, or decided from the command text. */
+  reportFrom: "file" | "text";
   asksFor: string[];
   blankProblem: string | null;
   runsIn: "context" | "home" | "project";
@@ -36,6 +38,24 @@ export interface CommandRun {
   project: string | null;
   projectName: string | null;
   text: string;
+  /** The Markdown file a report command's output was saved to: named only once the file is there. */
+  report: string | null;
+}
+
+/** One row of `commands.runs`: a run of any command, joined to its command by text. */
+export interface AnyRun extends CommandRun {
+  /** Null when the command is no longer in the library. */
+  id: string | null;
+  title: string | null;
+  category: string | null;
+  command: string;
+  danger: boolean;
+}
+
+export interface RunList {
+  available: boolean;
+  usageFile: string;
+  runs: AnyRun[];
 }
 
 export interface CommandDetail extends Command {
@@ -64,8 +84,12 @@ export interface CommandDraft {
 export interface RootRow {
   root: string;
   path: string;
+  /** The `~` form of the folder, as the projects list writes its paths: what `/projects?root=` is matched against. */
+  short: string;
   exists: boolean;
   projects: number;
+  /** The folder searched because none of the listed ones exists. It is not in the file, so it cannot be removed. */
+  fallback: boolean;
 }
 
 export interface AppRow {
@@ -98,6 +122,18 @@ export interface DocLink {
   target: string;
 }
 
+export interface SourceRow {
+  key: string;
+  what: string;
+  /** What settings.json sets; "" for automatic. */
+  value: string;
+  /** The folder used now, or null when nothing was found. */
+  inUse: string | null;
+  exists: boolean;
+  /** Whether the screens read this setting yet. False means `inUse` is the setting or its default, not what is used. */
+  inEffect: boolean;
+}
+
 export interface SettingsData {
   file: string;
   fileExists: boolean;
@@ -111,6 +147,8 @@ export interface SettingsData {
   sound: boolean;
   alphabetize: boolean;
   reportsFolder: string;
+  /** Dollars a month before Needs you says to look at spend; null when none is set. */
+  monthlyBudgetUsd: number | null;
   terminalApp: string;
   terminalInUse: string;
   editorApp: string;
@@ -118,8 +156,40 @@ export interface SettingsData {
   terminals: AppRow[];
   editors: AppRow[];
   other: { key: string; value: string }[];
-  data: { dir: string; files: DataFile[]; cachePath: string; cacheBytes: number; cacheFiles: number };
+  /** Folders MacBolt reads from: what is set, and what is used now. */
+  sources: SourceRow[];
+  data: { dir: string; files: DataFile[]; cachePath: string; cacheBytes: number; cacheFiles: number; cached: DataFile[] };
   mac: { appVersion: string; coreVersion: string; macos: string | null; home: string; dataDir: string };
-  tools: ToolRow[];
   docs: DocLink[];
+}
+
+/** `settings.tools`: the command-line tools MacBolt uses, read apart from the rest because each is asked its version. */
+export interface ToolList {
+  tools: ToolRow[];
+}
+
+/** `settings.update`: whether newer code exists where the app was built from. */
+export interface UpdateInfo {
+  known: boolean;
+  reason?: string;
+  fix?: string;
+  source?: string;
+  installedCommit?: string;
+  installedBranch?: string;
+  installedAt?: string;
+  head?: string;
+  branch?: string;
+  upstream?: string;
+  fetched?: boolean;
+  ahead?: number;
+  behind?: number;
+  localNewer?: number;
+  newest?: { hash: string; at: string; subject: string }[];
+  dirty?: boolean;
+  state?: "behind" | "built-from-older" | "current";
+  checkedAt?: string;
+  /** The copy the last install replaced, kept for a rollback. */
+  previous?: { version: string | null; keptAt: string | null; path: string } | null;
+  /** Set when the answer was kept from an earlier check, with when it was read. */
+  cachedAt?: string;
 }

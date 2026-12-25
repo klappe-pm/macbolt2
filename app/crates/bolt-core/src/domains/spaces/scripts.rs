@@ -20,10 +20,15 @@ pub struct Script {
     pub file: String,
     /// Likely starts a local server that keeps running.
     pub dev_server: bool,
+    /// What the script itself runs, when the file says: the package.json script text or the Procfile line.
+    /// Spaces use it to tell a step's own server from any other listener in the project. Not sent to the
+    /// page: a script line can carry a secret.
+    #[serde(skip)]
+    pub body: Option<String>,
 }
 
 fn script(name: &str, command: String, source: &str, file: &str, dev_server: bool) -> Script {
-    Script { id: format!("{source}:{name}"), name: name.to_string(), command, source: source.to_string(), file: file.to_string(), dev_server }
+    Script { id: format!("{source}:{name}"), name: name.to_string(), command, source: source.to_string(), file: file.to_string(), dev_server, body: None }
 }
 
 const DEV_NAMES: [&str; 8] = ["dev", "start", "serve", "server", "preview", "watch", "web", "storybook"];
@@ -61,7 +66,7 @@ pub fn package_scripts(json: &str, manager: &str) -> Vec<Script> {
                     .unwrap_or(false)
             })
         })
-        .map(|name| script(name, format!("{manager} run {}", shell_quote(name)), manager, "package.json", looks_like_dev_server(name)))
+        .map(|name| Script { body: scripts[name.as_str()].as_str().map(str::to_string), ..script(name, format!("{manager} run {}", shell_quote(name)), manager, "package.json", looks_like_dev_server(name)) })
         .collect()
 }
 
@@ -163,7 +168,7 @@ pub fn discover(dir: &Path) -> Vec<Script> {
     }
     if files.contains("Procfile") {
         if let Some(text) = read_small(&dir.join("Procfile")) {
-            out.extend(procfile_entries(&text).into_iter().map(|(n, c)| script(&n, c, "procfile", "Procfile", n == "web")));
+            out.extend(procfile_entries(&text).into_iter().map(|(n, c)| Script { body: Some(c.clone()), ..script(&n, c, "procfile", "Procfile", n == "web") }));
         }
     }
     if let Some(compose) = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"].iter().find(|n| files.contains(**n)) {
@@ -212,6 +217,7 @@ mod tests {
         let dev = found.iter().find(|s| s.name == "dev").unwrap();
         assert_eq!(dev.id, "pnpm:dev");
         assert_eq!(dev.command, "pnpm run dev");
+        assert_eq!(dev.body.as_deref(), Some("vite"));
         assert!(dev.dev_server);
         assert!(package_scripts("not json", "npm").is_empty());
     }

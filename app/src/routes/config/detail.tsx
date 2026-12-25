@@ -1,10 +1,12 @@
-import { useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { keepPreviousData } from "@tanstack/react-query";
 import { CodeEditor, DataTable, DiffView, Empty, FieldTable, Flow, Go, Mono, Page, Tag, useCall, fmt, type ActionDef, type Column, type FlowNode } from "@/components/bolt";
 import { AgentFileCompare } from "./agent-files";
 import { HistorySection, SourceEditor } from "./editor";
+import { DeploymentTag, HookWrites } from "./hooks";
 import { DeliverySwitch } from "./matrix";
-import { Gate, PathLink, Section, StateTag, rowTone, show, stateTone, stateWord, suggestedAction, varied } from "./shared";
-import type { AgentFileDetail, Delivery, Detail, Option, Scope } from "./types";
+import { FileRef, Gate, PathLink, ScopeName, Section, StateTag, hasFileRecord, openFile, rowTone, show, stateTone, stateWord, suggestedAction, varied } from "./shared";
+import type { AgentFileDetail, Delivery, Detail, Hook, Option, Scope } from "./types";
 
 const TAB_OF: Record<string, { to: string; label: string }> = {
   skills: { to: "/config", label: "Skills" },
@@ -32,29 +34,54 @@ function deliveryFlow(d: Detail): FlowNode[] {
   const count = (s: string) => d.deliveries.filter((x) => x.state === s).length;
   const bad = count("drifted") + count("missing");
   return [
-    { id: "source", label: "Source file", detail: d.sourceRel ?? "Not in source", tone: d.sourceRel ? "none" : "act" },
+    { id: "source", label: "Source file", detail: d.sourceRel ?? "Not in source", tone: d.sourceRel ? "none" : "warn" },
     { id: "matrix", label: "Delivery switches", detail: `on in ${on.length} of ${d.deliveries.length} scopes` },
     { id: "sync", label: "Sync", detail: bad ? `${bad} ${bad === 1 ? "delivery" : "deliveries"} waiting` : "nothing waiting", tone: bad ? "warn" : "none" },
     { id: "loaded", label: "Loaded copies", detail: `${count("in sync")} in sync, ${count("drifted")} drifted, ${count("missing")} missing`, tone: stateTone(d.state) },
   ];
 }
 
+/**
+ * A field's source: a source file with a record links to it; one without (a docs page) and a path on this
+ * Mac open in the editor. The core sends no source for a fact with no file behind it.
+ */
+function fieldSource(source: string) {
+  if (!source) return undefined;
+  if (source.startsWith("~") || source.startsWith("/")) return <FileRef path={source} />;
+  return <FileRef rel={source} />;
+}
+
+/** The command an item's record is read with. */
+const ITEM_CMD = "config.get";
+
+/** A source file's Size and Changed, in the page's words: bytes as a size, the time as a local date. */
+export function fileValue(field: string, value: unknown): string {
+  if (field === "Size") return typeof value === "number" ? fmt.bytes(value) : "File is missing";
+  if (field === "Changed") return typeof value === "string" && value ? `${fmt.dateTime(value)} (${fmt.ago(value)})` : "File is missing";
+  return show(value);
+}
+
 function OptionDetail({ kind, id }: { kind: string; id: string }) {
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const scope = params.get("scope");
-  const q = useCall<Detail>("config.get", scope ? { kind, id, scope } : { kind, id });
+  // Picking a scope changes the arguments; the last answer stays on screen so the editor and its draft are kept.
+  // Another record remounts this screen (see ItemScreen), so the kept answer is always this record's.
+  const q = useCall<Detail>("config.get", scope ? { kind, id, scope } : { kind, id }, { placeholderData: keepPreviousData });
   const d = q.data;
   const actions: ActionDef[] = [];
   const suggested = suggestedAction(d?.suggested);
   if (suggested && suggested.to !== `/config/item/${kind}/${fmt.enc(id)}`) actions.push(suggested);
   if (suggested?.to !== "/config/sync") actions.push({ label: "Preview sync", kind: "nav", to: "/config/sync" });
+  const flowTarget: Record<string, string> = { source: "#source", matrix: "#deliveries", sync: "/config/sync", loaded: "#compare" };
   return (
     <Page title={d?.name ?? id} sub={d?.description || undefined} crumbs={crumbs(kind)} actions={actions}>
       <Gate q={q}>
         {(data) => {
           const asOption = data as unknown as Option;
+          const firstDrift = data.deliveries.find((x) => x.driftId)?.driftId;
           const deliveryColumns: Column<Delivery>[] = [
-            { key: "name", header: "Scope", value: (r) => r.name },
+            { key: "name", header: "Scope", value: (r) => r.name, cell: (r) => <ScopeName name={r.name} project={r.project} /> },
             {
               key: "suggested",
               header: "Suggested",
@@ -69,28 +96,58 @@ function OptionDetail({ kind, id }: { kind: string; id: string }) {
             },
             { key: "state", header: "State", value: (r) => stateWord(r.state), cell: (r) => <StateTag state={r.state} /> },
             { key: "differs", header: "Differs", value: (r) => r.differs },
-            { key: "loaded", header: "Loaded from", value: (r) => r.loaded ?? "", mono: true },
+            // A missing or off delivery names where the copy would be; there is nothing to open yet.
+            { key: "loaded", header: "Loaded from", value: (r) => r.loaded ?? "", cell: (r) => (r.loaded ? r.state === "missing" || r.state === "off" ? <Mono>{r.loaded}</Mono> : <FileRef path={r.loaded} /> : null) },
             { key: "status", header: "Status", value: (r) => r.status ?? "" },
             { key: "detail", header: "Note", value: (r) => r.locked ?? r.detail },
           ];
           return (
             <>
               <Section title={data.label} note={<StateTag state={data.state} />}>
+                <div id="source" />
                 <FieldTable
                   rows={data.fields.map((f) => ({
                     field: f.field,
-                    value: f.field === "State" ? <StateTag state={String(f.value)} /> : f.value === "true" ? "Yes" : f.value === "false" ? "No" : show(f.value),
-                    source: f.source ? <PathLink rel={f.source.includes("~") ? null : f.source}>{f.source}</PathLink> : undefined,
+                    // The Deployment tag takes its tone from the state's id, the same table the hooks list uses, so one state has one colour.
+                    value: f.field === "State" ? <StateTag state={String(f.value)} /> : f.field === "Deployment" && data.deployment ? <DeploymentTag hook={{ deployment: data.deployment, deploymentLabel: typeof f.value === "string" ? f.value : (data.deploymentLabel ?? data.deployment) }} /> : kind === "file" ? fileValue(f.field, f.value) : show(f.value),
+                    // A field the core names no file for was worked out by the command itself.
+                    source: (f.source ? fieldSource(f.source) : undefined) ?? ITEM_CMD,
                   }))}
                 />
               </Section>
+              {kind === "hooks" && Array.isArray((data as unknown as Hook).writes) ? <HookWrites hook={data as unknown as Hook} /> : null}
+              {kind === "models" && data.usedByAgents ? (
+                <Section title={`Used by ${data.usedByAgents.length} ${data.usedByAgents.length === 1 ? "agent" : "agents"}`} note="agent definitions whose frontmatter names this model">
+                  <DataTable id="config.item.usedBy"
+                    rows={data.usedByAgents}
+                    columns={[
+                      { key: "name", header: "Agent", value: (a) => a.name, cell: (a) => <Go to={`/config/item/agents/${fmt.enc(a.name)}`}>{a.name}</Go> },
+                      { key: "rel", header: "Source", value: (a) => a.rel, cell: (a) => <FileRef rel={a.rel} /> },
+                    ]}
+                    rowKey={(a) => a.name}
+                    rowTo={(a) => `/config/item/agents/${fmt.enc(a.name)}`}
+                    searchable={false}
+                    empty={{ title: "No agent names this model", body: "An agent picks it by putting the model id or family in the model line of its frontmatter." }}
+                  />
+                </Section>
+              ) : null}
               {data.deliveries.length ? (
                 <>
                   <Section title="How it reaches a session" note="edit, preview sync, run sync">
-                    <Flow nodes={deliveryFlow(data)} edges={[{ from: "source", to: "matrix" }, { from: "matrix", to: "sync" }, { from: "sync", to: "loaded" }]} height={110} />
+                    <Flow
+                      nodes={deliveryFlow(data)}
+                      edges={[{ from: "source", to: "matrix" }, { from: "matrix", to: "sync" }, { from: "sync", to: "loaded" }]}
+                      height={110}
+                      onPick={(n) => {
+                        const to = flowTarget[n];
+                        if (to?.startsWith("#")) document.getElementById(to.slice(1))?.scrollIntoView({ block: "start", behavior: "smooth" });
+                        else if (to) void navigate(to);
+                      }}
+                    />
                   </Section>
                   <Section title={`Where it is delivered: ${data.deliveries.filter((x) => x.on).length} of ${data.deliveries.length}`} note="click a scope to compare its loaded copy">
-                    <DataTable
+                    <div id="deliveries" />
+                    <DataTable id="config.item.deliveries"
                       rows={[...data.deliveries].sort((a, b) => Number(b.on) - Number(a.on))}
                       columns={varied(data.deliveries, deliveryColumns, ["status", "detail", "differs"])}
                       rowKey={(r) => r.scope}
@@ -101,6 +158,7 @@ function OptionDetail({ kind, id }: { kind: string; id: string }) {
                   </Section>
                 </>
               ) : null}
+              <div id="compare" />
               {data.diff ? (
                 <Section title="Loaded and source" note={data.diff.same ? <Tag tone="go">Same</Tag> : <Tag tone="warn">Differs</Tag>}>
                   {data.diff.note ? <p className="border-b border-hair px-4 py-1 text-xs text-mute">{data.diff.note}</p> : null}
@@ -108,11 +166,19 @@ function OptionDetail({ kind, id }: { kind: string; id: string }) {
                 </Section>
               ) : data.deliveries.length ? (
                 <Section title="Loaded and source">
-                  <Empty
-                    title="No loaded text to compare"
-                    body={data.managed ? "No scope on this Mac holds a copy as a file. Runtimes register servers, plugins and runtimes by name, and a missing copy arrives with the next sync." : "It is not in the source. Open it in Drift to adopt it."}
-                    action={{ label: "Preview sync", kind: "nav", to: "/config/sync" }}
-                  />
+                  {data.managed ? (
+                    <Empty
+                      title="No loaded text to compare"
+                      body="No scope on this Mac holds a copy as a file. Runtimes register servers, plugins and runtimes by name, and a missing copy arrives with the next sync."
+                      action={{ label: "Preview sync", kind: "nav", to: "/config/sync" }}
+                    />
+                  ) : (
+                    <Empty
+                      title="No loaded text to compare"
+                      body={firstDrift ? (kind === "hooks" ? "It is not in the source. Drift shows where it is registered; a hook is added to the source by hand." : "It is not in the source. Open it in Drift to adopt it.") : "It is not in the source, and nothing in Drift lists it yet."}
+                      action={firstDrift ? { label: "Open in Drift", kind: "nav", to: `/drift/${fmt.enc(firstDrift)}`, tone: "primary" } : undefined}
+                    />
+                  )}
                 </Section>
               ) : null}
               {data.snippet ? (
@@ -128,27 +194,34 @@ function OptionDetail({ kind, id }: { kind: string; id: string }) {
                 />
               ) : null}
               {data.files.length ? (
-                <Section title={`Files in this ${data.label.toLowerCase()}: ${data.files.length}`}>
-                  <DataTable
+                <Section title={`Files in this ${data.label.toLowerCase()}: ${data.files.length}`} note="a text file opens its record; an image or binary has none">
+                  <DataTable id="config.item.files"
                     rows={data.files}
                     columns={[
-                      { key: "path", header: "File", value: (f) => f.path, cell: (f) => <Mono>{f.path}</Mono> },
+                      { key: "path", header: "File", value: (f) => f.path, cell: (f) => (hasFileRecord(f.rel) ? <PathLink rel={f.rel}><Mono>{f.path}</Mono></PathLink> : <Mono>{f.path}</Mono>) },
                       { key: "state", header: "State", value: (f) => stateWord(f.state), cell: (f) => <StateTag state={f.state} /> },
                       { key: "size", header: "Size", value: (f) => f.size, cell: (f) => fmt.bytes(f.size), align: "right" },
                     ]}
                     rowKey={(f) => f.path}
-                    rowTo={(f) => (f.rel ? `/config/item/file/${fmt.enc(f.rel)}` : undefined)}
+                    rowTo={(f) => (hasFileRecord(f.rel) ? `/config/item/file/${fmt.enc(f.rel!)}` : undefined)}
                     tone={(f) => rowTone(f.state)}
                   />
                 </Section>
               ) : null}
-              <HistorySection history={data.history} of={data.sourceRel ?? data.name} to={data.sourceRel ? `/config/item/file/${fmt.enc(data.sourceRel)}` : undefined} />
+              <HistorySection history={data.history} of={data.sourceRel ?? data.name} />
             </>
           );
         }}
       </Gate>
     </Page>
   );
+}
+
+const AGENT_FILE_CMD = "config.agentFile.get";
+
+/** The loaded file itself when it is on this Mac (it opens), else the command that looked for it. */
+function onDisk(f: AgentFileDetail): string {
+  return f.modified ? f.path : AGENT_FILE_CMD;
 }
 
 function AgentFileScreen({ path }: { path: string }) {
@@ -167,18 +240,22 @@ function AgentFileScreen({ path }: { path: string }) {
             <Section title="Agent file" note={<StateTag state={data.state} />}>
               <FieldTable
                 rows={[
-                  { field: "State", value: <StateTag state={data.state} />, source: data.detail || undefined },
-                  { field: "Scope", value: data.scopeName, source: data.project ?? "~" },
-                  { field: "Read by", value: data.readBy },
-                  { field: "Loaded from", value: <Mono>{data.path}</Mono>, source: data.modified ? `changed ${fmt.ago(data.modified)}` : "not on this Mac" },
-                  { field: "Source", value: data.source ? <PathLink rel={data.sourceRel}>{data.source}</PathLink> : "Kept by the project", source: data.sourceRel ?? undefined },
-                  { field: "Size", value: data.size == null ? "Not loaded" : `${fmt.bytes(data.size)}, ${data.lines ?? 0} lines` },
-                  { field: "Saves go to", value: data.edit.target === "source" ? "Its source" : "The file itself", source: data.edit.path ?? undefined },
+                  // The state and why compare the loaded file with its source; the size, lines and time are the loaded file's own.
+                  { field: "State", value: <StateTag state={data.state} />, source: data.source ?? AGENT_FILE_CMD },
+                  ...(data.detail ? [{ field: "Why", value: data.detail, source: data.source ?? AGENT_FILE_CMD }] : []),
+                  { field: "Scope", value: <ScopeName name={data.scopeName} project={data.project} />, source: AGENT_FILE_CMD },
+                  { field: "Read by", value: data.readBy, source: `${AGENT_FILE_CMD}, by its file name` },
+                  { field: "Loaded from", value: <Mono>{data.path}</Mono>, action: data.modified ? openFile(data.path) : undefined, source: AGENT_FILE_CMD },
+                  { field: "Changed", value: data.modified ? fmt.ago(data.modified) : "Not on this Mac", source: onDisk(data) },
+                  { field: "Source", value: data.source ? <PathLink rel={data.sourceRel}>{data.source}</PathLink> : "Kept by the project", source: AGENT_FILE_CMD },
+                  { field: "Size", value: data.size == null ? "Not loaded" : fmt.bytes(data.size), source: onDisk(data) },
+                  { field: "Lines", value: data.lines == null ? "Not loaded" : String(data.lines), source: onDisk(data) },
+                  { field: "Saves go to", value: data.edit.target === "source" ? "Its source" : "The file itself", source: data.edit.path ? <FileRef rel={data.edit.target === "source" ? data.sourceRel : null} path={data.edit.path} /> : AGENT_FILE_CMD },
                 ]}
               />
             </Section>
             <AgentFileCompare path={path} />
-            <HistorySection history={data.history} of={data.historyOf === "source" ? (data.sourceRel ?? data.name) : data.path} to={data.sourceRel ? `/config/item/file/${fmt.enc(data.sourceRel)}` : undefined} />
+            <HistorySection history={data.history} of={data.historyOf === "source" ? (data.sourceRel ?? data.name) : data.path} />
           </>
         )}
       </Gate>
@@ -191,5 +268,7 @@ export function ItemScreen() {
   const p = useParams();
   const kind = p.kind ?? "";
   const id = fmt.dec(p.id);
-  return kind === "agentfile" ? <AgentFileScreen path={id} /> : <OptionDetail kind={kind} id={id} />;
+  // Keyed by the record, so moving to another record starts fresh: no earlier record under the new address,
+  // and no draft or etag carried into the new record's editor.
+  return kind === "agentfile" ? <AgentFileScreen key={id} path={id} /> : <OptionDetail key={`${kind}/${id}`} kind={kind} id={id} />;
 }

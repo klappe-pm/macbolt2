@@ -3,7 +3,7 @@
 
 use super::files::{self, Ctx};
 use crate::util::{self, Preview};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -61,6 +61,8 @@ impl Engine {
 pub fn engine_missing() -> Value {
     json!({
         "available": false,
+        "ok": false,
+        "message": "Nothing ran: the stratarc engine is not installed on this Mac.",
         "reason": "The stratarc engine that renders the source into each runtime is not installed.",
         "fix": "pipx install stratarc, or clone it to ~/projects/active/stratarc and install Python 3.11 or newer.",
     })
@@ -96,11 +98,33 @@ pub fn safe_output(raw: &str) -> String {
     }
 }
 
-fn fingerprint(raw: &str) -> String {
+/// A hash of what the engine plans, independent of the order it printed things in: the engine prints its
+/// notes (collisions among them) in a different order on each run. Each planned step keeps its target's
+/// header, so moving a step from one target to another still changes the hash.
+pub fn fingerprint(raw: &str) -> String {
+    let mut header = "";
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|l| {
+            if BLOCK.is_match(l) {
+                header = l;
+                l.to_string()
+            } else if l.starts_with(char::is_whitespace) && !l.trim().is_empty() {
+                format!("{header}\u{1f}{l}")
+            } else {
+                header = "";
+                l.to_string()
+            }
+        })
+        .collect();
+    lines.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    raw.hash(&mut h);
+    lines.hash(&mut h);
     format!("{:016x}", h.finish())
 }
+
+/// How many collision lines a preview sends. The count says how many there are in all.
+const COLLISION_LINES: usize = 200;
 
 /// What a sync would change, read from `stratarc diff` output.
 pub fn parse_diff(raw: &str) -> Value {
@@ -154,12 +178,19 @@ pub fn parse_diff(raw: &str) -> Value {
     }
     flush(current.take(), &mut targets);
     let collisions: Vec<&str> = raw.lines().filter(|l| l.to_lowercase().contains("collision")).collect();
+    // Sorted, so the list and the first one named in the refusal are the same on every run.
+    let mut shown: Vec<String> = collisions.iter().filter(|l| safe_line(l)).map(|l| l.trim().to_string()).collect();
+    shown.sort();
+    shown.dedup();
+    let truncated = shown.len() > COLLISION_LINES || shown.len() < collisions.len();
+    shown.truncate(COLLISION_LINES);
     json!({
         "targets": targets,
         "changes": targets.iter().map(|t| t["changes"].as_u64().unwrap_or(0)).sum::<u64>(),
         "notes": notes.iter().filter(|n| !n.to_lowercase().contains("collision")).collect::<Vec<_>>(),
         "collisions": collisions.len(),
-        "collisionLines": collisions.iter().take(200).filter(|l| safe_line(l)).map(|l| l.trim().to_string()).collect::<Vec<_>>(),
+        "collisionLines": shown,
+        "collisionLinesTruncated": truncated,
         "omittedActions": omitted,
         "fingerprint": fingerprint(raw),
     })
@@ -221,12 +252,48 @@ fn lock_reason(ctx: &Ctx, refused: usize) -> String {
     )
 }
 
+/// Where the last full preview's verdict is kept, so Drift can say a full sync is refused without a minute
+/// of `stratarc diff` first.
+fn verdict_file() -> PathBuf {
+    util::data_dir().join("cache/config-sync-verdict.json")
+}
+
+/// Keeps what the last full preview decided: why a sync is refused, or that it is not.
+pub fn remember_verdict(blocked_reason: Option<&str>) {
+    let record = json!({ "blockedReason": blocked_reason, "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true) });
+    let _ = util::write_private(&verdict_file(), record.to_string().as_bytes());
+}
+
+/// Why the last full preview refused a sync, when it did.
+pub fn remembered_refusal() -> Option<String> {
+    let v: Value = util::read_json(&verdict_file()).ok()?;
+    let why = v.get("blockedReason")?.as_str()?;
+    let when = v
+        .get("at")
+        .and_then(|a| a.as_str())
+        .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
+        .map(|t| format!(" ({})", t.with_timezone(&chrono::Local).format("%-d %b, %H:%M")))
+        .unwrap_or_default();
+    Some(format!("The last sync preview{when} refused a full sync: {why} Preview the sync again once that is settled."))
+}
+
+/// Why a full sync would be refused now, as far as can be told without running the engine: the source's
+/// write lock is held, or the last preview refused it.
+pub fn refusal(ctx: &Ctx) -> Option<String> {
+    let lock = ctx.rel(LOCK);
+    if lock.exists() {
+        return Some(format!("The source is locked for writing ({}), so a sync would be refused. If nothing is saving to the source, remove that empty folder, then preview the sync.", ctx.show(&lock)));
+    }
+    remembered_refusal()
+}
+
 /// `config.syncPreview {}`: read-only. Runs `stratarc diff`.
 pub fn preview(ctx: &Ctx) -> Result<Value> {
     let Some(engine) = Engine::find(ctx) else { return Ok(engine_missing()) };
     let started = std::time::Instant::now();
     let (mut parsed, _) = diff(ctx, &engine)?;
     let reason = blocked(&parsed);
+    remember_verdict(reason.as_deref());
     let o = parsed.as_object_mut().unwrap();
     o.insert("available".into(), json!(true));
     o.insert("command".into(), json!(engine.line(ctx, &["diff"])));
@@ -280,12 +347,14 @@ pub fn run(ctx: &Ctx, args: &Value) -> Result<Value> {
         return Ok(v);
     }
     let (parsed, _) = diff(ctx, &engine)?;
+    let verdict = blocked(&parsed);
+    remember_verdict(verdict.as_deref());
     if let Some(expected) = util::arg_opt::<String>(args, "fingerprint") {
         if parsed["fingerprint"].as_str() != Some(expected.as_str()) {
             bail!("What a sync would change is different from the preview you looked at. Preview again, then run it.");
         }
     }
-    if let Some(why) = blocked(&parsed) {
+    if let Some(why) = verdict {
         bail!("{why}");
     }
     let out = engine.run(ctx, &["sync", "--verify"], 300)?;
@@ -306,6 +375,28 @@ pub fn run(ctx: &Ctx, args: &Value) -> Result<Value> {
     }))
 }
 
+/// Standard output and standard error together: the engine prints its collision notes and refusals on the second.
+fn engine_text(out: &util::Output) -> String {
+    format!("{}{}", out.stdout, if out.stderr.trim().is_empty() { String::new() } else { format!("\n{}", out.stderr) })
+}
+
+/// What `projects --only <project> --check` plans, or why delivering it must not go ahead: the same refusals
+/// as Run sync. `lock` words the refusal for a held write lock.
+pub fn project_check(project: &str, raw: &str, code: i32, lock: impl Fn(usize) -> String) -> Result<Value> {
+    let (kept, refused) = without_lock_refusals(raw);
+    if refused > 0 {
+        bail!("Nothing was written for {project}. {}", lock(refused));
+    }
+    if ![0, 1, 6].contains(&code) || ERRORS.is_match(&kept) {
+        bail!("The preview for {project} failed, so nothing was written.\n{}", safe_output(&kept).chars().take(1200).collect::<String>());
+    }
+    let parsed = parse_diff(&kept);
+    if let Some(why) = blocked(&parsed) {
+        bail!("Nothing was written for {project}. {why}");
+    }
+    Ok(parsed)
+}
+
 /// `config.syncProject {project}`: delivers one project's configuration into its checkout.
 pub fn run_project(ctx: &Ctx, args: &Value) -> Result<Value> {
     let project: String = util::arg(args, "project")?;
@@ -313,19 +404,34 @@ pub fn run_project(ctx: &Ctx, args: &Value) -> Result<Value> {
         bail!("{project} has no managed configuration in projects/roots, so there is nothing to sync.");
     }
     let Some(engine) = Engine::find(ctx) else { return Ok(engine_missing()) };
+    // The engine's own check, read the way the full preview is read, so this path refuses what Run sync
+    // refuses (a held lock, collisions, steps whose values cannot be shown) and the preview lists the steps.
+    let checked = || -> Result<Value> {
+        let check = engine.run(ctx, &["projects", "--only", &project, "--check"], 120)?;
+        project_check(&project, &engine_text(&check), check.code, |n| lock_reason(ctx, n))
+    };
+    let plan = checked()?;
+    let changes = plan["changes"].as_u64().unwrap_or(0);
+    let mut steps: Vec<String> = plan["targets"].as_array().into_iter().flatten().flat_map(|t| t["lines"].as_array().cloned().unwrap_or_default()).filter_map(|l| l.as_str().map(|s| format!("# {s}"))).collect();
+    if changes as usize > 40 {
+        steps.truncate(40);
+        steps.push(format!("# and {} more", changes as usize - 40));
+    }
     let preview = Preview {
-        effect: format!("Delivers {project}'s configuration into its checkout, overwriting the generated files there. Runtimes and other projects are not touched."),
-        command: engine.line(ctx, &["projects", "--only", &project]),
+        effect: if changes == 0 {
+            format!("{project}'s checkout already matches its managed configuration, so nothing would be written. Runtimes and other projects are not touched.")
+        } else {
+            format!("Delivers {project}'s configuration into its checkout: {changes} {} ({}), overwriting the generated files there. Runtimes and other projects are not touched.", if changes == 1 { "change" } else { "changes" }, plan["targets"].as_array().into_iter().flatten().filter_map(|t| t["summary"].as_str()).collect::<Vec<_>>().join("; "))
+        },
+        command: if steps.is_empty() { engine.line(ctx, &["projects", "--only", &project]) } else { format!("{}\n\n# would:\n{}", engine.line(ctx, &["projects", "--only", &project]), steps.join("\n")) },
         cwd: Some(ctx.show(&ctx.root)),
         destructive: true,
     };
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
     }
-    let check = engine.run(ctx, &["projects", "--only", &project, "--check"], 120)?;
-    if ![0, 1, 6].contains(&check.code) || ERRORS.is_match(&check.stdout) {
-        return Err(anyhow!("The preview for {project} failed, so nothing was written.\n{}", safe_output(&check.stdout)));
-    }
+    // Checked again: the tree may have changed while the person read the preview.
+    checked()?;
     let delivered = engine.run(ctx, &["projects", "--only", &project], 120)?;
     if !delivered.ok || ERRORS.is_match(&delivered.stdout) {
         bail!("Syncing {project} failed and may have changed some files.\n{}", safe_output(&delivered.stdout));
@@ -374,6 +480,46 @@ mod tests {
         let p = parse_diff(&raw);
         assert_eq!(p["omittedActions"], 1);
         assert!(blocked(&p).is_some());
+    }
+
+    #[test]
+    fn collisions_are_sorted_capped_and_fingerprinted_without_order() {
+        let notes: Vec<String> = (0..250).map(|i| format!("projects: note: collision ~/p/c/.claude/skills/s{i:03}/SKILL.md: project file kept")).collect();
+        let forward = format!("{DIFF}{}\n", notes.join("\n"));
+        let mut reversed_notes = notes.clone();
+        reversed_notes.reverse();
+        let reversed = format!("{DIFF}{}\n", reversed_notes.join("\n"));
+        let (a, b) = (parse_diff(&forward), parse_diff(&reversed));
+        assert_eq!(a["collisions"], 250);
+        assert_eq!(a["collisionLines"].as_array().unwrap().len(), 200);
+        assert_eq!(a["collisionLinesTruncated"], true);
+        assert_eq!(a["collisionLines"], b["collisionLines"]);
+        assert!(a["collisionLines"][0].as_str().unwrap().contains("s000"));
+        assert_eq!(blocked(&a), blocked(&b));
+        assert_eq!(a["fingerprint"], b["fingerprint"]);
+        // A changed plan changes the hash, and so does a step moved to another target.
+        assert_ne!(parse_diff(&forward.replace("s001", "s999"))["fingerprint"], a["fingerprint"]);
+        let moved = DIFF.replace("  would copy ~/.claude/hooks/a.sh\n", "").replace("  write ~/projects/active/jobs/AGENTS.md\n", "  write ~/projects/active/jobs/AGENTS.md\n  would copy ~/.claude/hooks/a.sh\n");
+        assert_ne!(fingerprint(&moved), fingerprint(DIFF));
+        assert_eq!(parse_diff(DIFF)["collisionLinesTruncated"], false);
+    }
+
+    #[test]
+    fn a_project_sync_refuses_what_run_sync_refuses() {
+        let lock = |n: usize| format!("locked {n}");
+        let plan = "projects: jobs would:\n  write ~/p/jobs/AGENTS.md\n  remove ~/p/jobs/.claude/rules/old.md\n";
+        let ok = project_check("jobs", plan, 1, lock).unwrap();
+        assert_eq!(ok["changes"], 2);
+        assert_eq!(ok["targets"][0]["lines"][0], "write ~/p/jobs/AGENTS.md");
+        // Collision notes arrive on standard error, after the plan.
+        let collide = format!("{plan}\nprojects: note: collision ~/p/jobs/.claude/skills/x/SKILL.md: project file kept\n");
+        assert!(project_check("jobs", &collide, 1, lock).unwrap_err().to_string().contains("collide"));
+        let hidden = "projects: jobs would:\n  set api_key = \"abc\"\n";
+        assert!(project_check("jobs", hidden, 1, lock).unwrap_err().to_string().contains("cannot be shown"));
+        let locked = "projects: jobs: project registry or source write lock refused delivery: /r/.control-plane-write-lock: source write lock unavailable\n";
+        assert!(project_check("jobs", locked, 1, lock).unwrap_err().to_string().contains("locked 1"));
+        assert!(project_check("jobs", "error: bad\n", 3, lock).unwrap_err().to_string().contains("failed"));
+        assert_eq!(project_check("jobs", "projects: jobs: current\n", 0, lock).unwrap()["changes"], 0);
     }
 
     #[test]

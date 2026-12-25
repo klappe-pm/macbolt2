@@ -25,8 +25,11 @@ export function CodeEditor({
   language,
   height = "360px",
   readOnly,
+  label,
 }: {
   value: string;
+  /** The editor's name for screen readers, e.g. "Command text". */
+  label?: string;
   onChange?: (value: string) => void;
   language?: "markdown" | "json" | "text";
   height?: string;
@@ -38,7 +41,7 @@ export function CodeEditor({
       value={value}
       height={height}
       theme={theme}
-      extensions={[...lang(language), EditorView.lineWrapping, surface]}
+      extensions={[...lang(language), EditorView.lineWrapping, surface, ...(label ? [EditorView.contentAttributes.of({ "aria-label": label })] : [])]}
       editable={!readOnly}
       onChange={onChange}
       basicSetup={{ foldGutter: false, highlightActiveLine: !readOnly }}

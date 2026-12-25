@@ -54,17 +54,32 @@ pub fn run(program: &str, args: &[&str], cwd: Option<&Path>, timeout_secs: u64) 
 /// Like `run`, and feeds `input` to the program's standard input. Use this for secrets:
 /// arguments show up in the process list, standard input does not.
 pub fn run_with_input(program: &str, args: &[&str], cwd: Option<&Path>, timeout_secs: u64, input: Option<&str>) -> Result<Output> {
+    run_program(program, args, cwd, timeout_secs, input, program != "/usr/bin/open")
+}
+
+/// Starts an app, or an app's own command-line tool, without MacBolt's git settings: the app keeps its
+/// environment for as long as it runs and hands it on to its terminals and its git.
+pub fn run_app(program: &str, args: &[&str], timeout_secs: u64) -> Result<Output> {
+    run_program(program, args, None, timeout_secs, None, false)
+}
+
+fn run_program(program: &str, args: &[&str], cwd: Option<&Path>, timeout_secs: u64, input: Option<&str>, git_settings: bool) -> Result<Output> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("PATH", search_path())
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if program != "/usr/bin/open" {
-        // Not for `open`: an app it starts could hand these on to a terminal.
+    if git_settings {
+        // Not for `open` or an editor's tool: an app it starts could hand these on to a terminal.
         let existing = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         let filters = if program == "git" && reads_work_tree(args) { own_filters(cwd) } else { Vec::new() };
         cmd.envs(git_env(existing, &filters));
+        // Nothing MacBolt runs has a keyboard: a remote that wants a password fails at once instead of hanging.
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
     }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -131,7 +146,22 @@ fn git_env(existing: usize, filters: &[String]) -> Vec<(String, String)> {
 /// True for the git commands that compare files on disk, which is when git runs a clean filter. They only
 /// ever read. A commit or a stash the person asked for keeps the repository's filters.
 fn reads_work_tree(args: &[&str]) -> bool {
-    args.iter().any(|a| ["status", "diff", "blame"].contains(a)) && !args.iter().any(|a| ["commit", "stash", "add"].contains(a))
+    git_subcommand(args).is_some_and(|c| ["status", "diff", "blame"].contains(&c))
+}
+
+/// The git command in `args`: the first word that is not an option, after the options git itself takes
+/// (`-c key=value`, `-C dir`). Pathspecs after it are file names, not commands.
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    const TAKES_VALUE: [&str; 6] = ["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"];
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if TAKES_VALUE.contains(a) {
+            iter.next();
+        } else if !a.starts_with('-') {
+            return Some(a);
+        }
+    }
+    None
 }
 
 /// Filters named in the repository's own config rather than the person's. Each one is a program a plain
@@ -401,7 +431,9 @@ pub fn guard(args: &Value, preview: &Preview) -> Option<Value> {
     None
 }
 
-/// The result of an action that ran.
+/// The result of an action that ran. With an output, `message` must suit both outcomes (or be chosen by
+/// `output.ok`): the page shows it as the error when the program failed. Use `ran` for a sentence that
+/// only says it worked.
 pub fn done(message: &str, output: Option<&Output>) -> Value {
     json!({
         "done": true,
@@ -412,20 +444,38 @@ pub fn done(message: &str, output: Option<&Output>) -> Value {
     })
 }
 
+/// `done` for a program whose success sentence ("Opened x in Zed") would be false when it failed: then the
+/// message says it did not work, with the first line the program printed about it.
+pub fn ran(message: &str, output: &Output) -> Value {
+    if output.ok { done(message, Some(output)) } else { done(&failure_message(output), Some(output)) }
+}
+
+/// "That did not work: <first line it printed>", or the exit code when it printed nothing.
+fn failure_message(o: &Output) -> String {
+    let first = [&o.stderr, &o.stdout].into_iter().find_map(|t| t.lines().map(str::trim).find(|l| !l.is_empty()));
+    match first {
+        Some(line) => format!("That did not work: {line}"),
+        None => format!("That did not work (exit code {})", o.code),
+    }
+}
+
 /// MacBolt's settings file as JSON (`{}` when missing). Shared with the SwiftUI app; keep unknown keys.
 pub fn settings() -> Value {
     read_json::<Value>(&data_dir().join("settings.json")).unwrap_or_else(|_| json!({}))
 }
 
 /// The terminal app launches open in: the `terminalApp` setting, else Ghostty when installed, else Terminal.
+/// A chosen app that is no longer installed is passed over, as `editor_app` does.
 pub fn terminal_app() -> String {
-    if let Some(name) = settings().get("terminalApp").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        return name.to_string();
-    }
-    if Path::new("/Applications/Ghostty.app").exists() {
-        "Ghostty".to_string()
-    } else {
-        "Terminal".to_string()
+    pick_terminal(settings().get("terminalApp").and_then(|v| v.as_str()), &|name| app_path(name).is_some())
+}
+
+/// `terminal_app` with what it reads passed in.
+fn pick_terminal(chosen: Option<&str>, installed: &dyn Fn(&str) -> bool) -> String {
+    match chosen.filter(|n| !n.is_empty() && installed(n)) {
+        Some(name) => name.to_string(),
+        None if installed("Ghostty") => "Ghostty".to_string(),
+        None => "Terminal".to_string(),
     }
 }
 
@@ -580,7 +630,12 @@ pub fn open_in_terminal_saving(directory: &Path, command: Option<&str>, label: &
     let script = run_dir.join(format!("run-{}.command", unique()));
     write_new(&script, run_script_text(directory, command, label, report).as_bytes(), 0o700)?;
     let app = terminal_app();
-    run("/usr/bin/open", &["-a", &app, &script.to_string_lossy()], None, 15)
+    let out = run("/usr/bin/open", &["-a", &app, &script.to_string_lossy()], None, 15);
+    // A script no terminal opened would only pile up.
+    if !out.as_ref().is_ok_and(|o| o.ok) {
+        let _ = std::fs::remove_file(&script);
+    }
+    out
 }
 
 /// Files that run, install or lead elsewhere when opened. A link is judged by what it points to.
@@ -734,8 +789,8 @@ pub fn open_in_editor(args: &Value, path: &Path, line: Option<usize>) -> Result<
     if let Some(v) = guard(args, &preview) {
         return Ok(v);
     }
-    let out = run(&program, &argv, None, 15)?;
-    Ok(done(&format!("Opened {what}"), Some(&out)))
+    let out = run_app(&program, &argv, 15)?;
+    Ok(ran(&format!("Opened {what}"), &out))
 }
 
 /// Reads a secret from the Keychain (service `dev.macbolt.operator`). Never put the result in JSON.
@@ -811,7 +866,9 @@ pub fn find_repos() -> Vec<PathBuf> {
 /// Decides about a folder before opening it: opening a guarded one is what makes macOS ask.
 fn scan_repos(home: &Path, dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
     const SKIP: [&str; 8] = ["node_modules", "target", "dist", "build", "vendor", "Library", "Applications", "DerivedData"];
-    if dir.join(".git").exists() {
+    // A repository in the home folder itself (dotfiles) is not a project: counting it would hide the
+    // projects below it and make every file in the home folder count as inside a project.
+    if dir.join(".git").exists() && !is_home(home, dir) {
         found.push(dir.to_path_buf());
         return;
     }
@@ -837,7 +894,13 @@ fn scan_repos(home: &Path, dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 /// True when `path` is one of the operator's projects or inside one. Use before acting on a path from the UI.
 pub fn is_known_project(path: &Path) -> bool {
     let Ok(real) = path.canonicalize() else { return false };
-    find_repos().iter().any(|r| r.canonicalize().map(|rc| real.starts_with(rc)).unwrap_or(false))
+    let home = home();
+    find_repos().iter().any(|r| !is_home(&home, r) && r.canonicalize().map(|rc| real.starts_with(rc)).unwrap_or(false))
+}
+
+/// True when `dir` is the home folder, however it is spelled.
+fn is_home(home: &Path, dir: &Path) -> bool {
+    dir == home || matches!((dir.canonicalize(), home.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Tests that set `BOLT_DATA_DIR` or `BOLT_DRY_RUN` hold this for as long as they rely on it:
@@ -1131,5 +1194,68 @@ mod tests {
         assert!(is_private_folder(home, &home.join("Documents")));
         assert!(!is_private_folder(home, &home.join("projects")));
         assert!(!is_private_folder(home, &home.join("projects/Documents")), "only the guarded folders themselves");
+    }
+
+    #[test]
+    fn work_tree_reads_are_decided_by_the_git_command_not_by_file_names() {
+        assert!(reads_work_tree(&["status", "--porcelain"]));
+        assert!(reads_work_tree(&["-c", "core.quotepath=false", "diff", "HEAD"]));
+        // Changed files named like git commands are pathspecs, not commands.
+        assert!(reads_work_tree(&["--literal-pathspecs", "diff", "HEAD", "--", "commit"]));
+        assert!(reads_work_tree(&["diff", "HEAD", "--", "add", "stash"]));
+        assert!(!reads_work_tree(&["commit", "-m", "diff"]));
+        assert!(!reads_work_tree(&["stash", "push", "--", "status"]));
+        assert!(!reads_work_tree(&["-C", "diff", "log"]), "-C takes a folder");
+        assert!(!reads_work_tree(&["log", "--", "diff"]));
+    }
+
+    #[test]
+    fn a_failed_program_does_not_report_success() {
+        let ok = Output { ok: true, code: 0, stdout: String::new(), stderr: String::new() };
+        assert_eq!(ran("Opened x", &ok)["message"], "Opened x");
+        let failed = Output { ok: false, code: 1, stdout: String::new(), stderr: "\nUnable to find application named 'Nope'\nmore\n".into() };
+        let v = ran("Opened x in Nope", &failed);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["done"], true);
+        assert_eq!(v["message"], "That did not work: Unable to find application named 'Nope'");
+        let silent = Output { ok: false, code: 3, stdout: String::new(), stderr: String::new() };
+        assert_eq!(ran("Opened x", &silent)["message"], "That did not work (exit code 3)");
+        // `done` keeps a message the caller already chose by the outcome.
+        assert_eq!(done("x could not be stopped", Some(&silent))["message"], "x could not be stopped");
+    }
+
+    #[test]
+    fn a_terminal_that_is_not_installed_is_passed_over() {
+        let only = |names: &'static [&'static str]| move |n: &str| names.contains(&n);
+        assert_eq!(pick_terminal(Some("iTerm"), &only(&["iTerm", "Ghostty", "Terminal"])), "iTerm");
+        assert_eq!(pick_terminal(Some("iTerm"), &only(&["Ghostty", "Terminal"])), "Ghostty");
+        assert_eq!(pick_terminal(Some("iTerm"), &only(&["Terminal"])), "Terminal");
+        assert_eq!(pick_terminal(Some(""), &only(&["Ghostty"])), "Ghostty");
+        assert_eq!(pick_terminal(None, &only(&[])), "Terminal");
+    }
+
+    #[test]
+    fn a_repository_in_the_home_folder_is_not_a_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join("code/app/.git")).unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        let mut found = Vec::new();
+        scan_repos(home, home, 3, &mut found);
+        assert_eq!(found, vec![home.join("code/app")]);
+        // A repository root that is not the home folder is still a project, and nothing below it is scanned.
+        let mut found = Vec::new();
+        scan_repos(home, &home.join("code/app"), 3, &mut found);
+        assert_eq!(found, vec![home.join("code/app")]);
+    }
+
+    #[test]
+    fn git_settings_stay_out_of_apps_that_are_started() {
+        // `env` prints the environment it was given: the git settings reach a plain program, not an app.
+        let plain = run("/usr/bin/env", &[], None, 5).unwrap().stdout;
+        assert!(plain.contains("GIT_TERMINAL_PROMPT=0") && plain.contains("GIT_CONFIG_KEY_"), "{plain}");
+        let app = run_app("/usr/bin/env", &[], 5).unwrap().stdout;
+        assert!(!app.contains("GIT_TERMINAL_PROMPT=0") && !app.contains("core.fsmonitor"), "{app}");
     }
 }

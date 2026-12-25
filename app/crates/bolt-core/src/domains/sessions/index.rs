@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Larger transcripts are counted but not read.
 const MAX_BYTES: u64 = 400 * 1024 * 1024;
 

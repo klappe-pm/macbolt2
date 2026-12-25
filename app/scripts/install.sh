@@ -55,5 +55,11 @@ codesign --verify --deep --strict "$built"
 quit_app
 if [[ -e $dest ]]; then rm -rf -- "$keep"; mkdir -p -- "${keep:h}"; ditto "$dest" "$keep"; rm -rf -- "$dest"; fi
 ditto "$built" "$dest"
+# Record where this build came from, so the app can tell when newer code is available.
+record="$HOME/Library/Application Support/MacBolt/install.json"
+mkdir -p -- "${record:h}"
+j() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; print -rn -- "$s"; }
+src="${MACBOLT_SOURCE:-${PWD:h}}"  # MACBOLT_SOURCE: where the code really lives, when building from a copy of it
+print -r -- "{\"source\": \"$(j "$src")\", \"commit\": \"$(git -C "$src" rev-parse HEAD 2>/dev/null || true)\", \"branch\": \"$(git -C "$src" rev-parse --abbrev-ref HEAD 2>/dev/null || true)\", \"version\": \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dest/Contents/Info.plist")\", \"installedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > "$record"
 print "Installed $dest"
 [[ -n "${MACBOLT_NO_OPEN:-}" ]] || open "$dest"

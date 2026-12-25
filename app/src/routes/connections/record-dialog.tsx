@@ -60,8 +60,11 @@ export function RecordDialog({
   }, [opened]);
 
   const set = (key: keyof Form) => (e: { target: { value: string } }) => setForm((f) => ({ ...f, [key]: e.target.value }));
-  const ttl = form.ttl.trim() === "" ? null : Number(form.ttl);
-  const priority = form.type === "MX" ? Number(form.priority) : null;
+  // `vercel dns add` takes no TTL: a new record there gets Vercel's own, so the field is off rather than ignored.
+  const noTtl = !editing && provider.id === "vercel";
+  const ttl = noTtl || form.ttl.trim() === "" ? null : Number(form.ttl);
+  // An empty priority is not 0 (the most preferred): it is left to the core, which uses 10.
+  const priority = form.type === "MX" && form.priority.trim() !== "" ? Number(form.priority) : null;
   const valid = form.value.trim() !== "" && form.name.trim() !== "" && (ttl === null || Number.isInteger(ttl)) && (priority === null || Number.isInteger(priority));
   // GoDaddy names a record by its type and name, so those cannot change on an existing one.
   const fixedName = !!editing && provider.id === "godaddy";
@@ -124,12 +127,13 @@ export function RecordDialog({
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
               <Label htmlFor="record-ttl">TTL in seconds</Label>
-              <Input id="record-ttl" inputMode="numeric" placeholder={`${provider.name}'s default`} value={form.ttl} onChange={set("ttl")} />
+              <Input id="record-ttl" inputMode="numeric" placeholder={`${provider.name}'s default`} value={noTtl ? "" : form.ttl} onChange={set("ttl")} disabled={noTtl} />
+              {noTtl ? <p className="text-xs text-mute">Vercel sets the TTL of a new record. Change it once the record is added.</p> : null}
             </div>
             {form.type === "MX" ? (
               <div className="space-y-1">
                 <Label htmlFor="record-priority">Priority</Label>
-                <Input id="record-priority" inputMode="numeric" value={form.priority} onChange={set("priority")} />
+                <Input id="record-priority" inputMode="numeric" placeholder="10" value={form.priority} onChange={set("priority")} />
               </div>
             ) : null}
           </div>

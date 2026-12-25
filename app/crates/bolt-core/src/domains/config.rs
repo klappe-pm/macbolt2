@@ -9,6 +9,7 @@ mod create;
 mod detail;
 mod drift;
 mod files;
+mod hooks;
 mod inventory;
 mod matrix;
 mod sync;
@@ -34,6 +35,21 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<anyhow::Result<Value>> {
     }
     let Some(ctx) = Ctx::find() else { return Some(Ok(with_empty(cmd, files::unavailable()))) };
     Some(run(&ctx, cmd, args))
+}
+
+/// Where the configuration source is read from now, for Settings.
+pub fn source_root() -> Option<std::path::PathBuf> {
+    Ctx::find().map(|c| c.root)
+}
+
+/// Where the engine is run from now, for Settings: the installed tool or its checkout.
+pub fn engine_root() -> Option<std::path::PathBuf> {
+    if util::has_tool("stratarc") {
+        return util::which("stratarc");
+    }
+    let home = util::home();
+    let source = util::settings().get("stratarcRoot").and_then(|v| v.as_str()).map(util::expand).unwrap_or_else(|| home.join("projects/active/stratarc"));
+    source.join("stratarc/__init__.py").is_file().then_some(source)
 }
 
 /// The unavailable answer, with the empty lists a screen expects beside it.
@@ -66,7 +82,10 @@ fn with_empty(cmd: &str, mut v: Value) -> Value {
 fn run(ctx: &Ctx, cmd: &str, args: &Value) -> Result<Value> {
     match cmd {
         "config.summary" => summary(ctx),
-        "config.inventory" => inventory::inventory(ctx, &util::arg::<String>(args, "kind")?),
+        "config.inventory" => {
+            let project = util::arg_opt::<String>(args, "project").filter(|p| !p.is_empty()).map(|p| util::expand(&p));
+            inventory::inventory_for(ctx, &util::arg::<String>(args, "kind")?, project.as_deref())
+        }
         "config.get" => detail::get(ctx, args),
         "config.toggle" => toggle(ctx, args),
         "config.create" => create::create(ctx, args),
@@ -216,8 +235,24 @@ fn toggle(ctx: &Ctx, args: &Value) -> Result<Value> {
     toggle_cell(ctx, &opt, &scope, on, args)
 }
 
+/// The refusal when the file on disk is not the one the editor opened.
+pub(crate) const CHANGED_ON_DISK: &str = "This file changed on disk since you opened it. Reload to see the new text, or save anyway.";
+
 /// Overwrites one source file after the Workbench's checks. Shared by every save into the source tree.
+/// For a save that comes from Drift or another command that read the file itself; the page's editor
+/// goes through `save_source_from_editor`.
 pub(crate) fn save_source(ctx: &Ctx, rel: &str, text: &str, args: &Value, lead: &str, tail: &str) -> Result<Value> {
+    save_source_from(ctx, rel, text, args, lead, tail, false)
+}
+
+/// The same save for the page's editor. The editor sends the `etag` (`config.get` and
+/// `config.agentFile.get` give the SHA-256 of the file it opened); when the file on disk no longer
+/// matches it the save is refused unless `force: true`. A save with no etag still works and says so.
+pub(crate) fn save_source_from_editor(ctx: &Ctx, rel: &str, text: &str, args: &Value, lead: &str, tail: &str) -> Result<Value> {
+    save_source_from(ctx, rel, text, args, lead, tail, true)
+}
+
+fn save_source_from(ctx: &Ctx, rel: &str, text: &str, args: &Value, lead: &str, tail: &str, editor: bool) -> Result<Value> {
     if files::protected(rel) {
         bail!("{rel} is a global safety source and is protected from direct edits here.");
     }
@@ -229,12 +264,20 @@ pub(crate) fn save_source(ctx: &Ctx, rel: &str, text: &str, args: &Value, lead: 
         bail!("This text looks like it holds a credential, so it was not saved. Keep secrets in the Keychain and refer to them by name.");
     }
     let before = files::read_text(&file).ok_or_else(|| anyhow!("{rel} could not be read as text."))?;
+    // The version the editor opened, against the file as it is now.
+    let opened: Option<String> = util::arg_opt(args, "etag");
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let changed = opened.as_deref().is_some_and(|e| e != files::sha256_hex(before.as_bytes()));
+    if changed && !force {
+        bail!("{CHANGED_ON_DISK}");
+    }
     files::protect_config(rel, &before, text)?;
     let (removed, added) = files::line_delta(&before, text);
+    let lead = if lead.is_empty() { "Saves your edit and" } else { lead };
     let preview = Preview {
         effect: format!(
-            "{} overwrites {} in the source tree (+{added} −{removed} lines). Nothing reaches a runtime until you sync.{tail}",
-            if lead.is_empty() { "Saves your edit and" } else { lead },
+            "{}{lead} overwrites {} in the source tree (+{added} −{removed} lines). Nothing reaches a runtime until you sync.{tail}",
+            if changed { "The file changed on disk since you opened it, so this replaces the newer copy. " } else { "" },
             ctx.show(&file)
         ),
         command: format!("write {} ({} bytes, +{added} −{removed} lines)", util::shell_quote(&file.to_string_lossy()), text.len()),
@@ -244,11 +287,18 @@ pub(crate) fn save_source(ctx: &Ctx, rel: &str, text: &str, args: &Value, lead: 
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
     }
+    // The person may have taken a while over the confirm step; the file may have changed again.
+    if !force && files::read_text(&file).as_deref() != Some(before.as_str()) {
+        bail!("{CHANGED_ON_DISK}");
+    }
     if before == text {
         return Ok(util::done("Nothing to save: the text is the same as the source.", None));
     }
     util::write_keeping_mode(&file, text.as_bytes())?;
-    Ok(util::done(&format!("Saved {rel}. Sync to deliver it."), None))
+    let unchecked = if editor && opened.is_none() { " The page did not say which version it started from, so the file on disk was not checked first." } else { "" };
+    let mut v = util::done(&format!("Saved {rel}. Sync to deliver it.{unchecked}"), None);
+    v["etag"] = json!(files::sha256_hex(text.as_bytes()));
+    Ok(v)
 }
 
 /// `config.save {kind, id, text, target: "source"}`
@@ -261,7 +311,7 @@ fn save(ctx: &Ctx, args: &Value) -> Result<Value> {
         bail!("Options are saved to their source. A loaded copy is replaced by the next sync.");
     }
     let rel = detail::edit_rel(ctx, &kind, &id)?.ok_or_else(|| anyhow!("{id} has no source file to save to."))?;
-    save_source(ctx, &rel, &text, args, "", "")
+    save_source_from_editor(ctx, &rel, &text, args, "", "")
 }
 
 /// `config.agentFile.save {path, text, target}`: to the file's source, or to the file itself when it has none.
@@ -276,7 +326,7 @@ fn agent_file_save(ctx: &Ctx, args: &Value) -> Result<Value> {
             bail!("{why}");
         }
         let rel = f.source.clone().ok_or_else(|| anyhow!("{} has no source; it is kept by its project. Save it to the file itself.", f.name))?;
-        return save_source(ctx, &rel, &text, args, "", " Every instruction file generated from it changes at the next sync.");
+        return save_source_from_editor(ctx, &rel, &text, args, "", " Every instruction file generated from it changes at the next sync.");
     }
     if target != "loaded" {
         bail!("target must be source or loaded.");
@@ -295,9 +345,19 @@ fn agent_file_save(ctx: &Ctx, args: &Value) -> Result<Value> {
         bail!("The text must be plain text of at most 256 KB with no credentials in it.");
     }
     let before = files::read_text(&f.path).unwrap_or_default();
+    let opened: Option<String> = util::arg_opt(args, "etag");
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let changed = opened.as_deref().is_some_and(|e| e != files::sha256_hex(before.as_bytes()));
+    if changed && !force {
+        bail!("{CHANGED_ON_DISK}");
+    }
     let (removed, added) = files::line_delta(&before, &text);
     let preview = Preview {
-        effect: format!("Overwrites {} (+{added} −{removed} lines). The project keeps this file itself, so commit it there.", ctx.show(&f.path)),
+        effect: format!(
+            "{}Overwrites {} (+{added} −{removed} lines). The project keeps this file itself, so commit it there.",
+            if changed { "The file changed on disk since you opened it, so this replaces the newer copy. " } else { "" },
+            ctx.show(&f.path)
+        ),
         command: format!("write {} ({} bytes, +{added} −{removed} lines)", util::shell_quote(&f.path.to_string_lossy()), text.len()),
         cwd: Some(ctx.show(project)),
         destructive: true,
@@ -305,8 +365,14 @@ fn agent_file_save(ctx: &Ctx, args: &Value) -> Result<Value> {
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
     }
+    if !force && files::read_text(&f.path).unwrap_or_default() != before {
+        bail!("{CHANGED_ON_DISK}");
+    }
     util::write_keeping_mode(&f.path, text.as_bytes())?;
-    Ok(util::done(&format!("Saved {}.", f.name), None))
+    let unchecked = if opened.is_none() { " The page did not say which version it started from, so the file on disk was not checked first." } else { "" };
+    let mut v = util::done(&format!("Saved {}.{unchecked}", f.name), None);
+    v["etag"] = json!(files::sha256_hex(text.as_bytes()));
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -352,7 +418,7 @@ mod tests {
     #[test]
     fn inventory_reports_state_per_scope() {
         let (_tmp, ctx) = fixture();
-        let inv = inventory::inventory(&ctx, "skills").unwrap();
+        let inv = inventory::inventory_for(&ctx, "skills", None).unwrap();
         assert_eq!(inv["available"], true);
         let scopes: Vec<&str> = inv["scopes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
         assert_eq!(scopes, vec!["global", "alpha", "beta"]);
@@ -374,7 +440,7 @@ mod tests {
         assert_eq!(inv["overrideScopes"], json!(["alpha", "beta"]), "both have a skill switched on");
         assert_eq!(inv["pending"], 1);
 
-        let rules = inventory::inventory(&ctx, "rules").unwrap();
+        let rules = inventory::inventory_for(&ctx, "rules", None).unwrap();
         let secrets = rules["options"].as_array().unwrap().iter().find(|o| o["id"] == "secrets").unwrap();
         assert_eq!(secrets["states"]["alpha"], "missing");
         assert_eq!(secrets["states"]["global"], "missing");
@@ -382,11 +448,105 @@ mod tests {
         let shell = rules["options"].as_array().unwrap().iter().find(|o| o["id"] == "shell").unwrap();
         assert_eq!(shell["states"]["alpha"], "in sync");
 
-        let perms = inventory::inventory(&ctx, "permissions").unwrap();
+        let perms = inventory::inventory_for(&ctx, "permissions", None).unwrap();
         assert_eq!(perms["counts"]["deny"], 1);
         assert_eq!(perms["options"][0]["action"], "Always allowed");
         assert_eq!(perms["options"][0]["state"], "missing");
-        assert!(inventory::inventory(&ctx, "nonsense").is_err());
+        assert!(inventory::inventory_for(&ctx, "nonsense", None).is_err());
+    }
+
+    #[test]
+    fn hooks_inventory_lists_every_declared_hook_with_its_three_registrations() {
+        let (_tmp, ctx) = fixture();
+        // Two declared hooks: guardline has a matrix row, docs-tree does not. The README documents guardline only.
+        write(&ctx.rel("hooks/hooks.json"), r#"{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"$HOME/.claude/hooks/guardline-pre-tool-use.sh"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"$HOME/.claude/hooks/docs-tree-session-start.sh","timeout":15}]}]}"#);
+        // The docs-tree script here steps aside in a beads worker session, as the update, save and drift hooks do.
+        write(&ctx.rel("hooks/docs-tree-session-start.sh"), "#!/bin/sh\n# Prints the docs tree. Appends one line to ~/.local/state/docs-tree/runs.jsonl.\nif [ -n \"${BEADS_WORKER:-}\" ]; then\n  [ \"$(git rev-parse --absolute-git-dir)\" != \"$(git rev-parse --git-common-dir)\" ] && exit 0\nfi\nexit 0\n");
+        write(&ctx.rel("docs/hooks/README.md"), "# hooks\n\n| Hook | Event | Blocks | Page |\n|---|---|---|---|\n| `guardline-pre-tool-use.sh` | PreToolUse, every tool | yes, attribution, env dumps, tokens | [guardline-pre-tool-use](guardline-pre-tool-use.md) |\n");
+        write(&ctx.rel("docs/hooks/guardline-pre-tool-use.md"), "# guardline\n\n## behavior\n\nIt reads the payload. On a hit it appends one line to `~/.local/state/guardline/denials.jsonl`.\n\n## registration\n\nRegistered in `hooks/hooks.json`.\n");
+        write(&ctx.rel("components.json"), r#"{"mcp_servers":[],"plugins":[],"foreign_hooks":[{"name":"impeccable-hooks","match":"/skills/impeccable/scripts/impeccable","wanted":true,"runtimes":["claude","codex"]},{"name":"nodeterm","match":"/.nodeterm/agent-hooks/","wanted":true,"runtimes":["codex"]}]}"#);
+        // This Mac: guardline deployed and registered; agent-flow registered by something else.
+        write(&ctx.home.join(".claude/hooks/guardline-pre-tool-use.sh"), "#!/bin/sh\n# Checks each tool call.\nexit 0\n");
+        write(&ctx.home.join(".claude/settings.json"), r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"$HOME/.claude/hooks/guardline-pre-tool-use.sh"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"\"/opt/x/bin/node\" \"/u/.claude/agent-flow/hook.js\" --token SENTINEL_SETTINGS","timeout":2},{"type":"command","command":"$HOME/.nodeterm/agent-hooks/status.sh"}]}]}}"#);
+        // Alpha's checkout registers impeccable in its own settings file.
+        let alpha = ctx.home.join("projects/active/alpha");
+        write(&alpha.join(".claude/settings.local.json"), r#"{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"[ ! -f \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" ] || \"${CLAUDE_PROJECT_DIR}/.claude/skills/impeccable/scripts/impeccable\" hook SENTINEL_PROJECT","timeout":5}]}]}}"#);
+
+        let inv = inventory::inventory_for(&ctx, "hooks", Some(&alpha)).unwrap();
+        let text = serde_json::to_string(&inv).unwrap();
+        assert!(!text.contains("SENTINEL"), "a hook command line never reaches the page");
+        let opt = |id: &str| inv["options"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap_or_else(|| panic!("no row {id}")).clone();
+
+        let guard = opt("guardline-pre-tool-use");
+        assert_eq!(guard["deployment"], "declared-deployed");
+        assert_eq!(guard["deploymentLabel"], "Declared and deployed");
+        assert_eq!(guard["states"]["global"], "in sync");
+        assert_eq!(guard["event"], "Pre tool use");
+        assert_eq!(guard["matcher"], "*");
+        assert_eq!(guard["blocks"], true);
+        assert_eq!(guard["blocksNote"], "attribution, env dumps, tokens");
+        assert_eq!(guard["doc"], "docs/hooks/guardline-pre-tool-use.md");
+        assert_eq!(guard["registeredHere"], true);
+        assert_eq!(guard["registeredInProject"], false);
+        assert_eq!(guard["writes"][0]["path"], "~/.local/state/guardline/denials.jsonl");
+        assert_eq!(guard["writes"][0]["from"], "docs/hooks/guardline-pre-tool-use.md");
+
+        let tree = opt("docs-tree-session-start");
+        assert_eq!(tree["inMatrix"], false);
+        assert_eq!(tree["deployment"], "declared-not-deployed");
+        assert_eq!(tree["event"], "Session start");
+        assert_eq!(tree["timeoutSeconds"], 15);
+        assert_eq!(tree["blocks"], Value::Null, "not in the README table, so not known");
+        assert!(tree["locked"]["global"].as_str().unwrap().contains("no row"));
+        assert_eq!(tree["writes"][0]["path"], "~/.local/state/docs-tree/runs.jsonl");
+        assert_eq!(tree["writes"][0]["from"], "hooks/docs-tree-session-start.sh");
+        assert_eq!(tree["workerSkip"], true);
+        assert_eq!(tree["workerSkipAt"], "hooks/docs-tree-session-start.sh:3");
+        // A safety guard runs in every session, worker or not.
+        assert_eq!(guard["workerSkip"], false);
+        let d = detail::get(&ctx, &json!({ "kind": "hooks", "id": "docs-tree-session-start" })).unwrap();
+        let skip = d["fields"].as_array().unwrap().iter().find(|f| f["field"] == "In beads worker sessions").expect("a worker field");
+        assert_eq!(skip["value"], "Skipped when BEADS_WORKER is set in a linked worktree (line 3)");
+        assert_eq!(skip["source"], "hooks/docs-tree-session-start.sh");
+
+        let flow = opt("unmanaged:global:hook.js");
+        assert_eq!(flow["deployment"], "deployed-not-declared");
+        assert_eq!(flow["scriptDeployed"], Value::Null, "not checked for a command outside the source");
+        // Declared foreign for codex only: for Claude Code it is deployed and not declared.
+        let nodeterm = opt("unmanaged:global:status.sh");
+        assert_eq!(nodeterm["deployment"], "deployed-not-declared");
+        assert!(nodeterm["detail"].as_str().unwrap().contains("not for Claude Code"));
+        assert_eq!(flow["state"], "unmanaged");
+        // Drift has no adopt step for a hook, so the row promises only the comparison.
+        assert_eq!(flow["suggested"]["label"], "Details");
+        assert_eq!(flow["suggested"]["tone"], "plain");
+        assert!(flow["suggested"]["to"].as_str().unwrap().starts_with("/drift/"));
+        assert_eq!(flow["registeredHere"], true);
+
+        let imp = opt("unmanaged:project:impeccable");
+        assert_eq!(imp["deployment"], "declared-foreign");
+        assert_eq!(imp["group"], "Foreign hook");
+        assert_eq!(imp["registeredInProject"], true);
+        assert_eq!(imp["registeredHere"], false);
+        assert_eq!(imp["matcher"], "Edit|Write");
+        assert_eq!(imp["projectName"], "alpha");
+        assert_eq!(imp["suggested"]["label"], "Open project");
+        assert!(imp["suggested"]["to"].as_str().unwrap().starts_with("/projects/"));
+        assert!(imp["on"]["global"].is_null(), "a project-only hook has no Global switch");
+
+        assert_eq!(inv["project"]["projectName"], "alpha");
+        assert_eq!(inv["project"]["files"][0]["found"], false);
+        assert_eq!(inv["project"]["files"][1]["found"], true);
+        assert_eq!(inv["project"]["files"][1]["hooks"], 1);
+        assert_eq!(inv["deployment"]["declared-deployed"], 1);
+        assert_eq!(inv["deployment"]["declared-not-deployed"], 1);
+        assert_eq!(inv["deployment"]["deployed-not-declared"], 2);
+        assert_eq!(inv["deployment"]["declared-foreign"], 1);
+
+        // Without a project, the project column is absent and no project-only row appears.
+        let plain = inventory::inventory_for(&ctx, "hooks", None).unwrap();
+        assert!(plain["project"].is_null());
+        assert!(plain["options"].as_array().unwrap().iter().all(|o| o["id"] != "unmanaged:project:impeccable"));
     }
 
     #[test]
@@ -399,7 +559,7 @@ mod tests {
         assert!(!ctx.rel("skills/notes").exists());
         let go = |v: &Value| { let mut v = v.clone(); v["confirm"] = json!(true); create::create(&ctx, &v) };
         assert_eq!(go(&skill).unwrap()["id"], "notes");
-        let inv = inventory::inventory(&ctx, "skills").unwrap();
+        let inv = inventory::inventory_for(&ctx, "skills", None).unwrap();
         let o = inv["options"].as_array().unwrap().iter().find(|o| o["id"] == "notes").unwrap().clone();
         assert_eq!((o["on"]["alpha"].clone(), o["on"]["global"].clone()), (json!(true), json!(false)));
         assert!(go(&skill).unwrap_err().to_string().contains("already exists"));
@@ -475,6 +635,68 @@ mod tests {
     }
 
     #[test]
+    fn save_refuses_a_stale_etag_unless_forced() {
+        let _guard = crate::util::test_lock();
+        std::env::remove_var("BOLT_DRY_RUN");
+        let (_tmp, ctx) = fixture();
+        let file = ctx.rel("skills/tdd/SKILL.md");
+        // The editor opens the file and is given its etag.
+        let d = detail::get(&ctx, &json!({ "kind": "skills", "id": "tdd" })).unwrap();
+        let etag = d["edit"]["etag"].as_str().unwrap().to_string();
+        assert_eq!(etag, files::sha256_hex(std::fs::read(&file).unwrap().as_slice()));
+        // Someone else writes the file in the meantime.
+        std::fs::write(&file, "---\nname: tdd\n---\n\nChanged elsewhere.\n").unwrap();
+        let mine = "---\nname: tdd\n---\n\nMy edit.\n";
+        let stale = json!({ "kind": "skills", "id": "tdd", "text": mine, "target": "source", "etag": etag });
+        // Refused before any preview, with the words the page shows.
+        let err = save(&ctx, &stale).unwrap_err().to_string();
+        assert!(err.contains("changed on disk"), "{err}");
+        assert!(err.contains("Reload to see the new text, or save anyway"), "{err}");
+        let mut confirmed = stale.clone();
+        confirmed["confirm"] = json!(true);
+        assert!(save(&ctx, &confirmed).is_err());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Changed elsewhere."));
+        // force: the preview says what it replaces, and the confirmed save writes.
+        let mut forced = stale.clone();
+        forced["force"] = json!(true);
+        let v = save(&ctx, &forced).unwrap();
+        assert_eq!(v["preview"]["destructive"], true);
+        assert!(v["preview"]["effect"].as_str().unwrap().starts_with("The file changed on disk since you opened it"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Changed elsewhere."));
+        forced["confirm"] = json!(true);
+        let v = save(&ctx, &forced).unwrap();
+        assert_eq!(v["done"], true);
+        assert_eq!(v["etag"], files::sha256_hex(mine.as_bytes()));
+        assert!(!v["message"].as_str().unwrap().contains("was not checked"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+        // A matching etag saves without force, and the preview does not mention a change.
+        let fresh = json!({ "kind": "skills", "id": "tdd", "text": "---\nname: tdd\n---\n\nSecond edit.\n", "target": "source", "etag": v["etag"], "confirm": true });
+        let v = save(&ctx, &fresh).unwrap();
+        assert_eq!(v["done"], true);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Second edit."));
+        // An old page that sends no etag still saves, and the message says the disk was not checked.
+        let old = json!({ "kind": "skills", "id": "tdd", "text": "---\nname: tdd\n---\n\nFrom an old page.\n", "target": "source", "confirm": true });
+        let v = save(&ctx, &old).unwrap();
+        assert_eq!(v["done"], true);
+        assert!(v["message"].as_str().unwrap().contains("was not checked"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("From an old page."));
+        // The same rules for an instruction file saved to its source.
+        let list = agentfiles::list_json(&ctx).unwrap();
+        let alpha = list["files"].as_array().unwrap().iter().find(|f| f["scope"] == "alpha" && f["name"] == "AGENTS.md").unwrap();
+        let path = alpha["id"].as_str().unwrap().to_string();
+        let got = agentfiles::get(&ctx, &json!({ "path": path })).unwrap();
+        let etag = got["edit"]["etag"].as_str().unwrap().to_string();
+        assert_eq!(etag, files::sha256_hex(b"# Alpha\n"));
+        std::fs::write(ctx.rel("projects/roots/alpha/AGENTS.md"), "# Alpha, changed elsewhere\n").unwrap();
+        let stale = json!({ "path": path, "text": "# Alpha, mine\n", "etag": etag, "confirm": true });
+        assert!(agent_file_save(&ctx, &stale).unwrap_err().to_string().contains("changed on disk"));
+        let mut forced = stale.clone();
+        forced["force"] = json!(true);
+        assert_eq!(agent_file_save(&ctx, &forced).unwrap()["done"], true);
+        assert_eq!(std::fs::read_to_string(ctx.rel("projects/roots/alpha/AGENTS.md")).unwrap(), "# Alpha, mine\n");
+    }
+
+    #[test]
     fn drift_lists_and_settles_items() {
         let _guard = crate::util::test_lock();
         std::env::remove_var("BOLT_DRY_RUN");
@@ -533,6 +755,33 @@ mod tests {
         // A way an item does not offer, and an unknown id, are refused.
         assert!(drift::resolve(&ctx, &json!({ "id": "rules|secrets|alpha", "how": "keep-local", "confirm": true })).is_err());
         assert!(drift::resolve(&ctx, &json!({ "id": "skills|nope|global", "how": "adopt", "confirm": true })).is_err());
+        std::env::remove_var("BOLT_DATA_DIR");
+    }
+
+    #[test]
+    fn drift_says_when_an_item_is_settled_and_when_a_full_sync_is_refused() {
+        let _guard = crate::util::test_lock();
+        std::env::remove_var("BOLT_DRY_RUN");
+        let (tmp, ctx) = fixture();
+        std::env::set_var("BOLT_DATA_DIR", tmp.path().join("data"));
+        // An id that is no longer drifting is a state, not an error, so a screen that just settled it can say so.
+        let gone = drift::get(&ctx, &json!({ "id": "skills|nope|global" })).unwrap();
+        assert_eq!(gone["available"], false);
+        assert_eq!(gone["settled"], true);
+
+        let take = |list: &Value, id: &str| list["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap()["resolutions"].as_array().unwrap().iter().find(|r| r["how"] == "take-source").cloned();
+        let list = drift::list(&ctx).unwrap();
+        assert!(take(&list, "permissions|deny|global").unwrap()["refused"].is_null());
+        // The last full preview refused the sync: a global take-source says why; one project's delivery does not run it.
+        sync::remember_verdict(Some("3 files collide."));
+        let list = drift::list(&ctx).unwrap();
+        assert!(take(&list, "permissions|deny|global").unwrap()["refused"].as_str().unwrap().contains("3 files collide."));
+        assert!(take(&list, "rules|secrets|alpha").unwrap()["refused"].is_null());
+        let got = drift::get(&ctx, &json!({ "id": "permissions|deny|global" })).unwrap();
+        assert!(got["resolutions"].as_array().unwrap().iter().any(|r| r["how"] == "take-source" && r["refused"].is_string()));
+        // A later preview that allows it clears the refusal.
+        sync::remember_verdict(None);
+        assert!(sync::remembered_refusal().is_none());
         std::env::remove_var("BOLT_DATA_DIR");
     }
 

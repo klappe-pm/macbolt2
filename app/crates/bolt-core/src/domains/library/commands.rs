@@ -9,10 +9,10 @@
 use super::template;
 use crate::util::{self, arg, arg_opt, done, guard, Preview};
 use anyhow::{anyhow, bail, Result};
-use chrono::{DateTime, Duration, Local, SecondsFormat};
+use chrono::{DateTime, Days, Local, NaiveDate, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The commands MacBolt ships with, built into the app.
@@ -85,6 +85,8 @@ pub struct Item {
     pub danger: bool,
     /// Its output is saved as a report in the project (explicit in the file, else decided from the text).
     pub report: bool,
+    /// Where `report` came from: "file" (a `report` key on the node) or "text" (decided from the command).
+    pub report_from: &'static str,
     /// Blanks the person fills in before it runs.
     pub asks_for: Vec<String>,
     /// Why its blanks cannot be filled safely, when they cannot.
@@ -145,6 +147,7 @@ fn collect(nodes: &[Value], category: &str, path: &[String], pointer: &[usize], 
                 command: command.to_string(),
                 danger,
                 report: node.get("report").and_then(|r| r.as_bool()).unwrap_or_else(|| is_report_command(command)),
+                report_from: if node.get("report").and_then(|r| r.as_bool()).is_some() { "file" } else { "text" },
                 asks_for: template::placeholders(command),
                 blank_problem: template::placeholder_problem(command),
                 runs_in: runs_in.to_string(),
@@ -164,7 +167,7 @@ pub fn flatten(nodes: &[Value]) -> Vec<Item> {
     collect(nodes, "", &[], &[], &mut items);
     let mut seen: HashMap<String, usize> = HashMap::new();
     for item in &mut items {
-        let base = format!("{}/{}", util::slug(&item.category), util::slug(&item.title));
+        let base = id_base(&item.category, &item.title);
         let n = seen.entry(base.clone()).or_insert(0);
         *n += 1;
         item.id = if *n == 1 { base } else { format!("{base}~{n}") };
@@ -201,6 +204,29 @@ fn has_runnable(node: &Value) -> bool {
     }
 }
 
+/// Takes the node at `pointer` out of the tree, then each group above it that this left with nothing to run.
+/// Other groups, empty or not, stay as the person made them.
+fn remove_at(nodes: &mut Vec<Value>, pointer: &[usize]) -> Option<()> {
+    let mut here = pointer.to_vec();
+    loop {
+        let index = *here.last()?;
+        let list = siblings_at(nodes, &here)?;
+        if index >= list.len() {
+            return None;
+        }
+        list.remove(index);
+        here.pop();
+        if here.is_empty() || has_runnable(node_at(nodes, &here)?) {
+            return Some(());
+        }
+    }
+}
+
+/// The part of an id that comes from the names, before any `~2` that tells same-named commands apart.
+fn id_base(category: &str, title: &str) -> String {
+    format!("{}/{}", util::slug(category), util::slug(title))
+}
+
 // MARK: - Usage
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -218,11 +244,18 @@ struct Usage {
 #[serde(rename_all = "camelCase")]
 struct Run {
     at: String,
+    /// The id of the command that ran. Two saved commands can share a text, and usage is kept by text, so
+    /// this says which of them it was. Runs recorded before this key existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     #[serde(default)]
     project: Option<String>,
     /// What ran, when blanks were filled in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    /// The Markdown file a report command's output was saved to, inside the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<String>,
 }
 
 /// Usage is keyed by the command text, as the SwiftUI app keys its "last used" list.
@@ -238,7 +271,12 @@ fn write_usage(dir: &Path, usage: &UsageMap) -> Result<()> {
     util::write_private(&usage_file(dir), text.as_bytes())
 }
 
-fn record_run(dir: &Path, command: &str, project: Option<&Path>, ran: &str, at: DateTime<Local>) -> Result<()> {
+#[cfg(test)]
+fn record_run(dir: &Path, command: &str, project: Option<&Path>, ran: &str, report: Option<&Path>, at: DateTime<Local>) -> Result<()> {
+    record_run_of(dir, None, command, project, ran, report, at)
+}
+
+fn record_run_of(dir: &Path, id: Option<&str>, command: &str, project: Option<&Path>, ran: &str, report: Option<&Path>, at: DateTime<Local>) -> Result<()> {
     let mut usage = read_usage(dir);
     let entry = usage.entry(command.to_string()).or_default();
     let stamp = at.to_rfc3339_opts(SecondsFormat::Secs, false);
@@ -246,9 +284,11 @@ fn record_run(dir: &Path, command: &str, project: Option<&Path>, ran: &str, at: 
     entry.last_used = Some(stamp.clone());
     entry.history.push(Run {
         at: stamp,
+        id: id.map(String::from),
         project: project.map(|p| p.to_string_lossy().to_string()),
         // What was typed into the blanks can be a key.
         text: if ran == command { None } else { Some(crate::domains::running::redact_secrets(ran)) },
+        report: report.map(|p| p.to_string_lossy().to_string()),
     });
     if entry.history.len() > HISTORY_CAP {
         let extra = entry.history.len() - HISTORY_CAP;
@@ -257,13 +297,57 @@ fn record_run(dir: &Path, command: &str, project: Option<&Path>, ran: &str, at: 
     write_usage(dir, &usage)
 }
 
-fn row(item: &Item, usage: &UsageMap) -> Value {
+/// The report a run wrote, as a fact: the path is recorded when the terminal opens, before the command has
+/// run, so it is named only once the file is there. A run still going, one that failed, or a report the
+/// script refused to write (a linked folder) answers nothing.
+fn report_written(r: &Run) -> Option<String> {
+    r.report.clone().filter(|p| Path::new(p).is_file())
+}
+
+/// The command a run belongs to. Usage is kept by text, so when several commands share the text the run's
+/// own id decides; a run with no id, or an id no command with that text has now (renamed), goes to the first
+/// of them in file order, the only guess there is.
+fn owner<'a>(items: &'a [Item], command: &str, run: &Run) -> Option<&'a Item> {
+    let mut same = items.iter().filter(|i| i.command == command);
+    let first = same.next()?;
+    match run.id.as_deref() {
+        Some(id) if first.id != id => Some(same.find(|i| i.id == id).unwrap_or(first)),
+        _ => Some(first),
+    }
+}
+
+/// The usage of one command. With a text of its own, the whole entry; with a text it shares, only the runs
+/// that are its own, so two commands with the same text do not share one count.
+fn usage_of(item: &Item, items: &[Item], usage: &UsageMap) -> Usage {
+    let Some(entry) = usage.get(&item.command) else { return Usage::default() };
+    if items.iter().filter(|i| i.command == item.command).count() < 2 {
+        return entry.clone();
+    }
+    let history: Vec<Run> = entry.history.iter().filter(|r| owner(items, &item.command, r).map(|o| o.id == item.id).unwrap_or(false)).cloned().collect();
+    Usage { count: history.len() as u64, last_used: history.last().map(|r| r.at.clone()), history }
+}
+
+fn row(item: &Item, items: &[Item], usage: &UsageMap) -> Value {
     let mut v = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
-    let used = usage.get(&item.command);
-    v["lastUsed"] = json!(used.and_then(|u| u.last_used.clone()));
-    v["timesUsed"] = json!(used.map(|u| u.count).unwrap_or(0));
-    v["lastProject"] = json!(used.and_then(|u| u.history.last()).and_then(|r| r.project.clone()));
+    let used = usage_of(item, items, usage);
+    v["lastUsed"] = json!(used.last_used);
+    v["timesUsed"] = json!(used.count);
+    v["lastProject"] = json!(used.history.last().and_then(|r| r.project.clone()));
     v
+}
+
+/// The last `CHART_DAYS` calendar days up to `today`, oldest first. Steps by days, not by 24 hours, so a
+/// daylight saving change cannot skip or repeat a day.
+fn chart_days(today: NaiveDate) -> Vec<String> {
+    (0..CHART_DAYS as u64).rev().filter_map(|back| today.checked_sub_days(Days::new(back))).map(|d| d.format("%Y-%m-%d").to_string()).collect()
+}
+
+/// Newest first by the instant, not by the text: stamps carry the local offset of when they were made.
+fn newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
+        (Ok(x), Ok(y)) => y.cmp(&x),
+        _ => b.cmp(a),
+    }
 }
 
 // MARK: - Reading
@@ -313,13 +397,13 @@ fn list_in(dir: &Path) -> Value {
         "available": true,
         "file": file,
         "usageFile": usage_path,
-        "commands": items.iter().map(|i| row(i, &usage)).collect::<Vec<_>>(),
+        "commands": items.iter().map(|i| row(i, &items, &usage)).collect::<Vec<_>>(),
         "categories": categories.iter().map(|(name, count)| json!({ "name": name, "count": count })).collect::<Vec<_>>(),
         "defaultsMissing": missing,
         "counts": {
             "all": items.len(),
             "danger": items.iter().filter(|i| i.danger).count(),
-            "used": items.iter().filter(|i| usage.get(&i.command).map(|u| u.count > 0).unwrap_or(false)).count(),
+            "used": items.iter().filter(|i| usage_of(i, &items, &usage).count > 0).count(),
             "blanks": items.iter().filter(|i| !i.asks_for.is_empty()).count(),
         },
     })
@@ -335,7 +419,7 @@ fn get_in(dir: &Path, id: &str, now: DateTime<Local>) -> Result<Value> {
     let items = flatten(&nodes);
     let item = find(&items, id)?;
     let usage = read_usage(dir);
-    let used = usage.get(&item.command).cloned().unwrap_or_default();
+    let used = usage_of(item, &items, &usage);
 
     let history: Vec<Value> = used
         .history
@@ -347,6 +431,7 @@ fn get_in(dir: &Path, id: &str, now: DateTime<Local>) -> Result<Value> {
                 "project": r.project,
                 "projectName": r.project.as_ref().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()),
                 "text": r.text.clone().unwrap_or_else(|| item.command.clone()),
+                "report": report_written(r),
             })
         })
         .collect();
@@ -358,16 +443,16 @@ fn get_in(dir: &Path, id: &str, now: DateTime<Local>) -> Result<Value> {
             *per_day.entry(at.with_timezone(&Local).format("%Y-%m-%d").to_string()).or_insert(0) += 1;
         }
     }
-    let by_day: Vec<Value> = (0..CHART_DAYS)
-        .rev()
-        .map(|back| {
-            let day = (now - Duration::days(back)).format("%Y-%m-%d").to_string();
-            json!({ "day": day, "runs": per_day.get(&day).copied().unwrap_or(0) })
+    let by_day: Vec<Value> = chart_days(now.date_naive())
+        .into_iter()
+        .map(|day| {
+            let runs = per_day.get(&day).copied().unwrap_or(0);
+            json!({ "day": day, "runs": runs })
         })
         .collect();
 
     let default = flatten(&default_tree()).into_iter().find(|d| d.category.eq_ignore_ascii_case(&item.category) && d.title.eq_ignore_ascii_case(&item.title));
-    let mut out = row(item, &usage);
+    let mut out = row(item, &items, &usage);
     out["file"] = json!(util::tilde(&commands_file(dir)));
     out["usageFile"] = json!(util::tilde(&usage_file(dir)));
     out["history"] = json!(history);
@@ -381,8 +466,47 @@ fn get_in(dir: &Path, id: &str, now: DateTime<Local>) -> Result<Value> {
         }
         acc
     }));
-    out["siblings"] = json!(items.iter().filter(|i| i.category == item.category && i.id != item.id).map(|i| row(i, &usage)).collect::<Vec<_>>());
+    out["siblings"] = json!(items.iter().filter(|i| i.category == item.category && i.id != item.id).map(|i| row(i, &items, &usage)).collect::<Vec<_>>());
     Ok(out)
+}
+
+/// `commands.runs`: every run recorded from this app, newest first, across all commands. A run is joined to
+/// its command by text, so one whose command was renamed keeps its id and one whose command is gone has none.
+pub fn runs(_args: &Value) -> Result<Value> {
+    Ok(runs_in(&util::data_dir()))
+}
+
+fn runs_in(dir: &Path) -> Value {
+    let usage_path = util::tilde(&usage_file(dir));
+    let items = match read_tree(dir) {
+        Tree::Ok(nodes) => flatten(&nodes),
+        _ => Vec::new(),
+    };
+    let usage = read_usage(dir);
+    let mut rows: Vec<Value> = usage
+        .iter()
+        .flat_map(|(command, used)| {
+            let items = &items;
+            used.history.iter().map(move |r| {
+                let item = owner(items, command, r);
+                json!({
+                    "at": r.at,
+                    "id": item.map(|i| i.id.clone()),
+                    "title": item.map(|i| i.title.clone()),
+                    "category": item.map(|i| i.category.clone()),
+                    "command": command,
+                    "text": r.text.clone().unwrap_or_else(|| command.clone()),
+                    "project": r.project,
+                    "projectName": r.project.as_ref().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()),
+                    "report": report_written(r),
+                    "danger": item.map(|i| i.danger).unwrap_or(false),
+                })
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| newest_first(a["at"].as_str().unwrap_or_default(), b["at"].as_str().unwrap_or_default()));
+    // No usage file yet is an empty log, not a missing tool.
+    json!({ "available": true, "usageFile": usage_path, "runs": rows })
 }
 
 // MARK: - Running
@@ -451,7 +575,8 @@ pub fn run(args: &Value) -> Result<Value> {
     }
     let out = util::open_in_terminal_saving(&folder, Some(&text), &item.title, report.as_ref())?;
     if out.ok {
-        record_run(&dir, &item.command, project_of(&folder), &text, Local::now())?;
+        let saved = report.as_ref().map(|r| folder.join(r.file(&folder)));
+        record_run_of(&dir, Some(&item.id), &item.command, project_of(&folder), &text, saved.as_deref(), Local::now())?;
     }
     Ok(done(&format!("Running {} in {}", item.title, util::tilde(&folder)), Some(&out)))
 }
@@ -502,6 +627,10 @@ struct Draft {
     runs_in: Option<String>,
 }
 
+fn starts_well(title: &str) -> bool {
+    title.chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false)
+}
+
 fn clean_draft(mut draft: Draft, known: &dyn Fn(&Path) -> bool) -> Result<Draft> {
     draft.title = draft.title.trim().to_string();
     draft.category = draft.category.trim().to_string();
@@ -509,7 +638,8 @@ fn clean_draft(mut draft: Draft, known: &dyn Fn(&Path) -> bool) -> Result<Draft>
     if draft.title.is_empty() || draft.title.chars().count() > 120 || draft.title.chars().any(|c| c.is_control()) {
         bail!("Give the command a name of one line, at most 120 characters.");
     }
-    if !draft.title.chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false) {
+    // An edit may keep a name from the file that starts with a symbol; apply_save checks a renamed one.
+    if draft.id.is_none() && !starts_well(&draft.title) {
         bail!("The name must start with a letter or a number.");
     }
     if draft.category.is_empty() || draft.category == "-" || draft.category.chars().count() > 60 || draft.category.chars().any(|c| c.is_control()) {
@@ -568,6 +698,19 @@ fn apply_save(nodes: &mut Vec<Value>, draft: &Draft) -> Result<Saved> {
     if taken {
         bail!("{} already has a command named {}. Pick another name.", draft.category, draft.title);
     }
+    if editing.as_ref().map(|e| e.title != draft.title).unwrap_or(true) && !starts_well(&draft.title) {
+        bail!("The name must start with a letter or a number.");
+    }
+    // Ids come from the names. Two names that read the same in an id ("Status" and "status!", or two names
+    // with no plain letters) would tell themselves apart only by their order, so removing one would hand its
+    // id, and every link and pin to it, to the other.
+    let base = id_base(&draft.category, &draft.title);
+    let moved = editing.as_ref().map(|e| id_base(&e.category, &e.title) != base).unwrap_or(true);
+    if moved {
+        if let Some(other) = items.iter().find(|i| editing.as_ref().map(|e| e.id != i.id).unwrap_or(true) && id_base(&i.category, &i.title) == base) {
+            bail!("The name {} is too close to {} in {}: both would be known as {base}. Pick a name that differs in its letters or numbers.", draft.title, other.title, other.category);
+        }
+    }
     let danger = draft.danger.unwrap_or(editing.as_ref().map(|e| e.danger).unwrap_or(false));
     // Keep the exact title when nothing about it changed, so a save leaves the file's own spelling alone.
     let raw_title = match &editing {
@@ -601,11 +744,9 @@ fn apply_save(nodes: &mut Vec<Value>, draft: &Draft) -> Result<Saved> {
             *node_at(nodes, &e.pointer).expect("found above") = node;
         }
         Some(e) => {
-            // Moved to another category: take it out of its group, then add it to the new one.
-            let list = siblings_at(nodes, &e.pointer).ok_or_else(|| anyhow!("The command moved while it was being saved. Try again."))?;
-            list.remove(*e.pointer.last().expect("a found command has a place"));
+            // Moved to another category: take it out of its group (and the groups that leaves empty), then add it to the new one.
+            remove_at(nodes, &e.pointer).ok_or_else(|| anyhow!("The command moved while it was being saved. Try again."))?;
             group_for(nodes, &draft.category).push(node);
-            nodes.retain(|n| n.get("children").is_none() || has_runnable(n) || n.get("title").and_then(|t| t.as_str()) == Some(draft.category.as_str()));
         }
         None => group_for(nodes, &draft.category).push(node),
     }
@@ -671,9 +812,7 @@ fn save_in(dir: &Path, draft: Draft, args: &Value, known: &dyn Fn(&Path) -> bool
 fn apply_delete(nodes: &mut Vec<Value>, id: &str) -> Result<Item> {
     let items = flatten(nodes);
     let item = find(&items, id)?.clone();
-    let list = siblings_at(nodes, &item.pointer).ok_or_else(|| anyhow!("The command moved while it was being removed. Try again."))?;
-    list.remove(*item.pointer.last().expect("a found command has a place"));
-    nodes.retain(|n| n.get("children").is_none() || has_runnable(n));
+    remove_at(nodes, &item.pointer).ok_or_else(|| anyhow!("The command moved while it was being removed. Try again."))?;
     Ok(item)
 }
 
@@ -704,12 +843,17 @@ fn key(title: &str) -> String {
 }
 
 /// Adds the default commands the tree does not have yet and returns how many it added. A default
-/// counts as present when its group already holds a command with the same name or the same text.
-/// Nothing the operator has is changed or removed.
+/// counts as present when its group already holds a command with the same name, or any group holds
+/// one with the same text (the person may have moved it). Nothing the operator has is changed or removed.
 fn import_into(existing: Option<Vec<Value>>, defaults: &[Value]) -> (Vec<Value>, usize) {
-    let Some(mut nodes) = existing else {
+    let Some(nodes) = existing else {
         return (defaults.to_vec(), flatten(defaults).len());
     };
+    let have: HashSet<String> = flatten(&nodes).into_iter().map(|i| i.command).collect();
+    merge_defaults(nodes, defaults, &have)
+}
+
+fn merge_defaults(mut nodes: Vec<Value>, defaults: &[Value], have: &HashSet<String>) -> (Vec<Value>, usize) {
     let mut added = 0;
     for default in defaults {
         let Some(title) = default.get("title").and_then(|t| t.as_str()) else { continue };
@@ -721,12 +865,20 @@ fn import_into(existing: Option<Vec<Value>>, defaults: &[Value]) -> (Vec<Value>,
                 let place = nodes.iter().position(|n| n.get("children").map(|c| c.is_array()).unwrap_or(false) && n.get("title").and_then(|t| t.as_str()) == Some(title));
                 match place {
                     None => {
-                        added += flatten(std::slice::from_ref(default)).len();
-                        nodes.push(default.clone());
+                        let (fresh, n) = merge_defaults(Vec::new(), kids, have);
+                        if n == flatten(std::slice::from_ref(default)).len() {
+                            // All of it is new: the group as shipped, separators included.
+                            nodes.push(default.clone());
+                        } else if n > 0 {
+                            let mut group = default.clone();
+                            group["children"] = Value::Array(fresh);
+                            nodes.push(group);
+                        }
+                        added += n;
                     }
                     Some(index) => {
-                        let have = nodes[index]["children"].as_array().cloned().unwrap_or_default();
-                        let (merged, n) = import_into(Some(have), kids);
+                        let kept = nodes[index]["children"].as_array().cloned().unwrap_or_default();
+                        let (merged, n) = merge_defaults(kept, kids, have);
                         nodes[index]["children"] = Value::Array(merged);
                         added += n;
                     }
@@ -734,10 +886,8 @@ fn import_into(existing: Option<Vec<Value>>, defaults: &[Value]) -> (Vec<Value>,
             }
             None => {
                 let Some(command) = default.get("command").and_then(|c| c.as_str()) else { continue };
-                let present = nodes.iter().any(|n| {
-                    n.get("children").is_none()
-                        && (n.get("title").and_then(|t| t.as_str()).map(key) == Some(key(title)) || n.get("command").and_then(|c| c.as_str()) == Some(command))
-                });
+                let present = have.contains(command)
+                    || nodes.iter().any(|n| n.get("children").is_none() && (n.get("title").and_then(|t| t.as_str()).map(key) == Some(key(title)) || n.get("command").and_then(|c| c.as_str()) == Some(command)));
                 if !present {
                     nodes.push(default.clone());
                     added += 1;
@@ -785,7 +935,7 @@ fn import_in(dir: &Path, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{Duration, TimeZone};
 
     fn sample() -> Vec<Value> {
         serde_json::from_value(json!([
@@ -825,7 +975,9 @@ mod tests {
         assert_eq!(graph.category, "Git");
         assert_eq!(graph.category_path, "Git / More");
         assert!(!graph.report, "an explicit report value wins");
+        assert_eq!(graph.report_from, "file");
         assert!(items[0].report, "git status only prints, so it is a report");
+        assert_eq!(items[0].report_from, "text");
         assert_eq!(items[1].asks_for, ["branch"]);
         assert_eq!(items[5].runs_in, "home");
         assert_eq!(items[6].category, "General");
@@ -862,8 +1014,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write_sample(tmp.path());
         let now = Local.with_ymd_and_hms(2026, 12, 24, 9, 30, 0).unwrap();
-        record_run(tmp.path(), "git status", Some(Path::new("/code/shop")), "git status", now - Duration::days(2)).unwrap();
-        record_run(tmp.path(), "git status", Some(Path::new("/code/blog")), "git status", now).unwrap();
+        // A real project folder with a real report file: only a written report is named.
+        let blog = tmp.path().join("blog");
+        std::fs::create_dir_all(blog.join("docs/reports")).unwrap();
+        let written = blog.join("docs/reports/2026-12-24-blog-status.md");
+        std::fs::write(&written, "# report\n").unwrap();
+        record_run(tmp.path(), "git status", Some(Path::new("/code/shop")), "git status", None, now - Duration::days(2)).unwrap();
+        record_run(tmp.path(), "git status", Some(&blog), "git status", Some(&written), now).unwrap();
 
         let v = list_in(tmp.path());
         assert_eq!(v["available"], true);
@@ -873,13 +1030,27 @@ mod tests {
         assert_eq!(v["categories"][0], json!({ "name": "Git", "count": 4 }));
         let status = &v["commands"][0];
         assert_eq!(status["timesUsed"], 2);
-        assert_eq!(status["lastProject"], "/code/blog");
+        assert_eq!(status["lastProject"], blog.to_string_lossy().to_string());
         assert_eq!(v["commands"][1]["timesUsed"], 0);
         assert!(v["commands"][1]["lastUsed"].is_null());
 
         let d = get_in(tmp.path(), "git/status", now).unwrap();
         assert_eq!(d["history"].as_array().unwrap().len(), 2);
         assert_eq!(d["history"][0]["projectName"], "blog", "newest first");
+        assert_eq!(d["history"][0]["report"], written.to_string_lossy().to_string(), "a report run names the file it wrote");
+        assert!(d["history"][1]["report"].is_null());
+        assert_eq!(d["reportFrom"], "text");
+
+        // Every run across every command, newest first, joined to its command by text.
+        let all = runs_in(tmp.path());
+        assert_eq!(all["available"], true);
+        let runs = all["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["id"], "git/status");
+        assert_eq!(runs[0]["title"], "Status");
+        assert_eq!(runs[0]["projectName"], "blog");
+        assert_eq!(runs[0]["report"], written.to_string_lossy().to_string());
+        assert_eq!(runs[1]["project"], "/code/shop");
         let days = d["byDay"].as_array().unwrap();
         assert_eq!(days.len(), 30);
         assert_eq!(days[29], json!({ "day": "2026-12-24", "runs": 1 }));
@@ -890,11 +1061,46 @@ mod tests {
     }
 
     #[test]
+    fn a_report_that_was_never_written_is_not_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_sample(tmp.path());
+        let now = Local.with_ymd_and_hms(2026, 12, 24, 9, 30, 0).unwrap();
+        let blog = tmp.path().join("blog");
+        std::fs::create_dir_all(&blog).unwrap();
+        // Recorded when the terminal opened; the command failed or is still going, so there is no file.
+        let expected = blog.join("docs/reports/2026-12-24-blog-status.md");
+        record_run(tmp.path(), "git status", Some(&blog), "git status", Some(&expected), now).unwrap();
+        let d = get_in(tmp.path(), "git/status", now).unwrap();
+        assert!(d["history"][0]["report"].is_null(), "a path to nothing is not a report");
+        assert!(runs_in(tmp.path())["runs"][0]["report"].is_null());
+        // Once the file is there, the same run names it.
+        std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        std::fs::write(&expected, "# report\n").unwrap();
+        assert_eq!(get_in(tmp.path(), "git/status", now).unwrap()["history"][0]["report"], expected.to_string_lossy().to_string());
+    }
+
+    #[test]
+    fn runs_of_a_command_that_is_gone_keep_their_text_and_no_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_sample(tmp.path());
+        record_run(tmp.path(), "make it so", None, "make it so", None, Local::now()).unwrap();
+        let all = runs_in(tmp.path());
+        assert_eq!(all["runs"][0]["command"], "make it so");
+        assert!(all["runs"][0]["id"].is_null());
+        assert!(all["runs"][0]["project"].is_null());
+        // No usage file yet: an empty log, not a missing tool.
+        let empty = tempfile::tempdir().unwrap();
+        let none = runs_in(empty.path());
+        assert_eq!(none["available"], true);
+        assert_eq!(none["runs"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
     fn history_is_capped() {
         let tmp = tempfile::tempdir().unwrap();
         let now = Local::now();
         for _ in 0..(HISTORY_CAP + 5) {
-            record_run(tmp.path(), "x", None, "x", now).unwrap();
+            record_run(tmp.path(), "x", None, "x", None, now).unwrap();
         }
         let usage = read_usage(tmp.path());
         assert_eq!(usage["x"].count as usize, HISTORY_CAP + 5);
@@ -940,7 +1146,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write_sample(tmp.path());
         let now = Local::now();
-        record_run(tmp.path(), "git status", project_of(&util::home()), "git status", now).unwrap();
+        record_run(tmp.path(), "git status", project_of(&util::home()), "git status", None, now).unwrap();
         let d = get_in(tmp.path(), "git/status", now).unwrap();
         assert!(d["history"][0]["project"].is_null());
         assert!(d["history"][0]["projectName"].is_null());
@@ -983,9 +1189,9 @@ mod tests {
         assert!(v["preview"]["command"].as_str().unwrap().contains("git status -sb"));
         assert_eq!(std::fs::read_to_string(commands_file(tmp.path())).unwrap(), before, "a preview changes nothing");
 
-        record_run(tmp.path(), "git status", None, "git status", Local::now()).unwrap();
+        record_run(tmp.path(), "git status", None, "git status", None, Local::now()).unwrap();
         // A key typed into a blank is not kept.
-        record_run(tmp.path(), "deploy {{args}}", None, "deploy --token abc123secret", Local::now()).unwrap();
+        record_run(tmp.path(), "deploy {{args}}", None, "deploy --token abc123secret", None, Local::now()).unwrap();
         assert!(!serde_json::to_string(&read_usage(tmp.path())).unwrap().contains("abc123secret"));
         let v = save_in(tmp.path(), d, &json!({ "confirm": true }), &known).unwrap();
         if std::env::var("BOLT_DRY_RUN").map(|v| v == "1").unwrap_or(false) {
@@ -1123,6 +1329,133 @@ mod tests {
         std::fs::write(commands_file(tmp.path()), "[ broken").unwrap();
         assert!(import_in(tmp.path(), &json!({ "confirm": true })).is_err());
         assert_eq!(std::fs::read_to_string(commands_file(tmp.path())).unwrap(), "[ broken");
+    }
+
+    #[test]
+    fn commands_that_share_a_text_keep_their_own_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nodes: Vec<Value> = serde_json::from_value(json!([
+            { "title": "Box", "children": [ { "title": "Open here", "command": "box ." } ] },
+            { "title": "Containers", "children": [ { "title": "Launch here", "command": "box ." } ] }
+        ]))
+        .unwrap();
+        write_tree(tmp.path(), &nodes).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 24, 9, 30, 0).unwrap();
+        record_run_of(tmp.path(), Some("containers/launch-here"), "box .", None, "box .", None, now).unwrap();
+        let v = list_in(tmp.path());
+        assert_eq!(v["commands"][0]["timesUsed"], 0, "a run of the other command is not this one's");
+        assert_eq!(v["commands"][1]["timesUsed"], 1);
+        assert_eq!(v["counts"]["used"], 1);
+        assert_eq!(get_in(tmp.path(), "box/open-here", now).unwrap()["history"].as_array().unwrap().len(), 0);
+        assert_eq!(get_in(tmp.path(), "containers/launch-here", now).unwrap()["history"].as_array().unwrap().len(), 1);
+        let runs = runs_in(tmp.path());
+        assert_eq!(runs["runs"][0]["id"], "containers/launch-here");
+        assert_eq!(runs["runs"][0]["title"], "Launch here");
+        // A run from before ids were kept, or of a command since renamed, goes to the first with the text.
+        record_run(tmp.path(), "box .", None, "box .", None, now).unwrap();
+        record_run_of(tmp.path(), Some("box/old-name"), "box .", None, "box .", None, now).unwrap();
+        let v = list_in(tmp.path());
+        assert_eq!(v["commands"][0]["timesUsed"], 2);
+        assert_eq!(v["commands"][1]["timesUsed"], 1);
+    }
+
+    #[test]
+    fn the_chart_counts_calendar_days() {
+        // Around a daylight saving change, stepping back 24 hours from just after midnight skips a day.
+        let days = chart_days(NaiveDate::from_ymd_opt(2026, 3, 20).unwrap());
+        assert_eq!(days.len(), CHART_DAYS as usize);
+        assert_eq!(days.first().unwrap(), "2026-02-19");
+        assert_eq!(days.last().unwrap(), "2026-03-20");
+        assert!(days.iter().any(|d| d == "2026-03-08"));
+        let dates: Vec<NaiveDate> = days.iter().map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap()).collect();
+        assert!(dates.windows(2).all(|w| w[1] - w[0] == chrono::TimeDelta::days(1)), "one bar per day, none skipped");
+    }
+
+    #[test]
+    fn runs_sort_by_the_moment_not_the_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The clocks went back: 01:30-06:00 is 07:30 UTC, 40 minutes before 01:10-07:00 (08:10 UTC).
+        let usage = json!({ "uptime": { "count": 2, "history": [
+            { "at": "2026-11-01T01:30:00-06:00" },
+            { "at": "2026-11-01T01:10:00-07:00" }
+        ] } });
+        std::fs::write(usage_file(tmp.path()), usage.to_string()).unwrap();
+        let runs = runs_in(tmp.path());
+        assert_eq!(runs["runs"][0]["at"], "2026-11-01T01:10:00-07:00", "the later moment comes first");
+    }
+
+    #[test]
+    fn a_default_moved_to_another_group_is_not_missing() {
+        let defaults: Vec<Value> = serde_json::from_value(json!([
+            { "title": "Local Dev", "children": [ { "title": "List dot files", "command": "ls -lAdt ~/.[^.]*" }, { "title": "Disk", "command": "df -h" } ] },
+            { "title": "Fresh", "children": [ { "title": "Up", "command": "uptime" }, { "title": "Who", "command": "whoami" } ] }
+        ]))
+        .unwrap();
+        let mine: Vec<Value> = serde_json::from_value(json!([
+            { "title": "Local Dev", "children": [ { "title": "Disk", "command": "df -h" } ] },
+            { "title": "Dot files", "children": [ { "title": "Newest dot files", "command": "ls -lAdt ~/.[^.]*" } ] },
+            { "title": "Misc", "children": [ { "title": "Uptime", "command": "uptime" } ] }
+        ]))
+        .unwrap();
+        let (nodes, added) = import_into(Some(mine), &defaults);
+        assert_eq!(added, 1, "only Who is new; the moved commands are already here");
+        let fresh = nodes.iter().find(|n| n["title"] == "Fresh").unwrap();
+        assert_eq!(fresh["children"].as_array().unwrap().len(), 1);
+        assert_eq!(import_into(Some(nodes), &defaults).1, 0);
+    }
+
+    #[test]
+    fn removing_a_command_leaves_other_groups_alone() {
+        let mut nodes: Vec<Value> = serde_json::from_value(json!([
+            { "title": "Later", "children": [] },
+            { "title": "Notes", "children": [ { "title": "-" } ] },
+            { "title": "Git", "children": [
+                { "title": "A", "command": "a" },
+                { "title": "B", "command": "b" },
+                { "title": "More", "children": [ { "title": "C", "command": "c" } ] }
+            ] }
+        ]))
+        .unwrap();
+        apply_delete(&mut nodes, "git/a").unwrap();
+        assert_eq!(nodes[0]["title"], "Later", "an empty group the person made stays");
+        assert_eq!(nodes[1]["title"], "Notes");
+        // A nested group the removal emptied goes with it.
+        apply_delete(&mut nodes, "git/c").unwrap();
+        assert_eq!(nodes[2]["children"].as_array().unwrap().len(), 1);
+        // Moving the last command out takes its group, and only that group.
+        let mv = clean_draft(draft(json!({ "id": "git/b", "title": "B", "category": "Later", "command": "b" })), &known).unwrap();
+        apply_save(&mut nodes, &mv).unwrap();
+        let titles: Vec<&str> = nodes.iter().map(|n| n["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Later", "Notes"]);
+        assert_eq!(nodes[0]["children"][0]["command"], "b");
+    }
+
+    #[test]
+    fn a_name_from_the_file_that_starts_with_a_symbol_can_be_kept() {
+        let mut nodes: Vec<Value> = serde_json::from_value(json!([{ "title": "Dev", "children": [ { "title": "🐳 Docker ps", "command": "docker ps" } ] }])).unwrap();
+        let id = flatten(&nodes)[0].id.clone();
+        let keep = clean_draft(draft(json!({ "id": id, "title": "🐳 Docker ps", "category": "Dev", "command": "docker ps -a" })), &known).unwrap();
+        apply_save(&mut nodes, &keep).unwrap();
+        assert_eq!(nodes[0]["children"][0]["command"], "docker ps -a");
+        let renamed = clean_draft(draft(json!({ "id": id, "title": "🐋 Docker", "category": "Dev", "command": "docker ps" })), &known).unwrap();
+        assert!(apply_save(&mut nodes, &renamed).unwrap_err().to_string().contains("must start with"));
+        assert!(clean_draft(draft(json!({ "title": "🐳 New", "category": "Dev", "command": "x" })), &known).is_err());
+    }
+
+    #[test]
+    fn a_name_that_would_share_an_id_is_refused() {
+        let mut nodes = sample();
+        let close = clean_draft(draft(json!({ "title": "Status!", "category": "Git", "command": "git status -s" })), &known).unwrap();
+        assert!(apply_save(&mut nodes, &close).unwrap_err().to_string().contains("too close to Status"));
+        let moved = clean_draft(draft(json!({ "id": "dev/status", "title": "Status", "category": "Git", "command": "docker ps" })), &known).unwrap();
+        assert!(apply_save(&mut nodes, &moved).is_err());
+        // A file that already has such names can still be edited.
+        let mut dup: Vec<Value> = serde_json::from_value(json!([
+            { "title": "Git", "children": [ { "title": "Status", "command": "a" }, { "title": "status!", "command": "b" } ] }
+        ]))
+        .unwrap();
+        let edit = clean_draft(draft(json!({ "id": "git/status~2", "title": "status!", "category": "Git", "command": "bb" })), &known).unwrap();
+        assert_eq!(apply_save(&mut dup, &edit).unwrap().id, "git/status~2");
     }
 
     #[test]

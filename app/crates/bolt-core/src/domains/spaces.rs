@@ -27,6 +27,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
     match cmd {
         "spaces.list" => run(list),
         "spaces.get" => run(get),
+        "spaces.openings" => run(openings),
         "spaces.options" => run(options),
         "spaces.signins" => Some(signins(args)),
         "spaces.save" => run(save),
@@ -34,6 +35,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "spaces.duplicate" => run(duplicate),
         "spaces.rename" => run(rename),
         "spaces.launch" => run(launch),
+        "spaces.stop" => run(stop),
         "spaces.capture" => run(capture),
         _ => None,
     }
@@ -91,6 +93,18 @@ pub struct Space {
     pub updated: Option<String>,
 }
 
+/// How one step of an opening went. No command text is kept: the command is looked up again each time.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct OpenedStep {
+    id: String,
+    label: String,
+    ok: bool,
+    /// True when nothing was started: it was missing, or already running and left alone.
+    skipped: bool,
+    message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Opened {
@@ -101,6 +115,8 @@ struct Opened {
     failed: usize,
     /// True when only some items were opened.
     partial: bool,
+    /// Each step's outcome. Empty for openings recorded before MacBolt kept them.
+    results: Vec<OpenedStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -159,8 +175,29 @@ impl Env {
         }
         util::read_json(&file)
     }
+    /// The store, or an empty one with the reason when the file cannot be read. For reading only: a
+    /// change must never write over a file the operator could still repair.
+    fn load_or_default(&self) -> (Store, Option<String>) {
+        match self.load() {
+            Ok(store) => (store, None),
+            Err(e) => (Store::default(), Some(format!("{e:#}"))),
+        }
+    }
+    /// The store, for a change. A broken file is an error that says what to do.
+    fn load_for_change(&self) -> Result<Store> {
+        self.load().map_err(|e| anyhow!("Saved spaces could not be read ({e:#}). Repair or remove {} before changing or opening a space.", util::tilde(&self.store_file())))
+    }
     fn write(&self, store: &Store) -> Result<()> {
         util::write_private(&self.store_file(), serde_json::to_string_pretty(store)?.as_bytes())
+    }
+    /// Appends one opening to the file as it is now, so a save, delete or other opening that finished
+    /// while a space was opening is kept. Keeps the newest 2000.
+    fn record_opening(&self, opened: Opened) -> Result<()> {
+        let mut store = self.load_for_change()?;
+        store.opened.push(opened);
+        let extra = store.opened.len().saturating_sub(2000);
+        store.opened.drain(..extra);
+        self.write(&store)
     }
     fn plans(&self) -> HashMap<String, Plan> {
         util::read_json(&self.dir.join("workspaces.json")).unwrap_or_default()
@@ -183,6 +220,19 @@ fn name_of(path: &str) -> String {
 
 fn project_id(path: &str) -> String {
     format!("project:{path}")
+}
+
+/// The same encoding as the page's `encodeURIComponent`, so a `to` path matches the routes.
+fn enc(id: &str) -> String {
+    let mut out = String::with_capacity(id.len() + 8);
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn slug(name: &str) -> String {
@@ -339,8 +389,116 @@ struct Step {
     cwd: Option<String>,
     /// The file the command was read from, when it is a project script or saved command.
     source: Option<String>,
+    /// The full path of that file, for opening it in the editor.
+    source_path: Option<String>,
+    /// The process this step would start again, when it is already running (see `already_up`).
+    running_pid: Option<u32>,
     #[serde(skip)]
     act: Act,
+    /// How to recognise the program this step starts among the live ones, when it starts one.
+    #[serde(skip)]
+    runs: Option<Runs>,
+}
+
+/// What a terminal or server step's program looks like from outside: the line that starts it, the port its
+/// script names, and the program word of the script's own text with its subcommand ("vite" and nothing for
+/// a "dev" script that runs `vite`; "vite" and "preview" for `vite preview`).
+#[derive(Debug, Clone, PartialEq)]
+struct Runs {
+    line: String,
+    port: Option<u16>,
+    word: Option<String>,
+    sub: Option<String>,
+}
+
+/// Words that start a program rather than being one, and script names too common to tell anything apart.
+const RUNNERS: [&str; 22] = ["npx", "pnpm", "pnpx", "npm", "yarn", "bun", "bunx", "run", "exec", "dlx", "cross-env", "dotenv", "env", "sh", "bash", "zsh", "node", "concurrently", "nodemon", "tsx", "ts-node", "--"];
+const COMMON: [&str; 9] = ["dev", "start", "serve", "preview", "watch", "up", "build", "test", "web"];
+
+/// A command-line token as a name: the file name without its folder or extension, in lower case.
+fn norm(token: &str) -> String {
+    let base = token.trim_matches(|c| c == '"' || c == '\'').rsplit('/').next().unwrap_or("");
+    let stem = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_alphanumeric()) => stem,
+        _ => base,
+    };
+    stem.to_lowercase()
+}
+
+/// The port a script names: `--port 1420`, `--port=1420`, `-p 6006` or `PORT=3000`.
+fn named_port(body: &str) -> Option<u16> {
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    for (i, t) in tokens.iter().enumerate() {
+        let next = || tokens.get(i + 1).and_then(|n| n.parse::<u16>().ok());
+        let found = match *t {
+            "--port" | "-p" => next(),
+            _ => t.strip_prefix("--port=").or_else(|| t.strip_prefix("PORT=")).and_then(|n| n.parse::<u16>().ok()),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// The program a script runs, once runners, flags and settings are taken away, and the word after it when
+/// that is a subcommand: ("vite", none) from `vite --host`, ("next", "dev") from `cross-env NODE_ENV=development
+/// next dev -p 3001`, nothing from `pnpm dev`.
+fn program_word(body: &str) -> Option<(String, Option<String>)> {
+    let words: Vec<String> = body.split("&&").next().unwrap_or("").split_whitespace().filter(|t| !t.starts_with('-') && !t.contains('=')).map(norm).collect();
+    let at = words.iter().position(|w| w.len() >= 2 && !RUNNERS.contains(&w.as_str()) && !COMMON.contains(&w.as_str()))?;
+    Some((words[at].clone(), subcommand_after(&words, at)))
+}
+
+/// The word after a program when it names what the program does: a plain word such as `dev`, `preview` or
+/// `start`, not a path, a number or a version in brackets.
+fn subcommand_after(words: &[String], at: usize) -> Option<String> {
+    words.get(at + 1).filter(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '-' || c == ':') && !w.is_empty()).cloned()
+}
+
+impl Runs {
+    fn new(line: &str, body: Option<&str>) -> Runs {
+        let body = body.unwrap_or(line);
+        let (word, sub) = program_word(body).map(|(w, s)| (Some(w), s)).unwrap_or((None, None));
+        Runs { line: line.to_string(), port: named_port(body), word, sub }
+    }
+
+    /// True when `args` is this step's own start line: its program (by name, so `npm-cli.js` is npm and
+    /// `pnpm.cjs` is pnpm) followed by its words (`run` aside) as whole tokens, in order.
+    fn is_start_line(&self, args: &str) -> bool {
+        let mut want = self.line.split_whitespace().map(norm).filter(|w| w != "run" && w != "exec" && !w.is_empty());
+        let Some(program) = want.next() else { return false };
+        let have: Vec<String> = args.split_whitespace().map(norm).collect();
+        let Some(mut at) = have.iter().position(|t| *t == program || t.starts_with(&format!("{program}-"))) else { return false };
+        for w in want {
+            match have[at + 1..].iter().position(|t| *t == w) {
+                Some(i) => at += i + 1,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether `p` is the program this step starts, by one of three signs, surest first: 0, it or a parent
+    /// runs this very start line; 1, it listens on the port the script names; 2, when no port is named, it
+    /// runs the script's program with the same subcommand (`vite` is not `vite preview`).
+    fn matches_at(&self, sign: u8, p: &Proc) -> bool {
+        match sign {
+            0 => p.lineage.iter().any(|args| self.is_start_line(args)),
+            1 => self.port.is_some_and(|port| p.ports.contains(&port)),
+            2 if self.port.is_none() => {
+                let (Some(w), Some(own)) = (&self.word, p.lineage.first()) else { return false };
+                let words: Vec<String> = own.split_whitespace().filter(|t| !t.starts_with('-') && !t.contains('=')).map(norm).collect();
+                words.iter().position(|t| t == w || t.starts_with(&format!("{w}-"))).is_some_and(|at| subcommand_after(&words, at) == self.sub)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn matches(&self, p: &Proc) -> bool {
+        (0..3).any(|sign| self.matches_at(sign, p))
+    }
 }
 
 struct Ctx<'a> {
@@ -467,7 +625,9 @@ fn resolve(ctx: &Ctx, space: &Space, it: &Item) -> Step {
     let mut command = String::new();
     let mut cwd = None;
     let mut source = None;
+    let mut source_path = None;
     let mut act = Act::Nothing;
+    let mut runs: Option<Runs> = None;
     let in_project = pname.as_deref().map(|n| format!(" in {n}")).unwrap_or_default();
 
     match it.kind.as_str() {
@@ -495,6 +655,7 @@ fn resolve(ctx: &Ctx, space: &Space, it: &Item) -> Step {
             };
             let reference = if is_server { Some(format!("script:{}", it.target)) } else { it.command.clone().filter(|c| !c.is_empty()) };
             let mut text: Option<String> = None;
+            let mut body: Option<String> = None;
             let mut what = String::new();
             if let Some(reference) = &reference {
                 if let Some(id) = reference.strip_prefix("script:") {
@@ -503,18 +664,27 @@ fn resolve(ctx: &Ctx, space: &Space, it: &Item) -> Step {
                     match scripts::find(&found, id) {
                         Some(s) => {
                             text = Some(s.command.clone());
+                            body = s.body.clone();
+                            source_path = pdir.map(|p| Path::new(p).join(&s.file).to_string_lossy().to_string());
                             source = Some(s.file.clone());
                         }
                         None if pdir.is_some() => miss(format!("The script {what} is no longer in this project")),
                         None => need_project(&mut miss),
                     }
                 } else if let Some(key) = reference.strip_prefix("saved:") {
-                    what = key.rsplit_once('/').map(|(_, t)| t).unwrap_or(key).to_string();
-                    match ctx.saved.iter().find(|(g, t, _)| format!("{g}/{t}") == key || t == key) {
+                    let found = ctx.saved.iter().find(|(g, t, _)| format!("{g}/{t}") == key || t == key);
+                    // A title can hold a "/" itself ("Ahead / behind upstream"), so the found entry names it.
+                    what = match found {
+                        Some((_, t, _)) => t.clone(),
+                        None => key.split_once('/').map(|(_, t)| t).unwrap_or(key).to_string(),
+                    };
+                    match found {
                         Some((_, _, c)) if c.contains('<') && c.contains('>') => miss(format!("The saved command “{what}” has a blank to fill in, so it cannot run by itself")),
                         Some((_, _, c)) => {
                             text = Some(c.clone());
+                            body = Some(c.clone());
                             source = Some("commands.json".into());
+                            source_path = Some(ctx.env.dir.join("commands.json").to_string_lossy().to_string());
                         }
                         None => miss(format!("The saved command “{what}” is no longer in commands.json")),
                     }
@@ -541,6 +711,7 @@ fn resolve(ctx: &Ctx, space: &Space, it: &Item) -> Step {
                         (Some(n), true) => n.clone(),
                         (None, _) => name_of(&d.to_string_lossy()),
                     };
+                    runs = text.as_deref().map(|t| Runs::new(t, body.as_deref()));
                     act = Act::Terminal { dir: d.clone(), command: text, label: tab };
                 }
             }
@@ -670,7 +841,10 @@ fn resolve(ctx: &Ctx, space: &Space, it: &Item) -> Step {
         command,
         cwd,
         source,
+        source_path,
+        running_pid: None,
         act: if ready { act } else { Act::Nothing },
+        runs: if ready { runs } else { None },
     }
 }
 
@@ -695,14 +869,15 @@ fn last_opened(store: &Store) -> HashMap<&str, (&str, usize)> {
     out
 }
 
-fn list(env: &Env, _args: &Value) -> Result<Value> {
-    // A broken spaces.json is a state to show, not a reason to hide every project's default space.
-    let (store, broken) = match env.load() {
-        Ok(store) => (store, None),
-        Err(e) => (Store::default(), Some(format!("{e:#}"))),
-    };
-    let ctx = Ctx::new(env);
+fn list(env: &Env, args: &Value) -> Result<Value> {
     let running: Vec<Proc> = if env.live { system::running(&env.agent_tools()) } else { vec![] };
+    list_with(env, args, &running)
+}
+
+fn list_with(env: &Env, _args: &Value, running: &[Proc]) -> Result<Value> {
+    // A broken spaces.json is a state to show, not a reason to hide every project's default space.
+    let (store, broken) = env.load_or_default();
+    let ctx = Ctx::new(env);
     let opened = last_opened(&store);
     let mut rows: Vec<Value> = all_spaces(env, &store)
         .par_iter()
@@ -731,6 +906,8 @@ fn list(env: &Env, _args: &Value) -> Result<Value> {
                 "signins": s.signins,
                 "running": live.len(),
                 "ports": live.iter().flat_map(|p| p.ports.iter().copied()).collect::<Vec<u16>>(),
+                // The same programs with their pids, so a port on the screen can lead to its process.
+                "processes": live.iter().map(|p| json!({ "pid": p.pid, "command": p.command, "kind": p.kind, "ports": p.ports })).collect::<Vec<_>>(),
                 "lastOpened": seen.map(|x| x.0),
                 "opens": seen.map(|x| x.1).unwrap_or(0),
             })
@@ -748,6 +925,39 @@ fn list(env: &Env, _args: &Value) -> Result<Value> {
         "file": util::tilde(&env.store_file()),
         "saved": store.spaces.len(),
         "spaces": rows,
+    }))
+}
+
+/// Every opening of every space from MacBolt, newest first: the rows behind the counts on the list.
+fn openings(env: &Env, args: &Value) -> Result<Value> {
+    let (store, broken) = env.load_or_default();
+    let days = util::arg_opt::<i64>(args, "days").unwrap_or(30).clamp(1, 365);
+    let since = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let names: HashMap<&str, &Space> = store.spaces.iter().map(|s| (s.id.as_str(), s)).collect();
+    let rows: Vec<Value> = store
+        .opened
+        .iter()
+        .rev()
+        .filter(|o| o.at >= since)
+        .map(|o| {
+            let project = o.id.strip_prefix("project:").map(str::to_string).or_else(|| names.get(o.id.as_str()).and_then(|s| s.projects.first().cloned()));
+            let mut v = serde_json::to_value(o).unwrap_or(Value::Null);
+            v["project"] = json!(project);
+            v["projectName"] = json!(project.as_deref().map(name_of));
+            // A deleted named space has no page any more; its openings stay, with nowhere to go.
+            let exists = names.contains_key(o.id.as_str()) || o.id.strip_prefix("project:").is_some_and(|p| env.knows(p));
+            v["to"] = if exists { json!(format!("/spaces/{}", enc(&o.id))) } else { Value::Null };
+            v["deleted"] = json!(!exists);
+            v
+        })
+        .collect();
+    Ok(json!({
+        "available": broken.is_none(),
+        "reason": broken.as_ref().map(|e| format!("Saved spaces could not be read: {e}")),
+        "fix": broken.as_ref().map(|_| format!("Repair or remove {}", util::tilde(&env.store_file()))),
+        "file": util::tilde(&env.store_file()),
+        "days": days,
+        "openings": rows,
     }))
 }
 
@@ -772,17 +982,30 @@ fn opens_by_day(opened: &[&Opened], days: i64) -> Vec<Value> {
 }
 
 fn get(env: &Env, args: &Value) -> Result<Value> {
+    let running: Vec<Proc> = if env.live { system::running(&env.agent_tools()) } else { vec![] };
+    get_with(env, args, &running)
+}
+
+fn get_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
-    let store = env.load()?;
-    let loaded = find_space(env, &store, &id)?;
+    // A broken spaces.json still lets a project's default space be seen; saving or opening it says what to repair.
+    let (store, broken) = env.load_or_default();
+    let loaded = find_space(env, &store, &id).map_err(|e| match &broken {
+        Some(why) => anyhow!("{e}. Saved spaces could not be read ({why}), so only project spaces can be shown."),
+        None => e,
+    })?;
     let s = &loaded.space;
     let ctx = Ctx::new(env);
-    let steps: Vec<Step> = s.items.iter().map(|i| resolve(&ctx, s, i)).collect();
+    let mut steps: Vec<Step> = s.items.iter().map(|i| resolve(&ctx, s, i)).collect();
     let wants_signins = env.live && !s.signins.is_empty();
-    let ((running, desk), signed) = rayon::join(
-        || if env.live { rayon::join(|| system::running(&env.agent_tools()), system::desktops) } else { (vec![], Desktops::default()) },
-        || if wants_signins { system::signins(false) } else { vec![] },
+    let (desk, (signed, signins_cached_at)) = rayon::join(
+        || if env.live { system::desktops() } else { Desktops::default() },
+        || if wants_signins { signin_states(false) } else { (vec![], None) },
     );
+    let up: Vec<Option<u32>> = already_up(&steps, running).iter().map(|p| p.map(|p| p.pid)).collect();
+    for (x, pid) in steps.iter_mut().zip(up) {
+        x.running_pid = pid;
+    }
     let mut n = 0;
     let plan: Vec<Value> = steps
         .iter()
@@ -824,7 +1047,9 @@ fn get(env: &Env, args: &Value) -> Result<Value> {
         })
         .collect();
     Ok(json!({
-        "available": true,
+        "available": broken.is_none(),
+        "reason": broken.as_ref().map(|e| format!("Saved spaces could not be read: {e}")),
+        "fix": broken.as_ref().map(|_| format!("Repair or remove {}", util::tilde(&env.store_file()))),
         "space": s,
         "saved": loaded.saved,
         "source": loaded.source,
@@ -834,9 +1059,13 @@ fn get(env: &Env, args: &Value) -> Result<Value> {
         "plan": plan,
         "access": access,
         "signins": signins,
+        "signinsCachedAt": signins_cached_at,
         "running": live,
         "desktops": desk,
+        "desktopsSource": "defaults export com.apple.spaces · defaults export com.apple.symbolichotkeys",
         "terminalApp": util::terminal_app(),
+        "settingsFile": util::tilde(&env.dir.join("settings.json")),
+        "storeExists": env.store_file().exists(),
         "lastOpened": mine.last().map(|o| o.at.clone()),
         "opens": mine.len(),
         "history": history,
@@ -876,10 +1105,68 @@ fn options(env: &Env, args: &Value) -> Result<Value> {
     }))
 }
 
-/// Live sign-in states for gh, vercel and supabase. `{"fresh": true}` skips the one-minute memory.
+const SIGNINS_CACHE: &str = "spaces-signins";
+
+/// The sign-in states, from the five-minute disk cache when it is fresh, else checked now (gh, vercel and
+/// supabase each run with a short timeout; supabase reaches the network). A check that did not finish for
+/// some tool is not cached, so the next read tries again. Returns when the cached copy was read.
+fn signin_states(fresh: bool) -> (Vec<system::Signin>, Option<String>) {
+    if !fresh {
+        if let Some(cached) = super::connections::cache_read(SIGNINS_CACHE, super::connections::CACHE_SECS) {
+            let at = cached["cachedAt"].as_str().map(str::to_string);
+            if let Ok(list) = serde_json::from_value::<Vec<system::Signin>>(cached["signins"].clone()) {
+                return (list, at);
+            }
+        }
+    }
+    let list = system::signins(fresh);
+    keep_signins(&list);
+    (list, None)
+}
+
+/// Caches a check only when it is settled, as Accounts does: every tool answered and none is signed out.
+/// Otherwise the cache goes, so an older copy cannot come back and undo what this check found, and a
+/// sign-in finished in a terminal shows on the next read rather than five minutes later.
+fn keep_signins(list: &[system::Signin]) {
+    if list.iter().any(|s| s.state == "unknown" || s.state == "signedOut") {
+        super::connections::cache_clear(SIGNINS_CACHE);
+    } else {
+        super::connections::cache_write(SIGNINS_CACHE, &json!({ "signins": list }));
+    }
+}
+
+/// What a fresh check found, for the toast: which tools answered and which did not.
+fn signins_outcome(list: &[system::Signin]) -> (bool, String) {
+    let names = |pick: &dyn Fn(&system::Signin) -> bool| -> String {
+        let picked: Vec<&str> = list.iter().filter(|s| pick(s)).map(|s| s.label.as_str()).collect();
+        match picked.split_last() {
+            None => String::new(),
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        }
+    };
+    let answered = names(&|s| s.state != "unknown");
+    let silent = names(&|s| s.state == "unknown");
+    match (answered.is_empty(), silent.is_empty()) {
+        (_, true) => (true, format!("Checked {answered}")),
+        (true, false) => (false, format!("{silent} did not answer in time, so the sign-ins are not known")),
+        (false, false) => (false, format!("{silent} did not answer in time; checked {answered}")),
+    }
+}
+
+/// Live sign-in states for gh, vercel and supabase. `{"refresh": true}` (or `fresh`) checks again now and
+/// says what answered, so the button that asked can report honestly.
 fn signins(args: &Value) -> Result<Value> {
-    let fresh = util::arg_opt::<bool>(args, "fresh").unwrap_or(false);
-    Ok(json!({ "signins": system::signins(fresh) }))
+    let fresh = util::arg_opt::<bool>(args, "fresh").unwrap_or(false) || util::arg_opt::<bool>(args, "refresh").unwrap_or(false);
+    let (list, cached_at) = signin_states(fresh);
+    let mut out = json!({ "signins": list, "cachedAt": cached_at });
+    if fresh {
+        let (ok, message) = signins_outcome(&list);
+        out["done"] = json!(true);
+        out["ok"] = json!(ok);
+        out["message"] = json!(message);
+    }
+    Ok(out)
 }
 
 // ---------- Changing ----------
@@ -1019,7 +1306,7 @@ fn finished(message: &str, id: &str) -> Value {
 
 fn save(env: &Env, args: &Value) -> Result<Value> {
     let raw: Space = util::arg(args, "space")?;
-    let mut store = env.load()?;
+    let mut store = env.load_for_change()?;
     let space = clean(env, &store, raw)?;
     let on = space.items.iter().filter(|i| i.on).count();
     let preview = file_preview(env, format!("Saves the space {} ({} of {} items switched on, {} projects).", space.name, on, space.items.len(), space.projects.len()), false);
@@ -1035,7 +1322,7 @@ fn save(env: &Env, args: &Value) -> Result<Value> {
 
 fn delete(env: &Env, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
-    let mut store = env.load()?;
+    let mut store = env.load_for_change()?;
     let Some(space) = store.spaces.iter().find(|s| s.id == id).cloned() else {
         bail!("There is no saved space with the id {id}. A project's default space has nothing to delete.")
     };
@@ -1054,14 +1341,30 @@ fn delete(env: &Env, args: &Value) -> Result<Value> {
     Ok(finished(&format!("Deleted {}", space.name), &id))
 }
 
+/// The name of the `n`th copy ("<base> copy", then "<base> copy 2"). A made-up name has its base cut so the
+/// whole keeps to the 80 characters a name may have; a name that was asked for (no tag) is left whole, so
+/// one that is too long is refused rather than cut.
+fn copy_name(base: &str, tag: &str, n: usize) -> String {
+    let suffix = if n <= 1 { tag.to_string() } else { format!("{tag} {n}") };
+    if tag.is_empty() {
+        return format!("{base}{suffix}");
+    }
+    let room = 80usize.saturating_sub(suffix.chars().count());
+    let cut: String = base.chars().take(room).collect();
+    format!("{}{suffix}", cut.trim_end())
+}
+
 fn duplicate(env: &Env, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
-    let mut store = env.load()?;
+    let mut store = env.load_for_change()?;
     let mut space = find_space(env, &store, &id)?.space;
     let wanted: Option<String> = util::arg_opt(args, "name");
-    let base = wanted.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{} copy", space.name));
+    let (base, tag) = match wanted.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+        Some(n) => (n, ""),
+        None => (space.name.clone(), " copy"),
+    };
     let taken = |n: &str| store.spaces.iter().any(|s| s.kind == "custom" && s.name.eq_ignore_ascii_case(n));
-    let name = if !taken(&base) { base.clone() } else { (2..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap() };
+    let name = (1..).map(|n| copy_name(&base, tag, n)).find(|n| !taken(n)).unwrap();
     space.id = "new".into();
     space.name = name;
     let copy = clean(env, &store, space)?;
@@ -1079,7 +1382,7 @@ fn duplicate(env: &Env, args: &Value) -> Result<Value> {
 fn rename(env: &Env, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let name: String = util::arg(args, "name")?;
-    let mut store = env.load()?;
+    let mut store = env.load_for_change()?;
     let mut space = find_space(env, &store, &id)?.space;
     let old = space.name.clone();
     space.name = name;
@@ -1102,7 +1405,7 @@ fn capture(env: &Env, args: &Value) -> Result<Value> {
     if !env.knows(&project) {
         bail!("{project} is not one of your projects");
     }
-    let mut store = env.load()?;
+    let mut store = env.load_for_change()?;
     let running: Vec<Proc> = if env.live { system::running(&env.agent_tools()) } else { vec![] };
     let plans = env.plans();
     let mut space = default_space(env, &project, plans.get(&project));
@@ -1151,11 +1454,113 @@ fn capture(env: &Env, args: &Value) -> Result<Value> {
 
 // ---------- Opening ----------
 
+/// For each step, the live program it would start again, when it is already up: the server this very
+/// script started (see `Runs::matches_at`), or an agent session of the same tool in the step's project.
+/// Another listener in the project is not a match: a storybook does not stand in for the dev server, so
+/// the step starts. A live program is claimed by one step at most, the surest sign first, so two steps
+/// that run the same program do not both point at one process. Pages, folders, documents and plain
+/// terminals can open twice.
+fn already_up<'a>(steps: &[Step], running: &'a [Proc]) -> Vec<Option<&'a Proc>> {
+    let mut out: Vec<Option<&'a Proc>> = vec![None; steps.len()];
+    let mut claimed: HashSet<u32> = HashSet::new();
+    for sign in 0..3u8 {
+        for (i, x) in steps.iter().enumerate() {
+            if out[i].is_some() || !x.ready {
+                continue;
+            }
+            let Some(project) = x.project.as_deref() else { continue };
+            let found = running.iter().filter(|p| !claimed.contains(&p.pid) && system::inside(&p.cwd, project)).find(|p| match x.kind.as_str() {
+                "terminal" | "server" => p.kind == "server" && x.runs.as_ref().is_some_and(|r| r.matches_at(sign, p)),
+                "session" => sign == 0 && p.kind == "agent" && session_tool(x).is_some_and(|t| t == p.command),
+                _ => false,
+            });
+            if let Some(p) = found {
+                claimed.insert(p.pid);
+                out[i] = Some(p);
+            }
+        }
+    }
+    out
+}
+
+/// The agent tool a session step starts: the file name of the first word of its own line (not the `cd`
+/// before it, its folders or its prompt), as `session_command` and `Env::agent_tools` name it.
+fn session_tool(x: &Step) -> Option<&str> {
+    match &x.act {
+        Act::Terminal { command: Some(line), .. } => line.split_whitespace().next().map(|t| t.rsplit('/').next().unwrap_or(t)),
+        _ => None,
+    }
+}
+
+fn up_note(p: &Proc) -> String {
+    match (p.kind.as_str(), p.ports.first()) {
+        ("server", Some(port)) => format!("already running on :{port}"),
+        ("server", None) => "already running".to_string(),
+        _ => format!("a {} session is already running there", p.command),
+    }
+}
+
 fn launch(env: &Env, args: &Value) -> Result<Value> {
+    let running: Vec<Proc> = if env.live { system::running(&env.agent_tools()) } else { vec![] };
+    launch_with(env, args, &running)
+}
+
+/// Stops every server and agent running in the space's projects, however they were started, after a preview
+/// that names them.
+fn stop(env: &Env, args: &Value) -> Result<Value> {
+    let running: Vec<Proc> = if env.live { system::running(&env.agent_tools()) } else { vec![] };
+    stop_with(env, args, &running)
+}
+
+fn stop_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
+    let id: String = util::arg(args, "id")?;
+    let (store, _) = env.load_or_default();
+    let loaded = find_space(env, &store, &id)?;
+    let s = &loaded.space;
+    let live: Vec<&Proc> = running.iter().filter(|p| s.projects.iter().any(|f| system::inside(&p.cwd, f))).collect();
+    if live.is_empty() {
+        bail!("Nothing from {} is running, so there is nothing to stop", s.name);
+    }
+    let names: Vec<String> = live
+        .iter()
+        .map(|p| match (p.kind.as_str(), p.ports.first()) {
+            ("server", Some(port)) => format!("{} on :{port}", p.command),
+            _ => format!("{} in {}", p.command, name_of(&p.cwd)),
+        })
+        .collect();
+    let pids: Vec<String> = live.iter().map(|p| p.pid.to_string()).collect();
+    let agents = live.iter().filter(|p| p.kind == "agent").count();
+    let preview = Preview {
+        effect: format!(
+            "Stops {} program{} running in {}: {}.{} Windows, pages and terminals stay open.",
+            live.len(),
+            if live.len() == 1 { "" } else { "s" },
+            s.name,
+            names.join(", "),
+            if agents > 0 { format!(" {agents} agent session{} end{}; resume them later from Sessions.", if agents == 1 { "" } else { "s" }, if agents == 1 { "s" } else { "" }) } else { String::new() }
+        ),
+        command: util::shell_line("kill", &[&["-TERM"][..], &pids.iter().map(String::as_str).collect::<Vec<_>>()[..]].concat()),
+        cwd: None,
+        destructive: true,
+    };
+    if let Some(v) = util::guard(args, &preview) {
+        return Ok(v);
+    }
+    let mut kill_args = vec!["-TERM"];
+    kill_args.extend(pids.iter().map(String::as_str));
+    let out = util::run("/bin/kill", &kill_args, None, 5)?;
+    let message = if out.ok { format!("Stopped {} for {}", names.join(", "), s.name) } else { format!("Some of {} could not be stopped", s.name) };
+    Ok(util::done(&message, Some(&out)))
+}
+
+fn launch_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let only: Option<Vec<String>> = util::arg_opt(args, "only");
-    let mut store = env.load()?;
+    // Read only to find the space: the run below can take minutes (delays, Desktop switches), so the
+    // opening is appended to a copy read again just before the write, never to this one.
+    let store = env.load_for_change()?;
     let loaded = find_space(env, &store, &id)?;
+    drop(store);
     let s = &loaded.space;
     for p in &s.projects {
         if !env.knows(p) {
@@ -1181,6 +1586,8 @@ fn launch(env: &Env, args: &Value) -> Result<Value> {
         bail!("Nothing to open: every item of {} is switched off", s.name);
     }
     let desk = if env.live && steps.iter().any(|x| x.desktop > 0) { system::desktops() } else { Desktops::default() };
+    // The live program each step would start again, matched once and used for the preview and the run.
+    let live: Vec<Option<&Proc>> = already_up(&steps, running);
 
     // The preview: every step with its exact command, and each Desktop switch where one happens.
     let mut lines = Vec::new();
@@ -1196,13 +1603,15 @@ fn launch(env: &Env, args: &Value) -> Result<Value> {
             }
         }
         let wait = if x.delay > 0 { format!("sleep {} && ", x.delay) } else { String::new() };
-        match &x.problem {
-            None => lines.push(format!("{}. {wait}{}", n + 1, x.command)),
-            Some(why) => lines.push(format!("{}. skipped ({}): {why}", n + 1, x.label)),
+        match (&x.problem, live[n]) {
+            (_, Some(p)) => lines.push(format!("{}. left as it is ({}): {}", n + 1, x.label, up_note(p))),
+            (None, None) => lines.push(format!("{}. {wait}{}", n + 1, x.command)),
+            (Some(why), None) => lines.push(format!("{}. skipped ({}): {why}", n + 1, x.label)),
         }
     }
-    let ready = steps.iter().filter(|x| x.ready).count();
-    let skipped = steps.len() - ready;
+    let up = live.iter().filter(|p| p.is_some()).count();
+    let ready = steps.iter().filter(|x| x.ready).count() - up;
+    let skipped = steps.len() - ready - up;
     // A space runs scripts too, so the same scripts that ask on a project's screen ask here.
     let risky = steps.iter().any(|x| x.ready && matches!(&x.act, Act::Terminal { dir, command: Some(c), .. } if super::projects::command_is_risky(dir, c)));
     let preview = Preview {
@@ -1213,7 +1622,12 @@ fn launch(env: &Env, args: &Value) -> Result<Value> {
             s.name,
             if only.is_some() { " (only the selected items)" } else { "" },
             util::terminal_app(),
-            if skipped > 0 { format!(" {skipped} cannot be opened and will be skipped.") } else { String::new() }
+            match (up, skipped) {
+                (0, 0) => String::new(),
+                (u, 0) => format!(" {u} already running and left as {}.", if u == 1 { "it is" } else { "they are" }),
+                (0, k) => format!(" {k} cannot be opened and will be skipped."),
+                (u, k) => format!(" {u} already running and left alone; {k} cannot be opened and will be skipped."),
+            }
         ),
         command: lines.join("\n"),
         cwd: None,
@@ -1228,9 +1642,14 @@ fn launch(env: &Env, args: &Value) -> Result<Value> {
     let mut notes: Vec<String> = Vec::new();
     let mut at = 0i64;
     let mut opened_here = false;
-    for x in &steps {
+    for (x, up) in steps.iter().zip(&live) {
         if !x.ready {
             results.push(json!({ "id": x.id, "label": x.label, "command": x.command, "ok": false, "skipped": true, "message": x.problem }));
+            continue;
+        }
+        if let Some(p) = up {
+            // Starting a second copy would fail on the port or double the agent: leave the live one alone.
+            results.push(json!({ "id": x.id, "label": x.label, "command": x.command, "ok": true, "skipped": true, "message": format!("Left as it is: {}", up_note(p)) }));
             continue;
         }
         if x.delay > 0 {
@@ -1267,11 +1686,24 @@ fn launch(env: &Env, args: &Value) -> Result<Value> {
     }
     notes.dedup();
     let failed = results.iter().filter(|r| r["ok"] == false).count();
-    store.opened.push(Opened { id: s.id.clone(), name: s.name.clone(), at: now(), steps: results.len(), failed, partial: only.is_some() });
-    let extra = store.opened.len().saturating_sub(2000);
-    store.opened.drain(..extra);
-    env.write(&store)?;
+    let kept: Vec<OpenedStep> = results
+        .iter()
+        .map(|r| OpenedStep {
+            id: r["id"].as_str().unwrap_or("").to_string(),
+            label: r["label"].as_str().unwrap_or("").to_string(),
+            ok: r["ok"] == true,
+            skipped: r["skipped"] == true,
+            message: r["message"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+    // To the millisecond: two openings in one second would otherwise share the time that keys and selects them.
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    env.record_opening(Opened { id: s.id.clone(), name: s.name.clone(), at, steps: results.len(), failed, partial: only.is_some(), results: kept })?;
+    let left = results.iter().filter(|r| r["ok"] == true && r["skipped"] == true).count();
     let mut message = if failed == 0 { format!("Opened {}: {} things", s.name, results.len()) } else { format!("Opened {} of {} things for {}", results.len() - failed, results.len(), s.name) };
+    if left > 0 {
+        message.push_str(&format!(" ({left} already running)"));
+    }
     for note in &notes {
         message.push_str(&format!(". {note}"));
     }
@@ -1481,6 +1913,39 @@ mod tests {
     }
 
     #[test]
+    fn what_is_already_running_is_left_alone_and_can_be_stopped_as_one() {
+        let _lock = util::test_lock(); // BOLT_DRY_RUN is set below; the variable is shared by every test
+        let f = fixture();
+        let mut store = f.env.load().unwrap();
+        let space = clean(&f.env, &store, custom(&f)).unwrap();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let dev = Proc { pid: 4242, command: "node".into(), kind: "server".into(), ports: vec![5173], cwd: f.project.clone(), lineage: vec![format!("node {}/node_modules/vite/bin/vite.js", f.project), "node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs run dev".into(), "-zsh".into()] };
+        let agent = Proc { pid: 4243, command: "claude".into(), kind: "agent".into(), ports: vec![], cwd: f.project.clone(), lineage: vec!["claude".into()] };
+        let live = vec![dev, agent];
+
+        let out = launch_with(&f.env, &json!({ "id": "s-launch-week" }), &live).unwrap();
+        let command = out["preview"]["command"].as_str().unwrap();
+        assert!(command.contains("1. left as it is") && command.contains("already running on :5173"), "{command}");
+        assert!(command.contains("2. open https://github.com/me/jobbing/pulls"), "pages still open: {command}");
+        assert!(out["preview"]["effect"].as_str().unwrap().contains("1 already running and left as it is"), "{}", out["preview"]["effect"]);
+        let none = launch_with(&f.env, &json!({ "id": "s-launch-week" }), &[]).unwrap();
+        assert!(none["preview"]["command"].as_str().unwrap().contains("1. cd "), "without the server up, the script runs");
+
+        // Stopping names every live program, asks first, and a dry run never kills anything.
+        assert!(stop_with(&f.env, &json!({ "id": "s-launch-week" }), &[]).unwrap_err().to_string().contains("nothing to stop"));
+        let stop = stop_with(&f.env, &json!({ "id": "s-launch-week" }), &live).unwrap();
+        assert_eq!(stop["preview"]["destructive"], true);
+        assert_eq!(stop["preview"]["command"], "kill -TERM 4242 4243");
+        let effect = stop["preview"]["effect"].as_str().unwrap();
+        assert!(effect.contains("running in Launch week") && effect.contains("node on :5173") && effect.contains("claude in jobbing") && effect.contains("1 agent session ends"), "{effect}");
+        std::env::set_var("BOLT_DRY_RUN", "1");
+        let dry = stop_with(&f.env, &json!({ "id": "s-launch-week", "confirm": true }), &live).unwrap();
+        std::env::remove_var("BOLT_DRY_RUN");
+        assert_eq!(dry["dryRun"], true, "{dry}");
+    }
+
+    #[test]
     fn missing_things_are_reported_not_run() {
         let f = fixture();
         let mut s = custom(&f);
@@ -1547,11 +2012,364 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_still_shows_a_default_space_but_refuses_to_change_or_open_it() {
+        let f = fixture();
+        std::fs::write(f.env.store_file(), "{ not json").unwrap();
+        let id = project_id(&f.project);
+        // Reading a project's default space works and says what is wrong.
+        let out = get(&f.env, &json!({ "id": id })).unwrap();
+        assert_eq!(out["available"], false);
+        assert!(out["reason"].as_str().unwrap().contains("spaces.json"), "{}", out["reason"]);
+        assert!(out["fix"].as_str().unwrap().starts_with("Repair or remove"));
+        assert_eq!(out["space"]["name"], "jobbing");
+        // A saved space cannot be found behind a broken file, and the error says why.
+        let err = get(&f.env, &json!({ "id": "s-launch-week" })).unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        // Opening, saving and duplicating stop before the preview, and never write over the file.
+        for out in [launch(&f.env, &json!({ "id": id })), duplicate(&f.env, &json!({ "id": id })), rename(&f.env, &json!({ "id": id, "name": "X" }))] {
+            let err = out.unwrap_err().to_string();
+            assert!(err.contains("Repair or remove"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(f.env.store_file()).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn list_sends_each_running_program_with_its_pid_and_get_marks_the_step_it_belongs_to() {
+        let f = fixture();
+        let dev = Proc { pid: 4242, command: "node".into(), kind: "server".into(), ports: vec![5173], cwd: f.project.clone(), lineage: vec![format!("node {}/node_modules/vite/bin/vite.js", f.project)] };
+        let out = list_with(&f.env, &json!({}), &[dev.clone()]).unwrap();
+        let row = &out["spaces"][0];
+        assert_eq!(row["running"], 1);
+        assert_eq!(row["ports"], json!([5173]));
+        assert_eq!(row["processes"], json!([{ "pid": 4242, "command": "node", "kind": "server", "ports": [5173] }]));
+
+        let mut store = f.env.load().unwrap();
+        let space = clean(&f.env, &store, custom(&f)).unwrap();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let got = get_with(&f.env, &json!({ "id": "s-launch-week" }), &[dev]).unwrap();
+        let items = got["items"].as_array().unwrap();
+        // The terminal that runs `npm run dev` is the server that is up; the page is not.
+        assert_eq!(items[0]["runningPid"], 4242, "{}", items[0]);
+        assert_eq!(items[1]["runningPid"], Value::Null);
+        assert_eq!(items[0]["sourcePath"], format!("{}/package.json", f.project));
+        assert!(got["desktopsSource"].as_str().unwrap().contains("com.apple.spaces"));
+        assert_eq!(got["available"], true);
+    }
+
+    #[test]
+    fn a_script_is_recognised_by_its_start_line_its_port_or_its_program() {
+        assert_eq!(named_port("vite --host --port 1420"), Some(1420));
+        assert_eq!(named_port("storybook dev -p 6006 --ci"), Some(6006));
+        assert_eq!(named_port("PORT=3000 node server.js"), Some(3000));
+        assert_eq!(named_port("next dev --port=3001"), Some(3001));
+        assert_eq!(named_port("docker run -p 8080:80 img"), None);
+        assert_eq!(named_port("vite"), None);
+        assert_eq!(program_word("vite"), Some(("vite".to_string(), None)));
+        assert_eq!(program_word("vite preview --port 4173"), Some(("vite".to_string(), Some("preview".to_string()))));
+        assert_eq!(program_word("cross-env NODE_ENV=development next dev -p 3001"), Some(("next".to_string(), Some("dev".to_string()))));
+        assert_eq!(program_word("node ./server.js"), Some(("server".to_string(), None)));
+        assert_eq!(program_word("pnpm dev"), None);
+        assert_eq!(program_word("npm run build && npm run start"), None);
+        let dev = Runs::new("pnpm run dev", Some("vite"));
+        assert!(dev.is_start_line("node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs run dev"));
+        assert!(!dev.is_start_line("npm run dev"), "another package manager is another start line; the program word still finds its server");
+        assert!(Runs::new("npm run dev", None).is_start_line("node /usr/local/lib/node_modules/npm/bin/npm-cli.js run dev"));
+        assert!(!dev.is_start_line("node pnpm.cjs run dev:api"), "whole words only");
+        assert!(!dev.is_start_line("node pnpm.cjs run storybook"));
+        assert!(Runs::new("make serve", None).is_start_line("make serve") && !Runs::new("make serve", None).is_start_line("make build"));
+        // A next-server that re-parented to launchd looks the same whether `next dev` or `next start` began it,
+        // so nothing can tell which step it belongs to: no step claims it, and the step starts.
+        let detached = Proc { pid: 7, command: "next-server".into(), kind: "server".into(), ports: vec![3000], cwd: "/p".into(), lineage: vec!["next-server (v16.4.6)".into()] };
+        assert!(!Runs::new("pnpm run dev", Some("next dev")).matches(&detached));
+        assert!(Runs::new("pnpm run dev", Some("next")).matches(&detached), "a script that is just the program is known by its program");
+        assert!(!Runs::new("pnpm run dev", Some("vite")).matches(&detached));
+        assert!(Runs::new("pnpm run preview", Some("vite preview --port 4173")).matches(&Proc { ports: vec![4173], lineage: vec!["node vite.js preview --port 4173".into()], ..Default::default() }));
+        assert!(!Runs::new("pnpm run preview", Some("vite preview --port 4173")).matches(&Proc { ports: vec![5173], lineage: vec!["node vite.js".into()], ..Default::default() }), "the port the script names decides");
+        // The same program with another subcommand is another server: a vite preview is not the dev server.
+        let preview = Proc { ports: vec![4173], lineage: vec!["node /p/node_modules/vite/bin/vite.js preview --port 4173".into()], ..Default::default() };
+        assert!(!Runs::new("pnpm run dev", Some("vite")).matches(&preview));
+        assert!(Runs::new("pnpm run dev", Some("vite")).matches(&Proc { ports: vec![5173], lineage: vec!["node /p/node_modules/vite/bin/vite.js".into()], ..Default::default() }));
+        assert!(!Runs::new("pnpm run dev", Some("next dev")).matches(&Proc { ports: vec![3000], lineage: vec!["node /p/node_modules/next/dist/bin/next start".into()], ..Default::default() }));
+        // Chains as `ps -axww -o pid=,ppid=,command=` shows them on this Mac.
+        let storybook = Proc { ports: vec![3581], lineage: vec!["node /Users/me/sb/node_modules/.bin/storybook dev -p 3581 --ci --no-open".into(), "npm run storybook".into(), "/bin/zsh -c source ~/.zshrc".into()], ..Default::default() };
+        assert!(Runs::new("npm run storybook", Some("storybook dev -p 3581 --ci --no-open")).matches(&storybook));
+        assert!(!Runs::new("npm run dev", Some("vite")).matches(&storybook));
+        let next = Proc { ports: vec![3560], lineage: vec!["next-server (v16.5.3)".into(), "npm exec next start -p 3560".into()], ..Default::default() };
+        assert!(Runs::new("npm run start", Some("next start -p 3560")).matches(&next));
+        assert!(!Runs::new("npm run dev", Some("next dev")).matches(&next), "a production server is not the dev server");
+    }
+
+    #[test]
+    fn one_live_program_is_claimed_by_one_step_only() {
+        let f = fixture();
+        std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"vite","dev:admin":"vite -c admin.config.ts","preview":"vite preview --port 4173"}}"#).unwrap();
+        let mut store = f.env.load().unwrap();
+        let mut space = custom(&f);
+        space.items = vec![item("dev", true, "server", "npm:dev", &f.project, 0), item("admin", true, "server", "npm:dev:admin", &f.project, 0), item("pv", true, "server", "npm:preview", &f.project, 0)];
+        let space = clean(&f.env, &store, space).unwrap();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let proc = |pid: u32, ports: Vec<u16>, lineage: Vec<&str>| Proc { pid, command: "node".into(), kind: "server".into(), ports, cwd: f.project.clone(), lineage: lineage.into_iter().map(String::from).collect() };
+        let pids = |running: &[Proc]| -> Vec<Value> {
+            let got = get_with(&f.env, &json!({ "id": "s-launch-week" }), running).unwrap();
+            ["dev", "admin", "pv"].iter().map(|id| got["items"].as_array().unwrap().iter().find(|i| i["id"] == *id).unwrap()["runningPid"].clone()).collect()
+        };
+        // Only a preview is up: the dev steps start, the preview is left alone.
+        assert_eq!(pids(&[proc(1, vec![4173], vec!["node /p/node_modules/vite/bin/vite.js preview --port 4173"])]), vec![Value::Null, Value::Null, json!(1)]);
+        // One detached vite, two steps that run vite: one of them claims it, never both.
+        let detached = proc(2, vec![5173], vec!["node /p/node_modules/vite/bin/vite.js"]);
+        let got = pids(&[detached.clone()]);
+        assert_eq!(got.iter().filter(|p| **p == json!(2)).count(), 1, "{got:?}");
+        assert_eq!(got[2], Value::Null);
+        // When the parent says which script started it, that step gets it and the other starts.
+        let admin = proc(3, vec![5174], vec!["node /p/node_modules/vite/bin/vite.js -c admin.config.ts", "node /usr/local/lib/node_modules/npm/bin/npm-cli.js run dev:admin"]);
+        assert_eq!(pids(&[admin]), vec![Value::Null, json!(3), Value::Null]);
+        let out = launch_with(&f.env, &json!({ "id": "s-launch-week" }), &[detached]).unwrap();
+        assert!(out["preview"]["effect"].as_str().unwrap().starts_with("Opens 2 things"), "{}", out["preview"]["effect"]);
+    }
+
+    #[test]
+    fn a_step_is_left_alone_only_for_its_own_server_not_for_any_listener_in_the_project() {
+        let f = fixture();
+        std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"vite","storybook":"storybook dev -p 6006","preview":"vite preview --port 4173"}}"#).unwrap();
+        let mut store = f.env.load().unwrap();
+        let mut space = custom(&f);
+        space.items = vec![item("dev", true, "server", "npm:dev", &f.project, 0), item("sb", true, "server", "npm:storybook", &f.project, 0), item("pv", true, "server", "npm:preview", &f.project, 0)];
+        let space = clean(&f.env, &store, space).unwrap();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let proc = |pid: u32, ports: Vec<u16>, lineage: Vec<&str>| Proc { pid, command: "node".into(), kind: "server".into(), ports, cwd: f.project.clone(), lineage: lineage.into_iter().map(String::from).collect() };
+        let vite = proc(1, vec![5173], vec!["node /p/node_modules/vite/bin/vite.js", "node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs run dev", "-zsh"]);
+        let other = proc(2, vec![4000], vec!["node server.js", "-zsh"]);
+
+        // One vite and an unrelated listener: only the dev step is up; storybook and preview start.
+        let got = get_with(&f.env, &json!({ "id": "s-launch-week" }), &[vite.clone(), other.clone()]).unwrap();
+        let pid_of = |id: &str| got["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap()["runningPid"].clone();
+        assert_eq!(pid_of("dev"), json!(1));
+        assert_eq!(pid_of("sb"), Value::Null);
+        assert_eq!(pid_of("pv"), Value::Null);
+        let out = launch_with(&f.env, &json!({ "id": "s-launch-week" }), &[vite.clone(), other.clone()]).unwrap();
+        let command = out["preview"]["command"].as_str().unwrap();
+        assert!(command.contains("1. left as it is (Start dev in jobbing): already running on :5173"), "{command}");
+        assert!(command.contains("2. cd ") && command.contains("npm run storybook") && command.contains("3. cd ") && command.contains("npm run preview"), "{command}");
+        assert!(out["preview"]["effect"].as_str().unwrap().starts_with("Opens 2 things"), "{}", out["preview"]["effect"]);
+
+        // Only the unrelated listener: nothing is left alone, every step starts.
+        let none = launch_with(&f.env, &json!({ "id": "s-launch-week" }), &[other]).unwrap();
+        assert!(none["preview"]["effect"].as_str().unwrap().starts_with("Opens 3 things"), "{}", none["preview"]["effect"]);
+
+        // Storybook up too, started by its own script: each step finds its own process.
+        let sb = proc(3, vec![6006], vec!["node /p/node_modules/.bin/storybook dev -p 6006 --ci", "node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs run storybook", "-zsh"]);
+        let both = get_with(&f.env, &json!({ "id": "s-launch-week" }), &[vite, sb]).unwrap();
+        let items = both["items"].as_array().unwrap();
+        assert_eq!(items.iter().find(|i| i["id"] == "dev").unwrap()["runningPid"], json!(1));
+        assert_eq!(items.iter().find(|i| i["id"] == "sb").unwrap()["runningPid"], json!(3));
+        assert_eq!(items.iter().find(|i| i["id"] == "pv").unwrap()["runningPid"], Value::Null);
+    }
+
+    #[test]
+    fn a_fresh_sign_in_check_says_what_answered() {
+        let signin = |name: &str, label: &str, state: &str| system::Signin { name: name.into(), label: label.into(), state: state.into(), account: None, check: String::new(), fix: None };
+        let all = [signin("gh", "GitHub", "signedIn"), signin("vercel", "Vercel", "signedOut"), signin("supabase", "Supabase", "notInstalled")];
+        assert_eq!(signins_outcome(&all), (true, "Checked GitHub, Vercel and Supabase".to_string()));
+        let one_silent = [signin("gh", "GitHub", "unknown"), signin("vercel", "Vercel", "signedIn"), signin("supabase", "Supabase", "signedIn")];
+        assert_eq!(signins_outcome(&one_silent), (false, "GitHub did not answer in time; checked Vercel and Supabase".to_string()));
+        let silent = [signin("gh", "GitHub", "unknown")];
+        assert_eq!(signins_outcome(&silent), (false, "GitHub did not answer in time, so the sign-ins are not known".to_string()));
+    }
+
+    #[test]
+    fn openings_are_listed_across_spaces_newest_first_with_their_steps() {
+        let f = fixture();
+        let id = project_id(&f.project);
+        let mut store = f.env.load().unwrap();
+        // An opening recorded before MacBolt kept each step reads with no results.
+        let sixty_days_ago = (chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old: Opened = serde_json::from_value(json!({ "id": id, "name": "jobbing", "at": sixty_days_ago, "steps": 2, "failed": 0, "partial": false })).unwrap();
+        assert!(old.results.is_empty());
+        store.opened.push(old);
+        store.opened.push(Opened {
+            id: id.clone(),
+            name: "jobbing".into(),
+            at: now(),
+            steps: 1,
+            failed: 1,
+            partial: true,
+            results: vec![OpenedStep { id: "server".into(), label: "Start dev".into(), ok: false, skipped: true, message: "The script dev is no longer in this project".into() }],
+        });
+        f.env.write(&store).unwrap();
+        let out = openings(&f.env, &json!({ "days": 365 })).unwrap();
+        let rows = out["openings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["failed"], 1);
+        assert_eq!(rows[0]["project"], f.project);
+        assert_eq!(rows[0]["projectName"], "jobbing");
+        assert_eq!(rows[0]["to"], format!("/spaces/{}", enc(&id)));
+        assert_eq!(rows[0]["results"][0]["label"], "Start dev");
+        assert_eq!(rows[1]["results"], json!([]));
+        // The default window leaves out the old one.
+        assert_eq!(openings(&f.env, &json!({})).unwrap()["openings"].as_array().unwrap().len(), 1);
+        // The space's own history carries the same results.
+        let got = get(&f.env, &json!({ "id": id })).unwrap();
+        assert_eq!(got["history"][0]["results"][0]["ok"], false);
+        assert_eq!(got["opens"], 2);
+    }
+
+    #[test]
+    fn signins_come_from_the_disk_cache_when_it_is_fresh() {
+        let _lock = util::test_lock();
+        let data = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", data.path());
+        let list = json!({ "signins": [{ "name": "gh", "label": "GitHub", "state": "signedIn", "account": "octo", "check": "gh auth status", "fix": null }] });
+        super::super::connections::cache_write(SIGNINS_CACHE, &list);
+        // Fresh in the cache: no tool runs, and the answer says when it was read.
+        let out = signins(&json!({})).unwrap();
+        std::env::remove_var("BOLT_DATA_DIR");
+        assert_eq!(out["signins"][0]["account"], "octo");
+        assert!(out["cachedAt"].is_string(), "{out}");
+    }
+
+    #[test]
+    fn a_check_that_is_not_settled_clears_the_cache_so_it_cannot_come_back() {
+        let _lock = util::test_lock();
+        let data = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", data.path());
+        let signin = |state: &str| -> system::Signin { serde_json::from_value(json!({ "name": "vercel", "label": "Vercel", "state": state, "account": null, "check": "vercel whoami", "fix": null })).unwrap() };
+        let cached = || super::super::connections::cache_read(SIGNINS_CACHE, super::super::connections::CACHE_SECS);
+        keep_signins(&[signin("signedIn")]);
+        assert!(cached().is_some(), "a settled check is kept");
+        keep_signins(&[signin("unknown")]);
+        assert!(cached().is_none(), "a check where a tool timed out removes the older copy");
+        keep_signins(&[signin("signedIn")]);
+        keep_signins(&[signin("signedOut")]);
+        let after = cached();
+        std::env::remove_var("BOLT_DATA_DIR");
+        assert!(after.is_none(), "signed out is checked again on every read, so a sign-in shows at once");
+    }
+
+    #[test]
     fn capture_previews_a_space_for_a_known_project_only() {
         let f = fixture();
         let out = capture(&f.env, &json!({ "name": "Now", "project": f.project })).unwrap();
         assert_eq!(out["id"], "s-now");
         assert!(out["preview"]["effect"].as_str().unwrap().contains("jobbing"));
         assert!(capture(&f.env, &json!({ "name": "Now", "project": "/etc" })).is_err());
+    }
+
+    fn opened(id: &str, at: &str) -> Opened {
+        Opened { id: id.into(), name: id.into(), at: at.into(), steps: 1, failed: 0, partial: false, results: vec![] }
+    }
+
+    #[test]
+    fn an_opening_is_added_to_the_file_as_it_is_when_the_run_ends() {
+        // A launch reads the file, then runs for as long as its delays take. What was saved meanwhile stays.
+        let f = fixture();
+        let mut store = f.env.load().unwrap();
+        let space = clean(&f.env, &store, custom(&f)).unwrap();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let mut meanwhile = f.env.load().unwrap();
+        let mut other = custom(&f);
+        other.name = "Saved meanwhile".into();
+        let other = clean(&f.env, &meanwhile, other).unwrap();
+        put(&mut meanwhile, other);
+        meanwhile.opened.push(opened("s-saved-meanwhile", "2026-12-24T10:00:00Z"));
+        f.env.write(&meanwhile).unwrap();
+        f.env.record_opening(opened("s-launch-week", "2026-12-24T10:00:05Z")).unwrap();
+        let after = f.env.load().unwrap();
+        assert_eq!(after.spaces.len(), 2, "the space saved during the launch is kept");
+        assert_eq!(after.opened.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["s-saved-meanwhile", "s-launch-week"]);
+    }
+
+    #[test]
+    fn a_session_step_is_matched_by_its_own_tool_only() {
+        // The tools live in a folder named "claude", so the Codex line holds the word "claude" in its path.
+        let f = fixture();
+        let bin = f._work.path().join("claude");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["claude", "codex"] {
+            std::fs::write(bin.join(tool), "").unwrap();
+        }
+        let settings = json!({ "runtimes": [
+            { "name": "Claude Code", "command": bin.join("claude").to_string_lossy() },
+            { "name": "Codex", "command": bin.join("codex").to_string_lossy() },
+        ] });
+        let env = Env { dir: f.env.dir.clone(), repos: f.env.repos.clone(), apps: f.env.apps.clone(), settings, live: false };
+        let mut session = item("codex", true, "session", "Codex", &f.project, 0);
+        session.mode = Some("new".into());
+        let mut store = env.load().unwrap();
+        let space = clean(&env, &store, Space { items: vec![session], ..custom(&f) }).unwrap();
+        put(&mut store, space);
+        env.write(&store).unwrap();
+        let claude = Proc { pid: 4243, command: "claude".into(), kind: "agent".into(), ports: vec![], cwd: f.project.clone(), lineage: vec!["claude".into()] };
+        let out = launch_with(&env, &json!({ "id": "s-launch-week" }), &[claude]).unwrap();
+        let command = out["preview"]["command"].as_str().unwrap();
+        assert!(!command.contains("left as it is"), "a running Claude does not stand in for Codex: {command}");
+        let codex = Proc { pid: 4244, command: "codex".into(), kind: "agent".into(), ports: vec![], cwd: f.project.clone(), lineage: vec!["codex".into()] };
+        let out = launch_with(&env, &json!({ "id": "s-launch-week" }), &[codex]).unwrap();
+        assert!(out["preview"]["command"].as_str().unwrap().contains("left as it is"), "{}", out["preview"]["command"]);
+    }
+
+    #[test]
+    fn a_long_name_still_duplicates() {
+        let f = fixture();
+        let mut store = f.env.load().unwrap();
+        let long = "x".repeat(78);
+        let space = clean(&f.env, &store, Space { name: long.clone(), ..custom(&f) }).unwrap();
+        let id = space.id.clone();
+        put(&mut store, space);
+        f.env.write(&store).unwrap();
+        let first = duplicate(&f.env, &json!({ "id": id, "confirm": true })).unwrap();
+        assert_eq!(first["done"], true, "{first}");
+        let second = duplicate(&f.env, &json!({ "id": id, "confirm": true })).unwrap();
+        assert_eq!(second["done"], true, "{second}");
+        let names: Vec<String> = f.env.load().unwrap().spaces.iter().map(|s| s.name.clone()).collect();
+        assert!(names.iter().all(|n| n.chars().count() <= 80), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with(" copy")) && names.iter().any(|n| n.ends_with(" copy 2")), "{names:?}");
+        assert_eq!(copy_name("a b", " copy", 1), "a b copy");
+        assert_eq!(copy_name("Mine", "", 2), "Mine 2");
+        // A name that was asked for is never cut: too long is an error, as for any other name.
+        assert!(duplicate(&f.env, &json!({ "id": id, "name": "y".repeat(81) })).is_err());
+    }
+
+    #[test]
+    fn a_saved_command_with_a_slash_in_its_title_is_named_in_full() {
+        let f = fixture();
+        let tree = json!([{ "title": "Status & Inspect", "children": [{ "title": "Ahead / behind upstream", "command": "git status -sb" }] }]);
+        std::fs::write(f.env.dir.join("commands.json"), tree.to_string()).unwrap();
+        let mut term = item("t", true, "terminal", "", &f.project, 0);
+        term.command = Some("saved:Status & Inspect/Ahead / behind upstream".into());
+        let space = Space { items: vec![term.clone()], ..custom(&f) };
+        let step = resolve(&Ctx::new(&f.env), &space, &term);
+        assert!(step.label.ends_with(": Ahead / behind upstream"), "{}", step.label);
+        assert!(step.ready, "{:?}", step.problem);
+        std::fs::write(f.env.dir.join("commands.json"), "[]").unwrap();
+        let gone = resolve(&Ctx::new(&f.env), &space, &term);
+        assert!(gone.problem.as_deref().unwrap().contains("“Ahead / behind upstream”"), "{:?}", gone.problem);
+    }
+
+    #[test]
+    fn openings_of_a_deleted_space_lead_nowhere() {
+        let f = fixture();
+        let mut store = f.env.load().unwrap();
+        let now = now();
+        store.opened.push(opened("s-gone", &now));
+        store.opened.push(opened(&project_id(&f.project), &now));
+        f.env.write(&store).unwrap();
+        let out = openings(&f.env, &json!({})).unwrap();
+        let rows = out["openings"].as_array().unwrap();
+        let gone = rows.iter().find(|r| r["id"] == "s-gone").unwrap();
+        assert!(gone["to"].is_null() && gone["deleted"] == true, "{gone}");
+        let project = rows.iter().find(|r| r["id"] == project_id(&f.project).as_str()).unwrap();
+        assert!(project["to"].as_str().unwrap().starts_with("/spaces/") && project["deleted"] == false, "{project}");
+    }
+
+    #[test]
+    fn the_space_says_whether_spaces_json_exists_yet() {
+        let f = fixture();
+        assert_eq!(get(&f.env, &json!({ "id": project_id(&f.project) })).unwrap()["storeExists"], false);
+        f.env.write(&f.env.load().unwrap()).unwrap();
+        assert_eq!(get(&f.env, &json!({ "id": project_id(&f.project) })).unwrap()["storeExists"], true);
     }
 }

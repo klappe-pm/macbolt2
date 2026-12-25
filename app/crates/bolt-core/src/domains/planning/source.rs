@@ -14,6 +14,8 @@ const SKIP_DIRS: &[&str] = &[
 ];
 /// The newest files kept from a `plans/` or `tasks/` folder of one project.
 pub const FOLDER_CAP: usize = 25;
+/// The cap when the person asks for every file of a folder (`plan.list {allFiles: true}`): still bounded.
+pub const FOLDER_CAP_ALL: usize = 400;
 /// Files larger than this are not plan files a person reads.
 const MAX_BYTES: u64 = 600_000;
 
@@ -32,13 +34,20 @@ pub fn repos() -> Vec<PathBuf> {
 }
 
 /// The project a path from the page belongs to, when it is one of the operator's.
+/// The path is canonical.
 pub fn project_of(path: &Path) -> Option<PathBuf> {
+    project_of_listed(path).map(|(_, real)| real)
+}
+
+/// The project a path belongs to, as `(listed, canonical)`: the path `repos()` gives it, which the lists use
+/// in ids and links, and its canonical form, for checking that a path is inside it.
+pub fn project_of_listed(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let real = path.canonicalize().ok()?;
-    let mut best: Option<PathBuf> = None;
+    let mut best: Option<(PathBuf, PathBuf)> = None;
     for repo in repos() {
         let Ok(rc) = repo.canonicalize() else { continue };
-        if real.starts_with(&rc) && best.as_ref().map(|b| rc.components().count() > b.components().count()).unwrap_or(true) {
-            best = Some(rc);
+        if real.starts_with(&rc) && best.as_ref().map(|b| rc.components().count() > b.1.components().count()).unwrap_or(true) {
+            best = Some((repo, rc));
         }
     }
     best
@@ -69,6 +78,11 @@ pub struct Found {
 /// Plan files (`PLAN.md`, `ROADMAP.md`, `*-plan.md`, `plans/**/*.md`, `docs/plans/**/*.md`) or task files
 /// (`TODO.md`, `TASKS.md`, `tasks/*.md`) of one project, at most three folders deep.
 pub fn find_files(repo: &Path, want: Want) -> Found {
+    find_files_capped(repo, want, FOLDER_CAP)
+}
+
+/// `find_files` with the folder cap chosen by the caller: the newest `cap` files of a plans or tasks folder are kept.
+pub fn find_files_capped(repo: &Path, want: Want, cap: usize) -> Found {
     let folder = match want {
         Want::Plans => "plans",
         Want::Tasks => "tasks",
@@ -115,8 +129,8 @@ pub fn find_files(repo: &Path, want: Want) -> Found {
         }
     }
     in_folder.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let skipped = in_folder.len().saturating_sub(FOLDER_CAP);
-    named.extend(in_folder.into_iter().take(FOLDER_CAP).map(|(_, p)| p));
+    let skipped = in_folder.len().saturating_sub(cap);
+    named.extend(in_folder.into_iter().take(cap).map(|(_, p)| p));
     named.sort();
     named.dedup();
     Found { files: named, skipped }
@@ -162,16 +176,26 @@ impl Located {
     }
 }
 
-/// Finds the item an id names. The file must be a plan or task file of one of the operator's projects,
-/// and the line must still say what it said when it was listed (or have moved, unchanged, to one other line).
+/// The widest cap a list can be asked for: `plan.list {allFiles: true}` lifts the plan cap, and every row
+/// it lists must resolve; no list shows task files past the usual cap, so a task id reaches no further.
+pub fn listable_cap(want: Want) -> usize {
+    match want {
+        Want::Plans => FOLDER_CAP_ALL,
+        Want::Tasks => FOLDER_CAP,
+    }
+}
+
+/// Finds the item an id names. The file must be a plan or task file of one of the operator's projects
+/// (one a list can show), and the line must still say what it said when it was listed (or have moved,
+/// unchanged, to one other line).
 pub fn locate(id: &str, want: Want) -> Result<Located> {
     let (file, line, mark) = split_id(id)?;
-    let repo = project_of(&file).ok_or_else(|| anyhow!("{} is not inside one of your projects", util::tilde(&file)))?;
+    let (repo, _) = project_of_listed(&file).ok_or_else(|| anyhow!("{} is not inside one of your projects", util::tilde(&file)))?;
     let real = file.canonicalize().with_context(|| format!("{} is gone", util::tilde(&file)))?;
-    let listed = find_files(&repo, want).files.iter().any(|f| f.canonicalize().map(|c| c == real).unwrap_or(false));
-    if !listed {
+    // The file as the list names it (under the project path `repos()` gives), so ids and links agree with the row.
+    let Some(listed) = find_files_capped(&repo, want, listable_cap(want)).files.into_iter().find(|f| f.canonicalize().map(|c| c == real).unwrap_or(false)) else {
         return Err(anyhow!("{} is not a {} file MacBolt reads", util::tilde(&file), if want == Want::Plans { "plan" } else { "task" }));
-    }
+    };
     let text = std::fs::read_to_string(&real).with_context(|| format!("could not read {}", util::tilde(&real)))?;
     let items = parse::parse_plan(&text, today());
     let same = |i: &Item| parse::fingerprint(&i.text) == mark;
@@ -186,7 +210,7 @@ pub fn locate(id: &str, want: Want) -> Result<Located> {
             }
         }
     };
-    Ok(Located { repo, file: real, text, items, at })
+    Ok(Located { repo, file: listed, text, items, at })
 }
 
 /// Replaces one line of a file, only if it still reads exactly `expect`. Keeps the file's line endings
@@ -396,6 +420,9 @@ mod tests {
         }
         let many = find_files(root, Want::Plans);
         assert_eq!(many.skipped, 6);
+        let every = find_files_capped(root, Want::Plans, FOLDER_CAP_ALL);
+        assert_eq!(every.skipped, 0);
+        assert_eq!(every.files.len(), many.files.len() + 6);
     }
 
     #[test]

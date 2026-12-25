@@ -6,9 +6,16 @@ import { defineConfig, type Plugin } from "vite";
 
 const host = process.env.TAURI_DEV_HOST;
 
+/** True for a connection from this Mac itself. */
+export function isLoopback(address: string | undefined): boolean {
+  if (!address) return false;
+  const v4 = address.startsWith("::ffff:") ? address.slice(7) : address;
+  return v4 === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
+
 /**
  * Development only: lets the page in a plain browser reach the same Rust commands the app uses,
- * by running `boltctl`. Never part of the built app. Bound to this machine by Vite's dev server.
+ * by running `boltctl`. Never part of the built app. Answers only connections from this Mac.
  */
 function boltBridge(): Plugin {
   const bin = path.resolve(import.meta.dirname, "target/debug/boltctl");
@@ -25,6 +32,20 @@ function boltBridge(): Plugin {
         if (!req.headers["content-type"]?.startsWith("application/json")) {
           res.statusCode = 415;
           return res.end();
+        }
+        // Only this Mac: with TAURI_DEV_HOST the server listens on the network, and a client that is not
+        // a browser sends neither header checked below.
+        if (!isLoopback(req.socket.remoteAddress)) {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({ error: "only this Mac may call this" }));
+        }
+        // Only the page itself: a request from another site or a cross-site fetch is refused.
+        const site = req.headers["sec-fetch-site"];
+        const origin = req.headers.origin;
+        const sameOrigin = (!site || site === "same-origin" || site === "none") && (!origin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin));
+        if (!sameOrigin) {
+          res.statusCode = 403;
+          return res.end(JSON.stringify({ error: "only the MacBolt page may call this" }));
         }
         let body = "";
         req.on("data", (c) => (body += c));

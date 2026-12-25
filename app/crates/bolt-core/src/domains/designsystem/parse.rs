@@ -117,15 +117,19 @@ pub fn commits_by_day(log: &str) -> Vec<(String, u64)> {
     days.into_iter().collect()
 }
 
-/// The same days with the quiet ones between them as zeros, so a chart's axis is true to time. At most `max` days.
-pub fn fill_days(days: Vec<(String, u64)>, max: i64) -> Vec<(String, u64)> {
+/// The same days with the quiet ones between them as zeros, so a chart's axis is true to time: the `max` days up to
+/// `today` (or the last commit, when its date is later), from the first commit in that window. Nothing when no
+/// commit falls inside it, so "the last 90 days" never shows older work as recent.
+pub fn fill_days(days: Vec<(String, u64)>, max: i64, today: chrono::NaiveDate) -> Vec<(String, u64)> {
     let parse = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
-    let (Some(first), Some(last)) = (days.first().and_then(|d| parse(&d.0)), days.last().and_then(|d| parse(&d.0))) else { return days };
+    let Some(last) = days.last().and_then(|d| parse(&d.0)) else { return days };
+    let end = today.max(last);
+    let window = end - chrono::Duration::days(max - 1);
+    let Some(first) = days.iter().filter_map(|d| parse(&d.0)).find(|d| *d >= window) else { return Vec::new() };
     let counts: BTreeMap<String, u64> = days.into_iter().collect();
-    let start = first.max(last - chrono::Duration::days(max - 1));
-    start
+    first
         .iter_days()
-        .take_while(|d| *d <= last)
+        .take_while(|d| *d <= end)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .map(|d| {
             let n = counts.get(&d).copied().unwrap_or(0);
@@ -408,9 +412,20 @@ mod tests {
 
     #[test]
     fn counts_commits_per_day() {
-        let filled = fill_days(vec![("2026-11-15".into(), 2), ("2026-11-18".into(), 1)], 90);
+        let day = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap();
+        let filled = fill_days(vec![("2026-11-15".into(), 2), ("2026-11-18".into(), 1)], 90, day("2026-11-18"));
         assert_eq!(filled.iter().map(|d| d.1).collect::<Vec<_>>(), vec![2, 0, 0, 1]);
-        assert_eq!(fill_days(filled, 2), vec![("2026-11-17".to_string(), 0), ("2026-11-18".to_string(), 1)]);
+        assert_eq!(fill_days(filled, 2, day("2026-11-18")), vec![("2026-11-17".to_string(), 0), ("2026-11-18".to_string(), 1)]);
+        // The series runs to today, with the quiet days since the last commit as zeros.
+        let to_today = fill_days(vec![("2026-11-15".into(), 2), ("2026-11-18".into(), 1)], 90, day("2026-11-20"));
+        assert_eq!(to_today.last().unwrap(), &("2026-11-20".to_string(), 0));
+        assert_eq!(to_today.len(), 6);
+        // A commit older than the window is left out, and the window counts back from today, not from it.
+        let window = fill_days(vec![("2026-01-01".into(), 4), ("2026-12-20".into(), 1)], 90, day("2026-12-24"));
+        assert_eq!(window.first().unwrap(), &("2026-12-20".to_string(), 1));
+        assert_eq!(window.len(), 5);
+        // Nothing inside the last 90 days: nothing to chart.
+        assert!(fill_days(vec![("2026-06-01".into(), 3)], 90, day("2026-12-24")).is_empty());
         assert_eq!(commits_by_day("2026-11-18\n2026-11-15\n2026-11-15\nnoise\n"), vec![("2026-11-15".to_string(), 2), ("2026-11-18".to_string(), 1)]);
     }
 

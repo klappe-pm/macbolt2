@@ -25,6 +25,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
 static REF: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z]{20}$").unwrap());
 static MIGRATION: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\d{14})_(.+)\.sql$").unwrap());
 static NUMBERED: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\d{1,13})_(.+)\.sql$").unwrap());
+static FUNCTION_SLUG: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,63}$").unwrap());
 
 fn sign_in_action() -> Value {
     json!({ "label": "Sign in to Supabase", "kind": "launch", "cmd": "accounts.signIn", "args": { "id": "supabase" }, "tone": "primary" })
@@ -269,12 +270,22 @@ fn local_migrations(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// Migration files written per day, oldest first.
+/// Migration files written per day, oldest first. A day is a day on this Mac, as the screen's chart and its
+/// `?day=` filter count it, not the UTC day of a timestamped file name.
 pub(crate) fn migrations_by_day(migrations: &[Value]) -> Vec<Value> {
+    migrations_by_day_in(migrations, &chrono::Local)
+}
+
+fn migrations_by_day_in<Tz: chrono::TimeZone>(migrations: &[Value], tz: &Tz) -> Vec<Value> {
     let mut days: BTreeMap<String, u32> = BTreeMap::new();
     for m in migrations {
-        if let Some(day) = m.get("writtenAt").and_then(|w| w.as_str()).and_then(|w| w.get(0..10)) {
-            *days.entry(day.to_string()).or_default() += 1;
+        let Some(at) = m.get("writtenAt").and_then(|w| w.as_str()) else { continue };
+        let day = match chrono::DateTime::parse_from_rfc3339(at) {
+            Ok(t) => Some(t.with_timezone(tz).date_naive().format("%Y-%m-%d").to_string()),
+            Err(_) => at.get(0..10).map(|d| d.to_string()),
+        };
+        if let Some(day) = day {
+            *days.entry(day).or_default() += 1;
         }
     }
     days.into_iter().map(|(day, files)| json!({ "day": day, "files": files })).collect()
@@ -295,12 +306,23 @@ fn get(args: &Value) -> Result<Value> {
         state["ref"] = json!(project_ref);
         return Ok(state);
     }
-    let row = list
+    // A ref the account does not list (a branch of another project, a project in another org) is a state the
+    // screen can show, with the dashboard as the way on, not a failure.
+    let Some(row) = list
         .get("projects")
         .and_then(|p| p.as_array())
         .and_then(|l| l.iter().find(|r| r["ref"].as_str() == Some(project_ref.as_str())))
         .cloned()
-        .ok_or_else(|| anyhow!("The signed-in Supabase account has no project {project_ref}"))?;
+    else {
+        return Ok(json!({
+            "available": true,
+            "found": false,
+            "ref": project_ref,
+            "reason": format!("The signed-in Supabase account does not list a project {project_ref}."),
+            "readWith": "supabase projects list --output json",
+            "readAt": now_iso(),
+        }));
+    };
     let remote = format!("--remote={project_ref}");
     let (branches, functions) = rayon::join(
         || cli(&["branches", "list", &remote, "--output", "json"]),
@@ -317,16 +339,25 @@ fn get(args: &Value) -> Result<Value> {
         Ok(Err(state)) => (vec![], state["reason"].as_str().map(|s| s.to_string())),
         Err(e) => (vec![], Some(e.to_string())),
     };
-    let migrations = row["project"].as_str().and(row["linkedDir"].as_str()).map(|d| local_migrations(&util::expand(d))).unwrap_or_default();
+    let mut migrations = row["project"].as_str().and(row["linkedDir"].as_str()).map(|d| local_migrations(&util::expand(d))).unwrap_or_default();
+    let mut days = migrations_by_day(&migrations);
+    let mut branch_list = branch_list;
+    let mut function_list = function_list;
+    // Every sub-row names the project it belongs to, so a row on its own (a view panel) still leads back.
+    let owner = [("projectRef", json!(project_ref)), ("project", row["project"].clone()), ("projectName", row["projectName"].clone())];
+    for rows in [&mut branch_list, &mut function_list, &mut migrations, &mut days] {
+        tag(rows, &owner);
+    }
     let data = json!({
         "available": true,
+        "found": true,
         "project": row,
         "branches": branch_list,
         "branchesNote": branch_note,
         "functions": function_list,
         "functionsNote": function_note,
         "migrations": migrations,
-        "migrationsByDay": migrations_by_day(&migrations),
+        "migrationsByDay": days,
         "remoteMigrations": {
             "available": false,
             "reason": "Reading the hosted migration history needs a database login, which MacBolt does not make. This list is the files on this Mac.",
@@ -339,11 +370,44 @@ fn get(args: &Value) -> Result<Value> {
     Ok(data)
 }
 
+/// Puts the parent's ids on every sub-row.
+fn tag(rows: &mut [Value], extra: &[(&str, Value)]) {
+    for row in rows.iter_mut() {
+        if let Some(obj) = row.as_object_mut() {
+            for (key, value) in extra {
+                obj.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+}
+
+/// `supabase.open {ref, function?}`: the project's dashboard page, or one edge function's page on it. The function
+/// must be one the project's last read listed; the slug is checked before it goes into an address.
 fn open(args: &Value) -> Result<Value> {
     let project_ref = checked_ref(args)?;
-    let url = format!("https://supabase.com/dashboard/project/{project_ref}");
+    let function: Option<String> = arg_opt(args, "function");
+    let url = match &function {
+        Some(slug) => {
+            if !FUNCTION_SLUG.is_match(slug) {
+                return Err(anyhow!("That is not an edge function name"));
+            }
+            let detail = match cache_read(&format!("supabase-{project_ref}"), 60 * 60 * 24) {
+                Some(c) => c,
+                None => get(&json!({ "ref": project_ref }))?,
+            };
+            let listed = detail.get("functions").and_then(|f| f.as_array()).map(|l| l.iter().any(|f| f["slug"].as_str() == Some(slug.as_str()))).unwrap_or(false);
+            if !listed {
+                return Err(anyhow!("{project_ref} has no edge function called {slug}"));
+            }
+            format!("https://supabase.com/dashboard/project/{project_ref}/functions/{slug}")
+        }
+        None => format!("https://supabase.com/dashboard/project/{project_ref}"),
+    };
     let preview = util::Preview {
-        effect: format!("Opens the Supabase dashboard for {project_ref} in your browser."),
+        effect: match &function {
+            Some(slug) => format!("Opens the {slug} edge function of {project_ref} on the Supabase dashboard."),
+            None => format!("Opens the Supabase dashboard for {project_ref} in your browser."),
+        },
         command: util::shell_line("open", &[&url]),
         cwd: None,
         destructive: false,
@@ -443,7 +507,16 @@ mod tests {
         let m = local_migrations(dir.path());
         assert_eq!(m.len(), 3);
         assert_eq!(m[0]["file"], "20260103090000_fix.sql");
-        assert_eq!(migrations_by_day(&m), vec![json!({ "day": "2026-01-01", "files": 2 }), json!({ "day": "2026-01-03", "files": 1 })]);
+        assert_eq!(migrations_by_day_in(&m, &chrono::Utc), vec![json!({ "day": "2026-01-01", "files": 2 }), json!({ "day": "2026-01-03", "files": 1 })]);
+        // 03:00 UTC on the 25th is still the 24th in Los Angeles, where the screen's ?day= filter counts it.
+        let la = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let early = [json!({ "writtenAt": "2026-12-25T03:00:00Z" }), json!({ "writtenAt": "2026-12-07T10:00:00-07:00" })];
+        assert_eq!(migrations_by_day_in(&early, &la), vec![json!({ "day": "2026-12-07", "files": 1 }), json!({ "day": "2026-12-24", "files": 1 })]);
+        // The same, from a real file name as `local_migrations` reads it.
+        let late = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(late.path().join("supabase/migrations")).unwrap();
+        std::fs::write(late.path().join("supabase/migrations/20261225030000_x.sql"), "select 1;").unwrap();
+        assert_eq!(migrations_by_day_in(&local_migrations(late.path()), &la), vec![json!({ "day": "2026-12-24", "files": 1 })]);
     }
 
     #[test]
@@ -454,5 +527,27 @@ mod tests {
         assert_eq!(v["preview"]["command"], "open https://supabase.com/dashboard/project/abcdefghijklmnopqrst");
         assert!(v.get("done").is_none());
         assert!(link(&json!({ "dir": "/etc" })).is_err());
+        assert!(open(&json!({ "ref": "abcdefghijklmnopqrst", "function": "../x" })).is_err());
+    }
+
+    #[test]
+    fn a_function_page_opens_only_for_a_listed_function() {
+        let _g = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", dir.path());
+        super::super::cache_write("supabase-abcdefghijklmnopqrst", &json!({ "functions": [{ "slug": "hello" }] }));
+        let v = open(&json!({ "ref": "abcdefghijklmnopqrst", "function": "hello" })).unwrap();
+        assert_eq!(v["preview"]["command"], "open https://supabase.com/dashboard/project/abcdefghijklmnopqrst/functions/hello");
+        assert!(v.get("done").is_none());
+        assert!(open(&json!({ "ref": "abcdefghijklmnopqrst", "function": "other" })).is_err());
+        std::env::remove_var("BOLT_DATA_DIR");
+    }
+
+    #[test]
+    fn sub_rows_carry_their_project() {
+        let mut rows = vec![json!({ "file": "a.sql" })];
+        tag(&mut rows, &[("projectRef", json!("abcdefghijklmnopqrst")), ("project", Value::Null)]);
+        assert_eq!(rows[0]["projectRef"], "abcdefghijklmnopqrst");
+        assert!(rows[0]["project"].is_null());
     }
 }

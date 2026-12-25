@@ -168,11 +168,37 @@ pub fn flow(title: &str, runtime_line: &str, tone: &str, agents: &[Value]) -> Va
     json!({ "nodes": nodes, "edges": edges })
 }
 
-/// One page of the timeline, newest first. `role` ("You", "Agent", "Tool") and `q` (text to find) narrow it.
-pub fn timeline(p: &Parsed, offset: usize, limit: usize, role: Option<&str>, q: Option<&str>) -> Value {
+/// What narrows a timeline: who spoke, text to find, and a span of time (ISO 8601, `from` inclusive, `to`
+/// exclusive) such as the hour or day behind a bar of the activity chart.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Narrow<'a> {
+    pub role: Option<&'a str>,
+    pub q: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    /// One tool's calls: entries reading exactly `<tool>` or `<tool>: …`, so `Read` does not also find
+    /// `Bash: Read the log`. The count beside a tool in the record's tool table is this many entries.
+    pub tool: Option<&'a str>,
+}
+
+/// One page of the timeline, newest first, narrowed by `n`. Each entry says which line of the transcript
+/// it came from, so the page can open the file there.
+pub fn timeline(p: &Parsed, offset: usize, limit: usize, n: &Narrow) -> Value {
     let limit = limit.clamp(1, 300);
-    let needle = q.map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty());
-    let keep = |e: &&super::model::Entry| role.map(|r| e.role == r).unwrap_or(true) && needle.as_ref().map(|n| e.text.to_lowercase().contains(n)).unwrap_or(true);
+    let needle = n.q.map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty());
+    let from = n.from.and_then(super::model::parse_time);
+    let to = n.to.and_then(super::model::parse_time);
+    let keep = |e: &&super::model::Entry| {
+        let in_span = match (from, to) {
+            (None, None) => true,
+            _ => match super::model::parse_time(&e.time) {
+                Some(t) => from.map(|f| t >= f).unwrap_or(true) && to.map(|z| t < z).unwrap_or(true),
+                None => false,
+            },
+        };
+        let of_tool = n.tool.map(|t| e.role == "Tool" && (e.text == t || e.text.strip_prefix(t).is_some_and(|rest| rest.starts_with(": ")))).unwrap_or(true);
+        n.role.map(|r| e.role == r).unwrap_or(true) && needle.as_ref().map(|x| e.text.to_lowercase().contains(x)).unwrap_or(true) && in_span && of_tool
+    };
     let total = p.timeline.iter().filter(keep).count();
     let entries: Vec<Value> = p
         .timeline
@@ -182,7 +208,7 @@ pub fn timeline(p: &Parsed, offset: usize, limit: usize, role: Option<&str>, q: 
         .filter(|(_, e)| keep(e))
         .skip(offset)
         .take(limit)
-        .map(|(i, e)| json!({ "n": i + 1, "role": e.role, "time": e.time, "text": e.text }))
+        .map(|(i, e)| json!({ "n": i + 1, "role": e.role, "time": e.time, "text": e.text, "line": e.line }))
         .collect();
     json!({ "offset": offset, "limit": limit, "total": total, "all": p.timeline.len(), "entries": entries })
 }
@@ -248,16 +274,39 @@ mod tests {
     fn timeline_pages_newest_first() {
         let p = claude::parse("s1", claude::SAMPLE.as_bytes());
         let total = p.timeline.len();
-        let page = timeline(&p, 0, 2, None, None);
+        let page = timeline(&p, 0, 2, &Narrow::default());
         assert_eq!(page["total"], total);
         assert_eq!(page["entries"].as_array().unwrap().len(), 2);
         assert_eq!(page["entries"][0]["text"], "Done. The empty state is in.");
         assert_eq!(page["entries"][0]["n"], total);
-        let rest = timeline(&p, total - 1, 50, None, None);
+        assert_eq!(page["entries"][0]["line"], 11, "the line of the sample it was read from");
+        let rest = timeline(&p, total - 1, 50, &Narrow::default());
         assert_eq!(rest["entries"][0]["text"], "fix the saved search filters");
-        let tools = timeline(&p, 0, 50, Some("Tool"), Some("WRITE"));
+        assert_eq!(rest["entries"][0]["line"], 3);
+        let tools = timeline(&p, 0, 50, &Narrow { role: Some("Tool"), q: Some("WRITE"), ..Default::default() });
         assert_eq!(tools["total"], 1);
         assert_eq!(tools["all"], total);
         assert!(tools["entries"][0]["text"].as_str().unwrap().starts_with("Write: "));
+        // The hour behind a bar: from is inclusive, to is not.
+        let hour = timeline(&p, 0, 50, &Narrow { from: Some("2026-12-23T17:00:00Z"), to: Some("2026-12-23T18:00:00Z"), ..Default::default() });
+        assert_eq!(hour["total"], 5, "three tool calls, one prompt and one reply in the 17:00 hour");
+        let none = timeline(&p, 0, 50, &Narrow { from: Some("2026-12-23T18:00:00Z"), to: Some("2026-12-23T19:00:00Z"), ..Default::default() });
+        assert_eq!(none["total"], 0);
+    }
+
+    #[test]
+    fn a_tool_narrows_to_its_own_calls_only() {
+        let p = claude::parse("s1", claude::SAMPLE.as_bytes());
+        // Every tool in the record's table has as many timeline entries as its count.
+        for (name, (count, _)) in &p.tools {
+            let page = timeline(&p, 0, 300, &Narrow { tool: Some(name), ..Default::default() });
+            assert_eq!(page["total"], *count, "{name}");
+        }
+        let mut fake = claude::parse("s2", b"");
+        for (role, text) in [("Tool", "Read"), ("Tool", "Read: /a.rs"), ("Tool", "Bash: Read the log"), ("Tool", "ReadMore: x"), ("Agent", "Read")] {
+            fake.say(role, "2026-12-23T17:00:00Z", text);
+        }
+        let read = timeline(&fake, 0, 50, &Narrow { tool: Some("Read"), ..Default::default() });
+        assert_eq!(read["total"], 2, "the bare name and `Read: …`, not another tool's text or what the agent said");
     }
 }

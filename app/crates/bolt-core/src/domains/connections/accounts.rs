@@ -97,11 +97,22 @@ fn field(name: &str, value: impl Into<Value>, source: &str) -> Value {
     json!({ "field": name, "value": value.into(), "source": source })
 }
 
+/// A field with the button that acts on it: an address with the action that opens it, a command with the one that runs it.
+fn field_with(name: &str, value: impl Into<Value>, source: &str, action: Value) -> Value {
+    json!({ "field": name, "value": value.into(), "source": source, "action": action })
+}
+
+/// The source of a value MacBolt itself knows (an install guide, a sign-in command): its own table of tools.
+const BUILT_IN: &str = "MacBolt's list of tools";
+
 fn list(args: &Value) -> Result<Value> {
     if !arg_opt::<bool>(args, "refresh").unwrap_or(false) {
         if let Some(cached) = cache_read("accounts", CACHE_SECS) {
             return Ok(cached);
         }
+    } else {
+        // Checking again means asking the CLIs again, including the vercel sign-in that dns.providers reuses.
+        cache_clear("vercel-whoami");
     }
     let (accounts, _) = read(None);
     let settled = !accounts.iter().any(|a| a.state == "signed-out" || a.state == "unknown");
@@ -141,8 +152,10 @@ fn read(only: Option<&str>) -> (Vec<Account>, Links) {
             continue;
         }
         if let Some(list) = users {
-            a.used_by = Some(list.len());
-            a.used_by_label = Some(match list.len() {
+            // Projects, not link rows: one project with two link files is still one project.
+            let n = distinct_projects(&list);
+            a.used_by = Some(n);
+            a.used_by_label = Some(match n {
                 1 => "1 project".to_string(),
                 n => format!("{n} projects"),
             });
@@ -173,7 +186,7 @@ fn check_tool(t: &Tool) -> Account {
     let Some(path) = util::which(t.bin) else {
         let mut a = base(t, "not-installed");
         a.suggested = Some(launch("Open install guide", "accounts.openGuide", t.id, false));
-        a.fields = vec![field("Tool", format!("{} is not installed", t.bin), "PATH"), field("Install guide", t.guide, "")];
+        a.fields = vec![field("Tool", format!("{} is not installed", t.bin), "PATH"), field_with("Install guide", t.guide, BUILT_IN, launch("Open guide", "accounts.openGuide", t.id, false))];
         return a;
     };
     let out = match util::run(t.bin, t.check, None, 15) {
@@ -188,7 +201,7 @@ fn check_tool(t: &Tool) -> Account {
     };
     let mut a = interpret(t, &out);
     a.fields.insert(0, field("Tool", util::tilde(&path), "PATH"));
-    a.fields.push(field("Sign-in command", t.login, ""));
+    a.fields.push(field_with("Sign-in command", t.login, BUILT_IN, launch("Run in a terminal", "accounts.signIn", t.id, false)));
     if a.state == "signed-in" {
         let to = match t.id {
             "vercel" => "/vercel".to_string(),
@@ -426,7 +439,7 @@ fn ssh_keys() -> Vec<Account> {
             checked_with: "ls ~/.ssh/*.pub".into(),
             ..Default::default()
         };
-        a.fields = vec![field("Folder", "~/.ssh", ""), field("Public keys", 0, "ls ~/.ssh/*.pub")];
+        a.fields = vec![field("Folder", "~/.ssh", "ls ~/.ssh/*.pub"), field("Public keys", 0, "ls ~/.ssh/*.pub")];
         a.suggested = Some(launch("Create a key", "accounts.signIn", "ssh", false));
         keys.push(a);
     }
@@ -477,7 +490,7 @@ fn dns_provider(p: &providers::ProviderDef) -> Account {
             field(f.label, if stored { "Stored" } else { "Not stored" }, &format!("Keychain: {}", providers::keychain_account(p.id, f.key)))
         })
         .collect();
-    a.fields.push(field("Where to get a key", p.docs, ""));
+    a.fields.push(field_with("Where to get a key", p.docs, BUILT_IN, launch("Open guide", "accounts.openGuide", &format!("dns:{}", p.id), false)));
     a.suggested = Some(if missing.is_empty() {
         nav("See domains", "/dns")
     } else {
@@ -489,18 +502,12 @@ fn dns_provider(p: &providers::ProviderDef) -> Account {
 /// Domains the last `dns.domains` read placed at this provider (`dns:porkbun`). Empty when never read.
 fn provider_domains(account_id: &str) -> Vec<Value> {
     let Some(id) = account_id.strip_prefix("dns:") else { return vec![] };
-    let Some(cache) = cache_read("dns", 60 * 60 * 24 * 30) else { return vec![] };
+    let Some(cache) = super::dns::last_read(60 * 60 * 24 * 30) else { return vec![] };
+    // The same rule as the Providers table's count and the /dns?provider= filter, so the three agree.
     cache
         .get("domains")
         .and_then(|d| d.as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter(|r| {
-                    r.get("dnsHostId").and_then(|x| x.as_str()) == Some(id) || r.get("registrarId").and_then(|x| x.as_str()) == Some(id)
-                })
-                .cloned()
-                .collect()
-        })
+        .map(|rows| rows.iter().filter(|r| super::dns::at_provider(r, id)).cloned().collect())
         .unwrap_or_default()
 }
 
@@ -527,12 +534,21 @@ fn users_of(id: &str, links: &Links) -> Option<Vec<(String, String, String)>> {
             })
             .collect(),
         "ssh" => from_repos(&|r| if r.ssh_remote { r.remote.clone() } else { None }),
-        other if other.starts_with("ssh:") => from_repos(&|r| if r.ssh_remote { r.remote.clone() } else { None }),
+        // Nothing read here ties one key to one repository (no ~/.ssh/config or agent lookup), so a key's
+        // users are unknown rather than every project with an ssh remote.
         _ => return None,
     };
     rows.sort();
     rows.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     Some(rows)
+}
+
+/// How many different projects a list of `users_of` rows names.
+fn distinct_projects(rows: &[(String, String, String)]) -> usize {
+    let mut paths: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    paths.sort();
+    paths.dedup();
+    paths.len()
 }
 
 fn get(args: &Value) -> Result<Value> {
@@ -602,20 +618,29 @@ fn sign_in(args: &Value) -> Result<Value> {
     Ok(util::done(&format!("{label}: finish in the terminal window"), Some(&out)))
 }
 
+/// The guide page for an account: a tool's install guide, or where a DNS provider's API key is made. Fixed
+/// addresses from MacBolt's own tables; nothing from the page.
+fn guide_of(id: &str) -> Option<(&'static str, String)> {
+    if let Some(p) = id.strip_prefix("dns:").and_then(providers::provider) {
+        return Some((p.docs, format!("{} API key guide", p.name)));
+    }
+    tool(id).map(|t| (t.guide, format!("{} install guide", t.name)))
+}
+
 fn open_guide(args: &Value) -> Result<Value> {
     let id: String = arg(args, "id")?;
-    let t = tool(&id).ok_or_else(|| anyhow!("MacBolt has no install guide for {id}"))?;
+    let (url, label) = guide_of(&id).ok_or_else(|| anyhow!("MacBolt has no guide for {id}"))?;
     let preview = util::Preview {
-        effect: format!("Opens the {} install guide in your browser.", t.name),
-        command: util::shell_line("open", &[t.guide]),
+        effect: format!("Opens the {label} in your browser."),
+        command: util::shell_line("open", &[url]),
         cwd: None,
         destructive: false,
     };
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
     }
-    let out = util::open_with(t.guide, None)?;
-    Ok(util::done(&format!("Opened the {} install guide", t.name), Some(&out)))
+    let out = util::open_with(url, None)?;
+    Ok(util::done(&format!("Opened the {label}"), Some(&out)))
 }
 
 #[cfg(test)]
@@ -690,6 +715,30 @@ mod tests {
     }
 
     #[test]
+    fn every_field_has_a_source_and_addresses_have_a_button() {
+        let a = interpret(tool("github").unwrap(), &out(true, r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"octo"}]}}"#, ""));
+        for f in &a.fields {
+            assert!(!f["source"].as_str().unwrap_or("").is_empty(), "{} has no source", f["field"]);
+        }
+        let key = dns_provider(providers::provider("porkbun").unwrap());
+        let guide = key.fields.iter().find(|f| f["field"] == "Where to get a key").unwrap();
+        assert_eq!(guide["source"], BUILT_IN);
+        assert_eq!((guide["action"]["cmd"].as_str(), guide["action"]["args"]["id"].as_str()), (Some("accounts.openGuide"), Some("dns:porkbun")));
+        assert!(key.fields.iter().all(|f| !f["source"].as_str().unwrap_or("").is_empty()));
+    }
+
+    #[test]
+    fn the_guide_opens_fixed_addresses_only_after_a_preview() {
+        let v = open_guide(&json!({ "id": "dns:porkbun" })).unwrap();
+        assert_eq!(v["preview"]["command"], "open https://porkbun.com/account/api");
+        assert!(v.get("done").is_none());
+        let v = open_guide(&json!({ "id": "aws" })).unwrap();
+        assert!(v["preview"]["command"].as_str().unwrap().starts_with("open https://docs.aws.amazon.com/"));
+        assert!(open_guide(&json!({ "id": "dns:nope" })).is_err());
+        assert!(open_guide(&json!({ "id": "https://evil.example" })).is_err());
+    }
+
+    #[test]
     fn counts_projects_per_account() {
         let repo = |name: &str, remote: Option<&str>, claude: bool| links::RepoFacts {
             project: format!("/p/{name}"), project_name: name.into(), remote: remote.map(|s| s.to_string()),
@@ -702,5 +751,18 @@ mod tests {
         assert_eq!(users_of("git", &l).unwrap().len(), 3);
         assert_eq!(users_of("ssh", &l).unwrap().len(), 1);
         assert!(users_of("aws", &l).is_none());
+        assert!(users_of("ssh:id_ed25519.pub", &l).is_none(), "nothing ties one key to one repository");
+    }
+
+    #[test]
+    fn a_project_with_two_links_is_one_project() {
+        let link = |project: &str, dir: &str, name: &str| links::VercelLink {
+            project: project.into(), project_name: "dibs".into(), dir: dir.into(), source: format!("{dir}/.vercel/project.json"),
+            project_id: format!("prj_{name}"), org_id: "team_1".into(), vercel_name: name.into(),
+        };
+        let l = Links { vercel: vec![link("/p/dibs", "/p/dibs/frontend", "dibs"), link("/p/dibs", "/p/dibs/agents/ops", "dibs-ops"), link("/p/shop", "/p/shop", "shop")], ..Default::default() };
+        let rows = users_of("vercel", &l).unwrap();
+        assert_eq!(rows.len(), 3, "the detail table keeps one row per link");
+        assert_eq!(distinct_projects(&rows), 2);
     }
 }

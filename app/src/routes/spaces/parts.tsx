@@ -3,23 +3,41 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
 /** A plain button for edits that stay on the page until Save. */
-export function EditButton({ label, onClick, disabled, title }: { label: string; onClick: () => void; disabled?: boolean; title?: string }) {
+export function EditButton({
+  label,
+  onClick,
+  disabled,
+  title,
+  "data-move": move,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  title?: string;
+  /** Marks the Up, Down and Remove buttons of a row, so focus can follow a moved or removed row. */
+  "data-move"?: "up" | "down" | "remove";
+}) {
   return (
-    <Button size="xs" variant="outline" disabled={disabled} title={title} aria-label={title ?? label} onClick={onClick}>
+    <Button size="xs" variant="outline" disabled={disabled} title={title} aria-label={title ?? label} data-move={move} onClick={onClick}>
       {label}
     </Button>
   );
 }
 
-const FIELD = "h-6 min-w-0 rounded-sm border border-hair bg-background px-1.5 text-xs outline-none focus-visible:border-act disabled:opacity-50";
+const FIELD = "h-6 min-w-0 rounded-sm border border-hair bg-background px-1.5 text-xs outline-none focus-visible:border-act focus-visible:ring-2 focus-visible:ring-act/40 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:opacity-50";
 
 export interface Choice {
   value: string;
   label: string;
   group?: string;
+  /** Shown on hover: the command behind a script, the file behind a choice. */
+  title?: string;
 }
 
-/** A compact native menu: keyboard friendly and one value. */
+/**
+ * A compact native menu: keyboard friendly and one value. A value that is not among the choices is kept
+ * and marked "(not found)", unless the choices are still being read (`pending`), when it is shown as is.
+ */
 export function Pick({
   label,
   value,
@@ -27,6 +45,7 @@ export function Pick({
   onChange,
   className,
   disabled,
+  pending,
 }: {
   label: string;
   value: string;
@@ -34,8 +53,10 @@ export function Pick({
   onChange: (value: string) => void;
   className?: string;
   disabled?: boolean;
+  pending?: boolean;
 }) {
-  const all = choices.some((c) => c.value === value) ? choices : [{ value, label: value ? `${value} (not found)` : "Choose" }, ...choices];
+  const known = choices.some((c) => c.value === value);
+  const all = known ? choices : [{ value, label: value ? (pending ? value : `${value} (not found)`) : pending ? "Reading…" : "Choose" }, ...choices];
   const groups: { name: string; items: Choice[] }[] = [];
   for (const c of all) {
     const name = c.group ?? "";
@@ -44,12 +65,12 @@ export function Pick({
     else groups.push({ name, items: [c] });
   }
   const option = (c: Choice) => (
-    <option key={c.value} value={c.value}>
+    <option key={c.value} value={c.value} title={c.title}>
       {c.label}
     </option>
   );
   return (
-    <select aria-label={label} title={label} className={cn(FIELD, "max-w-56", className)} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+    <select aria-label={label} title={pending && !known ? `${label}: still reading the choices` : label} aria-busy={pending && !known ? true : undefined} className={cn(FIELD, "max-w-56", className)} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
       {groups.map((g) =>
         g.name ? (
           <optgroup key={g.name} label={g.name}>

@@ -6,17 +6,11 @@ import {
 } from "@/components/bolt";
 import { Button } from "@/components/ui/button";
 import { filled } from "../filled";
-import { ProjectCell, StatusCell, TABS, dash, everyDay, promptPath, reuseAction, sessionPath, suggestedAction } from "./shared";
+import { Chips, ProjectCell, StatusCell, TABS, dash, everyDay, localDay, openInEditor, promptPath, reuseAction, sessionPath, suggestedAction, withParams } from "./shared";
 import type { PromptDetail, PromptList, PromptRow } from "./types";
 
-/** The local calendar day of a time, as YYYY-MM-DD. */
-function localDay(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
+/** The chart shows this many recent days unless the address asks for all of them. */
+const CHART_DAYS = 60;
 
 /** A slash command on its own (model, exit): an order to the runtime, not a prompt worth sending again. */
 const bareCommand = (p: PromptRow) => /^\/[\w:-]+$/.test(p.full.trim());
@@ -40,16 +34,19 @@ const columns: Column<PromptRow>[] = [
 ];
 
 export function PromptsScreen() {
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const day = params.get("day") ?? "";
+  // A history file's row (sessions.promptSources) sends ?runtime=Claude Code or Codex.
+  const runtime = params.get("runtime") ?? "";
+  const range = params.get("range") === "all" ? "all" : "recent";
   const q = useCall<PromptList>("prompts.list");
   const data = q.data;
   const [commands, setCommands] = useState(false);
   const inRange = useMemo(() => {
     const all = data?.prompts ?? [];
-    return day ? all.filter((p) => localDay(p.time) === day) : all;
-  }, [data, day]);
+    return all.filter((p) => (!day || localDay(p.time) === day) && (!runtime || p.runtime === runtime));
+  }, [data, day, runtime]);
   const bare = useMemo(() => inRange.filter(bareCommand).length, [inRange]);
   const rows = useMemo(() => (commands ? inRange : inRange.filter((p) => !bareCommand(p))), [inRange, commands]);
 
@@ -63,11 +60,20 @@ export function PromptsScreen() {
               <span>
                 {rows.length} {rows.length === 1 ? "prompt" : "prompts"}
                 {day ? ` on ${fmt.day(day)}` : ""}
+                {runtime ? ` · ${runtime} only` : ""}
                 {day ? (
                   <>
                     {" · "}
-                    <Link className="underline" to="/prompts">
+                    <Link className="underline" to={withParams("/prompts", params, { day: "" })}>
                       show every day
+                    </Link>
+                  </>
+                ) : null}
+                {runtime ? (
+                  <>
+                    {" · "}
+                    <Link className="underline" to={withParams("/prompts", params, { runtime: "" })}>
+                      show every runtime
                     </Link>
                   </>
                 ) : null}
@@ -88,27 +94,71 @@ export function PromptsScreen() {
         ) : data?.available === false ? (
           <Empty title={data.reason ?? "No prompt history was found"} body={data.fix} />
         ) : (
-          <DataTable
+          <DataTable id="prompts"
             rows={rows}
             columns={filled(rows, columns)}
             rowKey={(p) => p.id}
             rowTo={(p) => promptPath(p.id)}
             projectOf={(p) => p.project}
             searchable
-            empty={{ title: day ? `No prompts on ${fmt.day(day)}` : "No prompts yet", body: "Prompts you send in Claude Code or Codex show up here." }}
+            empty={{ title: day ? `No prompts on ${fmt.day(day)}` : runtime ? `No ${runtime} prompts` : "No prompts yet", body: "Prompts you send in Claude Code or Codex show up here." }}
           />
         )}
       </Section>
 
       {data && data.available !== false && data.byDay.length > 0 ? (
-        <Section title="Prompts by day" note="Click a day to see only its prompts">
-          <Bars data={everyDay(data.byDay, { prompts: 0 }).slice(-60)} series={[{ key: "prompts", label: "Prompts" }]} height={150} onPick={(row) => navigate(`/prompts?day=${String(row.day)}`)} />
+        <Section
+          title="Prompts by day"
+          note={
+            <span className="flex flex-wrap items-center gap-2">
+              <span>
+                Click a day to see only its prompts
+                {range === "recent" && everyDay(data.byDay, { prompts: 0 }).length > CHART_DAYS ? ` · the last ${CHART_DAYS} days of ${everyDay(data.byDay, { prompts: 0 }).length}` : ""}
+              </span>
+              {everyDay(data.byDay, { prompts: 0 }).length > CHART_DAYS ? (
+                <Chips
+                  label="How far back"
+                  value={range}
+                  options={[
+                    { value: "recent", label: `${CHART_DAYS} days` },
+                    { value: "all", label: "All" },
+                  ]}
+                  onChange={(v) => {
+                    const p = new URLSearchParams(params);
+                    if (v === "all") p.set("range", "all");
+                    else p.delete("range");
+                    setParams(p, { replace: true });
+                  }}
+                />
+              ) : null}
+            </span>
+          }
+        >
+          <Bars
+            data={range === "all" ? everyDay(data.byDay, { prompts: 0 }) : everyDay(data.byDay, { prompts: 0 }).slice(-CHART_DAYS)}
+            series={[{ key: "prompts", label: "Prompts" }]}
+            height={150}
+            onPick={(row) => {
+              // Keep the range and search: a day picked on the full chart stays on the full chart.
+              const p = new URLSearchParams(params);
+              p.set("day", String(row.day));
+              navigate(`/prompts?${p.toString()}`);
+            }}
+          />
         </Section>
       ) : null}
 
       {data?.sources ? (
         <Section title="Where this comes from">
-          <FieldTable rows={data.sources.map((s) => ({ field: s.runtime, value: s.exists ? `${s.prompts} prompts` : "No history file", source: s.file }))} />
+          <FieldTable
+            rows={data.sources.map((s) => ({
+              field: s.runtime,
+              value: s.exists ? `${s.prompts} prompts` : "No history file",
+              // A string source opens in the editor; a file that is not there is shown as plain text.
+              source: s.exists ? s.file : <Mono>{s.file}</Mono>,
+              action: s.exists ? openInEditor(s.file, undefined, "Open file") : undefined,
+            }))}
+          />
         </Section>
       ) : null}
     </Page>
@@ -147,19 +197,23 @@ export function PromptScreen() {
     args: { id: p.id, inContext: true },
     refresh: ["sessions", "prompts"],
   };
+  // The history file: `FieldTable` turns a path source into a link that opens it.
+  const history = p.source;
   const rows: FieldRow[] = [
-    { field: "Sent", value: p.time ? `${fmt.dateTime(p.time)} (${fmt.ago(p.time)})` : dash },
-    { field: "Project", value: <ProjectCell path={p.project} name={p.projectName} known={p.projectKnown} /> },
-    { field: "Folder", value: p.folder ? <><Mono>{p.folder}</Mono>{p.folderExists ? null : <span className="ml-1.5 font-normal text-mute">no longer on this Mac</span>}</> : dash },
-    { field: "Runtime", value: p.runtime },
+    { field: "Sent", value: p.time ? <span title={fmt.ago(p.time)}>{fmt.dateTime(p.time)}</span> : dash, source: history },
+    { field: "Project", value: <ProjectCell path={p.project} name={p.projectName} known={p.projectKnown} />, source: "the folder, matched against your projects" },
+    { field: "Folder", value: p.folder ? <><Mono>{p.folder}</Mono>{p.folderExists ? null : <span className="ml-1.5 font-normal text-mute">no longer on this Mac</span>}</> : dash, source: history },
+    { field: "Runtime", value: p.runtime, source: history },
     {
       field: "Session",
       value: <SessionLink p={p} />,
+      source: d.session ? d.session.file : history,
       action: d.session ? suggestedAction(d.session) : undefined,
     },
-    ...(d.session ? [{ field: "Session status", value: <StatusCell session={d.session} /> }] : []),
-    { field: "Length", value: `${p.words} words${p.pastes ? `, ${p.pastes} pasted block${p.pastes === 1 ? "" : "s"}` : ""}` },
-    { field: "Read from", value: <Mono>{p.source}</Mono> },
+    ...(d.session ? [{ field: "Session status", value: <StatusCell session={d.session} />, source: d.session.pid ? `process ${d.session.pid}` : "no process has it open" }] : []),
+    { field: "Words", value: p.words.toLocaleString(), source: history },
+    ...(p.pastes ? [{ field: "Pasted blocks", value: String(p.pastes), source: history }] : []),
+    { field: "Read from", value: <Mono className="break-all">{p.source}</Mono>, action: openInEditor(p.source, undefined, "Open file") },
   ];
 
   const main = (
@@ -167,8 +221,8 @@ export function PromptScreen() {
       <Section title="Prompt in full" note="Anything that looks like a key is hidden here">
         <pre className="max-h-[32rem] overflow-auto border-b border-hair px-4 py-2 font-sans text-sm whitespace-pre-wrap">{p.fullText}</pre>
       </Section>
-      <Section title="Sent in the same session" note={`${d.sameSession.length} in the order you sent them`}>
-        <DataTable
+      <Section title="Sent in the same session" note={`${d.sameSession.length} in the order you sent them${d.sameSessionLeftOut ? `, around this one · ${d.sameSessionLeftOut} more not shown` : ""}`}>
+        <DataTable id="prompt.sameSession"
           rows={d.sameSession}
           columns={sameColumns}
           rowKey={(r) => r.id}

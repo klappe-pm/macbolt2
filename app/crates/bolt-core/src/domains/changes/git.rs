@@ -44,6 +44,9 @@ pub(super) struct Status {
     /// None when HEAD is detached.
     pub branch: Option<String>,
     pub upstream: Option<String>,
+    /// The upstream is named in the config but no longer exists on the remote. git then prints no
+    /// `branch.ab` line, so `ahead` and `behind` are 0 and say nothing.
+    pub upstream_gone: bool,
     pub ahead: u64,
     pub behind: u64,
     pub files: Vec<FileChange>,
@@ -104,6 +107,7 @@ fn tracked(xy: &str, path: &str, orig: Option<&str>) -> FileChange {
 /// Parses `git status --porcelain=v2 --branch -z`.
 pub(super) fn parse_status(text: &str) -> Status {
     let mut st = Status::default();
+    let mut saw_ab = false;
     let mut it = text.split('\0');
     while let Some(entry) = it.next() {
         if entry.is_empty() {
@@ -117,6 +121,7 @@ pub(super) fn parse_status(text: &str) -> Status {
             } else if let Some(v) = rest.strip_prefix("branch.upstream ") {
                 st.upstream = Some(v.to_string());
             } else if let Some(v) = rest.strip_prefix("branch.ab ") {
+                saw_ab = true;
                 for part in v.split_whitespace() {
                     if let Some(n) = part.strip_prefix('+') {
                         st.ahead = n.parse().unwrap_or(0);
@@ -172,6 +177,7 @@ pub(super) fn parse_status(text: &str) -> Status {
             });
         }
     }
+    st.upstream_gone = st.upstream.is_some() && !saw_ab;
     st
 }
 
@@ -421,7 +427,7 @@ fn in_git_folder(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
 }
 
-fn cap(mut text: String) -> (String, bool) {
+pub(super) fn cap(mut text: String) -> (String, bool) {
     if text.len() <= TEXT_CAP {
         return (text, false);
     }
@@ -584,6 +590,7 @@ fn summary(repo: &Path) -> Value {
             row["detached"] = json!(st.branch.is_none());
             row["head"] = json!(st.oid.as_ref().map(|o| o.chars().take(8).collect::<String>()));
             row["upstream"] = json!(st.upstream);
+            row["upstreamGone"] = json!(st.upstream_gone);
             row["ahead"] = json!(st.ahead);
             row["behind"] = json!(st.behind);
             row["staged"] = json!(st.staged());
@@ -592,7 +599,8 @@ fn summary(repo: &Path) -> Value {
             row["conflicts"] = json!(st.conflicts());
             row["changed"] = json!(st.files.len());
             // Without an upstream git has no "ahead": count what is on no remote at all.
-            if st.upstream.is_none() && st.oid.is_some() && remote.is_some() {
+            // A gone upstream prints no counts either, so the commits made since it was deleted are counted the same way.
+            if (st.upstream.is_none() || st.upstream_gone) && st.oid.is_some() && remote.is_some() {
                 let n = git_read(repo, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok().filter(|o| o.ok).and_then(|o| o.stdout.trim().parse::<u64>().ok());
                 row["unpublished"] = json!(n.unwrap_or(0));
             }
@@ -620,13 +628,63 @@ pub(super) fn list(_args: &Value) -> Result<Value> {
 }
 
 /// The repository an id from the page names. It must be one of the repositories `repos.list` shows.
+/// The newer commands name it `path`; either word is read.
 pub(super) fn known_repo(args: &Value) -> Result<PathBuf> {
-    let id: String = util::arg(args, "id")?;
+    let id: String = match util::arg_opt::<String>(args, "id") {
+        Some(id) => id,
+        None => util::arg_opt::<String>(args, "path").ok_or_else(|| anyhow!("missing argument: id"))?,
+    };
     let real = util::expand(&id).canonicalize().map_err(|_| anyhow!("{id} is not a folder on this Mac"))?;
     super::repos()
         .into_iter()
         .find(|r| r.canonicalize().map(|c| c == real).unwrap_or(false))
         .ok_or_else(|| anyhow!("{id} is not one of your repositories"))
+}
+
+/// The ref the default branch is compared against: the remote's copy when it has been fetched,
+/// else the local branch of that name. None when neither exists or the default is unknown.
+fn default_target(repo: &Path) -> Option<String> {
+    let remotes = remotes_of(repo);
+    let remote = main_remote(&remotes)?;
+    let default = default_branch(&git_dirs(repo)?, &remote.name)?;
+    [format!("refs/remotes/{}/{default}", remote.name), format!("refs/heads/{default}")]
+        .into_iter()
+        .find(|r| git_read(repo, &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]).map(|o| o.ok).unwrap_or(false))
+}
+
+/// The short names of the local branches whose every commit is in `target`.
+fn merged_into(repo: &Path, target: &str) -> Vec<String> {
+    git_read(repo, &["for-each-ref", "refs/heads", &format!("--merged={target}"), "--format=%(refname:short)"])
+        .ok()
+        .filter(|o| o.ok)
+        .map(|o| o.stdout.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The most worktrees whose files are checked in one answer. One status per checkout runs in parallel, the same
+/// as `repos.list` does, so this only guards against a runaway list.
+const WORKTREE_STATUS_CAP: usize = 200;
+
+/// Adds `changed` (the number of changed files, or null when it could not be read) to each worktree.
+fn with_worktree_changes(mut worktrees: Vec<Value>) -> Vec<Value> {
+    let counts: Vec<Option<usize>> = worktrees
+        .par_iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if i >= WORKTREE_STATUS_CAP || w["bare"] == true || w["prunable"] == true {
+                return None;
+            }
+            let path = PathBuf::from(w["path"].as_str()?);
+            if !path.is_dir() {
+                return None;
+            }
+            read_status(&path).ok().map(|st| st.files.len())
+        })
+        .collect();
+    for (w, n) in worktrees.iter_mut().zip(counts) {
+        w["changed"] = json!(n);
+    }
+    worktrees
 }
 
 pub(super) fn get(args: &Value) -> Result<Value> {
@@ -639,9 +697,16 @@ pub(super) fn get(args: &Value) -> Result<Value> {
         let base = s.spawn(|| summary(r));
         let status = s.spawn(|| read_status(r));
         let numstat = s.spawn(|| text(&["diff", "HEAD", "--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "--numstat", "-z"]));
-        let branches = s.spawn(|| text(&["for-each-ref", "refs/heads", "--sort=-committerdate", &format!("--format={BRANCH_FORMAT}")]));
+        let branches = s.spawn(|| {
+            let mut rows = parse_branches(&text(&["for-each-ref", "refs/heads", "--sort=-committerdate", &format!("--format={BRANCH_FORMAT}")]));
+            let merged = default_target(r).map(|t| merged_into(r, &t)).unwrap_or_default();
+            for b in &mut rows {
+                b["merged"] = json!(b["name"].as_str().map(|n| merged.iter().any(|m| m == n)).unwrap_or(false));
+            }
+            rows
+        });
         let stashes = s.spawn(|| text(&["stash", "list", "--format=%gd%x1f%cI%x1f%gs"]));
-        let worktrees = s.spawn(|| text(&["worktree", "list", "--porcelain"]));
+        let worktrees = s.spawn(|| with_worktree_changes(parse_worktrees(&text(&["worktree", "list", "--porcelain"]))));
         let commits = s.spawn(|| text(&["log", "-50", "--format=%h%x1f%cI%x1f%an%x1f%s"]));
         let days = s.spawn(|| text(&["log", "--branches", "--remotes", "--since=90.days.ago", "--format=%cd", "--date=short-local"]));
         let pulls = s.spawn(|| if want_pulls { super::pulls::open_for(r) } else { Value::Null });
@@ -669,13 +734,18 @@ pub(super) fn get(args: &Value) -> Result<Value> {
     let dirs = git_dirs(r);
     let mut out = base;
     out["files"] = json!(files);
-    out["branches"] = json!(parse_branches(&branches));
+    out["branches"] = json!(branches);
     out["stashList"] = json!(parse_stashes(&stashes));
-    out["worktreeList"] = json!(parse_worktrees(&worktrees));
+    out["worktreeList"] = json!(worktrees);
     out["commits"] = json!(parse_commits(&commits));
     out["commitDays"] = json!(days_series(&days, Local::now().date_naive(), 90));
     out["remotes"] = json!(remotes_of(r));
-    out["configFile"] = json!(dirs.map(|d| util::tilde(&d.common.join("config"))));
+    out["configFile"] = json!(dirs.as_ref().map(|d| util::tilde(&d.common.join("config"))));
+    // Where the branch and the remotes were read from, so the page can name and open the files.
+    out["gitDir"] = json!(dirs.as_ref().map(|d| util::tilde(&d.own)));
+    out["headFile"] = json!(dirs.as_ref().map(|d| util::tilde(&d.own.join("HEAD"))));
+    // The shared folder: refs/remotes, packed-refs and the config live here, also for a linked worktree.
+    out["commonDir"] = json!(dirs.as_ref().map(|d| util::tilde(&d.common)));
     if want_pulls {
         out["pulls"] = pulls;
     }
@@ -1039,6 +1109,184 @@ pub(super) fn stash(args: &Value) -> Result<Value> {
     )
 }
 
+/// The stash the page names, checked against the live list. `stash@{0}` when none is named.
+fn named_stash(c: &Ctx, args: &Value) -> Result<(String, String)> {
+    static RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| Regex::new(r"^stash@\{\d+\}$").unwrap());
+    let wanted = util::arg_opt::<String>(args, "stash").unwrap_or_else(|| "stash@{0}".to_string());
+    if !RE.is_match(&wanted) {
+        return Err(anyhow!("{wanted} is not a stash name. Stashes are named stash@{{0}}, stash@{{1}} and so on."));
+    }
+    let out = git_read(&c.repo, &["stash", "list", "--format=%gd%x1f%cI%x1f%gs"])?;
+    if !out.ok {
+        return Err(anyhow!("git could not list the stashes in {}: {}", c.name(), out.stderr.trim()));
+    }
+    let stashes = parse_stashes(&out.stdout);
+    if stashes.is_empty() {
+        return Err(anyhow!("{} has no stashes.", c.name()));
+    }
+    let Some(row) = stashes.iter().find(|s| s["ref"] == wanted) else {
+        return Err(anyhow!("{} has no stash named {wanted}. It may have been popped or dropped already.", c.name()));
+    };
+    Ok((wanted, row["message"].as_str().unwrap_or("").to_string()))
+}
+
+pub(super) fn stash_pop(args: &Value) -> Result<Value> {
+    let c = ctx(args)?;
+    let (stash, message) = named_stash(&c, args)?;
+    if c.status.conflicts() > 0 {
+        return Err(anyhow!("{} has {} file(s) in conflict. Resolve them before bringing a stash back.", c.name(), c.status.conflicts()));
+    }
+    let steps = [git_step(&["stash", "pop", &stash])];
+    change(
+        args,
+        &format!("Brings back the changes set aside as {stash} ({message}) into {} and drops the stash. If they clash with your files, git stops with conflicts to resolve and keeps the stash.", c.name()),
+        &steps,
+        Some(&c.repo),
+        false,
+        60,
+        &format!("Brought back {stash}"),
+        &format!("{stash} did not apply cleanly. The stash is kept; resolve the conflicts, then drop it."),
+    )
+}
+
+pub(super) fn stash_drop(args: &Value) -> Result<Value> {
+    let c = ctx(args)?;
+    let (stash, message) = named_stash(&c, args)?;
+    let steps = [git_step(&["stash", "drop", &stash])];
+    change(
+        args,
+        &format!("Deletes the stash {stash} ({message}) from {}. The changes in it cannot be brought back.", c.name()),
+        &steps,
+        Some(&c.repo),
+        true,
+        30,
+        &format!("Dropped {stash}"),
+        "Drop did not work",
+    )
+}
+
+/// A branch name from the page: it ends up as a git argument, so it is checked before anything runs.
+fn safe_branch(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('-') || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(anyhow!("{name:?} is not a branch name MacBolt can work with."));
+    }
+    Ok(())
+}
+
+pub(super) fn branch_delete(args: &Value) -> Result<Value> {
+    let c = ctx(args)?;
+    let branch: String = util::arg(args, "branch")?;
+    safe_branch(&branch)?;
+    let out = git_read(&c.repo, &["for-each-ref", "refs/heads", &format!("--format={BRANCH_FORMAT}")])?;
+    if !out.ok {
+        return Err(anyhow!("git could not list the branches in {}: {}", c.name(), out.stderr.trim()));
+    }
+    let rows = parse_branches(&out.stdout);
+    let Some(row) = rows.iter().find(|b| b["name"] == branch) else {
+        return Err(anyhow!("{} has no local branch named {branch}.", c.name()));
+    };
+    let default = c.default_branch.as_deref();
+    if default == Some(branch.as_str()) || (default.is_none() && ["main", "master"].contains(&branch.as_str())) {
+        return Err(anyhow!("{branch} is the default branch of {}. MacBolt never deletes it.", c.name()));
+    }
+    if row["current"] == true || c.status.branch.as_deref() == Some(branch.as_str()) {
+        return Err(anyhow!("{branch} is checked out here. Switch to another branch first."));
+    }
+    let wt = git_read(&c.repo, &["worktree", "list", "--porcelain"]).ok().filter(|o| o.ok).map(|o| parse_worktrees(&o.stdout)).unwrap_or_default();
+    if let Some(w) = wt.iter().find(|w| w["branch"] == branch) {
+        return Err(anyhow!("{branch} is checked out in the worktree at {}. Remove that worktree first.", w["shown"].as_str().unwrap_or("?")));
+    }
+    let gone = row["upstreamGone"] == true;
+    let upstream = row["upstream"].as_str().unwrap_or("");
+    let target = default_target(&c.repo);
+    let merged = match &target {
+        Some(t) => git_read(&c.repo, &["merge-base", "--is-ancestor", &branch, t]).map(|o| o.ok).unwrap_or(false),
+        None => false,
+    };
+    let shown_target = target.as_deref().map(|t| t.trim_start_matches("refs/remotes/").trim_start_matches("refs/heads/")).unwrap_or("the default branch");
+    let effect = if merged {
+        format!("Deletes the local branch {branch} from {}. Every commit on it is already in {shown_target}, so nothing is lost.", c.name())
+    } else if gone {
+        let extra = match &target {
+            Some(t) => git_read(&c.repo, &["rev-list", "--count", &format!("{t}..{branch}")]).ok().filter(|o| o.ok).and_then(|o| o.stdout.trim().parse::<u64>().ok()),
+            None => None,
+        };
+        format!(
+            "Deletes the local branch {branch} from {}. Its upstream {upstream} was deleted on the remote{}.",
+            c.name(),
+            match extra {
+                Some(0) | None => String::new(),
+                Some(n) => format!("; {n} commit(s) on it are not in {shown_target} and go with it"),
+            }
+        )
+    } else if target.is_none() {
+        return Err(anyhow!("MacBolt could not tell which branch is the default for {}, so it cannot tell whether {branch} is merged. Run: git remote set-head {} --auto", c.name(), c.remote.as_ref().map(|r| r.name.as_str()).unwrap_or("origin")));
+    } else {
+        let extra = git_read(&c.repo, &["rev-list", "--count", &format!("{}..{branch}", target.as_deref().unwrap_or("HEAD"))]).ok().filter(|o| o.ok).and_then(|o| o.stdout.trim().parse::<u64>().ok()).unwrap_or(0);
+        return Err(anyhow!(
+            "{branch} has {extra} commit(s) that are not in {shown_target}{}. Merge it first, or delete it with git yourself.",
+            if upstream.is_empty() { String::new() } else { format!(" and its upstream {upstream} still exists") }
+        ));
+    };
+    let steps = [git_step(&["branch", "-D", &branch])];
+    change(args, &effect, &steps, Some(&c.repo), true, 30, &format!("Deleted {branch}"), "Delete did not work")
+}
+
+pub(super) fn worktree_remove(args: &Value) -> Result<Value> {
+    let c = ctx(args)?;
+    let wanted: String = util::arg(args, "worktree")?;
+    if wanted.is_empty() || wanted.starts_with('-') || wanted.contains('\0') {
+        return Err(anyhow!("{wanted:?} is not a worktree path."));
+    }
+    let out = git_read(&c.repo, &["worktree", "list", "--porcelain"])?;
+    if !out.ok {
+        return Err(anyhow!("git could not list the worktrees of {}: {}", c.name(), out.stderr.trim()));
+    }
+    let rows = parse_worktrees(&out.stdout);
+    let same = |a: &str, b: &str| a == b || matches!((Path::new(a).canonicalize(), Path::new(b).canonicalize()), (Ok(x), Ok(y)) if x == y);
+    let Some((i, row)) = rows.iter().enumerate().find(|(_, w)| w["path"].as_str().map(|p| same(p, &wanted)).unwrap_or(false)) else {
+        return Err(anyhow!("{} is not one of the worktrees of {}.", util::tilde(Path::new(&wanted)), c.name()));
+    };
+    let path = row["path"].as_str().unwrap_or(&wanted).to_string();
+    let shown = row["shown"].as_str().unwrap_or(&path).to_string();
+    if i == 0 || row["main"] == true {
+        return Err(anyhow!("{shown} is the main checkout of {}. It cannot be removed as a worktree.", c.name()));
+    }
+    if same(&path, &c.repo.to_string_lossy()) {
+        return Err(anyhow!("{shown} is the checkout you are looking at. Remove it from its main checkout instead."));
+    }
+    if row["locked"] == true {
+        return Err(anyhow!("{shown} is locked. Unlock it with: git worktree unlock {}", util::shell_quote(&path)));
+    }
+    let folder = Path::new(&path);
+    let missing = row["prunable"] == true || !folder.is_dir();
+    if !missing {
+        let st = read_status(folder)?;
+        if !st.files.is_empty() {
+            return Err(anyhow!("{shown} has {} changed file(s). Commit or stash them first.", st.files.len()));
+        }
+    }
+    let branch = row["branch"].as_str();
+    let steps = [git_step(&["worktree", "remove", &path])];
+    change(
+        args,
+        &format!(
+            "Removes the worktree at {shown}{}{}.",
+            if missing { ", whose folder is already gone" } else { " and deletes its folder. It has no uncommitted changes" },
+            match branch {
+                Some(b) => format!(". The branch {b} stays"),
+                None => String::new(),
+            }
+        ),
+        &steps,
+        Some(&c.repo),
+        true,
+        30,
+        &format!("Removed {shown}"),
+        "Remove did not work",
+    )
+}
+
 pub(super) fn discard(args: &Value) -> Result<Value> {
     let c = ctx(args)?;
     let path: String = util::arg(args, "path")?;
@@ -1053,6 +1301,17 @@ pub(super) fn discard(args: &Value) -> Result<Value> {
         (git_step(&["--literal-pathspecs", "clean", "-f", "--", &rel]), format!("Deletes the new file {rel}. It was never committed, so it cannot be brought back."))
     } else if file.kind == "Added" {
         (git_step(&["--literal-pathspecs", "rm", "-f", "--", &rel]), format!("Deletes the newly added file {rel}. It was never committed, so it cannot be brought back."))
+    } else if let (Some(orig), "Renamed") = (file.orig_path.as_deref(), file.kind.as_str()) {
+        // Restoring only the new name would delete it and leave the old name deleted too: put both back.
+        (
+            git_step(&["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", orig, &rel]),
+            format!("Undoes the rename of {orig} to {rel}: puts back {orig} as last committed and removes {rel}, with any changes made to it. This cannot be undone."),
+        )
+    } else if let (Some(orig), "Copied") = (file.orig_path.as_deref(), file.kind.as_str()) {
+        (
+            git_step(&["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", &rel]),
+            format!("Removes {rel}, the copy of {orig}, with any changes made to it. {orig} stays as it is. This cannot be undone."),
+        )
     } else {
         (
             git_step(&["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", &rel]),
@@ -1062,11 +1321,27 @@ pub(super) fn discard(args: &Value) -> Result<Value> {
     change(args, &effect, &[step], Some(&c.repo), true, 30, &format!("Discarded {rel}"), "Discard did not work")
 }
 
+/// `repos.openRemote {id, remote?}`: opens the repository on GitHub. `remote` names one of its remotes; left
+/// out, the one pushes go to.
 pub(super) fn open_remote(args: &Value) -> Result<Value> {
     let repo = known_repo(args)?;
     let remotes = remotes_of(&repo);
-    let Some(slug) = main_remote(&remotes).and_then(|r| r.github.clone()) else {
-        return Err(anyhow!("{} is not on GitHub.", name_of(&repo)));
+    let slug = match util::arg_opt::<String>(args, "remote") {
+        Some(name) => {
+            let Some(remote) = remotes.iter().find(|r| r.name == name) else {
+                return Err(anyhow!("{} has no remote named {name}.", name_of(&repo)));
+            };
+            let Some(slug) = remote.github.clone() else {
+                return Err(anyhow!("The remote {name} of {} is not on GitHub.", name_of(&repo)));
+            };
+            slug
+        }
+        None => {
+            let Some(slug) = main_remote(&remotes).and_then(|r| r.github.clone()) else {
+                return Err(anyhow!("{} is not on GitHub.", name_of(&repo)));
+            };
+            slug
+        }
     };
     let url = format!("https://github.com/{slug}");
     let steps = [Step::new("open", &[&url])];
@@ -1076,6 +1351,201 @@ pub(super) fn open_remote(args: &Value) -> Result<Value> {
     }
     let out = util::open_with(&url, None)?;
     Ok(util::done(&format!("Opened {slug}"), Some(&out)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The commits behind the counts
+// ---------------------------------------------------------------------------------------------
+
+/// A commit hash from the page: 4 to 40 hex digits, nothing git could read as an option.
+fn safe_hash(hash: &str) -> Result<()> {
+    if hash.len() < 4 || hash.len() > 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("{hash:?} is not a commit hash."));
+    }
+    Ok(())
+}
+
+/// A day from the page, as the charts name one: YYYY-MM-DD.
+fn safe_day(day: &str) -> Result<NaiveDate> {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| anyhow!("{day:?} is not a day. Use YYYY-MM-DD."))
+}
+
+/// The most commits one answer lists.
+const COMMITS_CAP: usize = 200;
+const COMMIT_FORMAT: &str = "--format=%h%x1f%cI%x1f%an%x1f%s";
+
+/// The `git log` arguments behind `repos.commits`. `upstream` is whether the branch has one that still exists.
+pub(super) fn commits_args(day: Option<NaiveDate>, only: Option<&str>, upstream: bool) -> Result<Vec<String>> {
+    let mut a: Vec<String> = vec!["log".into(), "--no-color".into(), COMMIT_FORMAT.into()];
+    match (day, only) {
+        (Some(date), _) => {
+            // The chart counts every branch, so the day's list does too.
+            let next = date.succ_opt().ok_or_else(|| anyhow!("{date} is not a day MacBolt can use"))?;
+            a.extend([format!("--max-count={COMMITS_CAP}"), "--branches".into(), "--remotes".into(), format!("--since={date}T00:00:00"), format!("--until={next}T00:00:00")]);
+        }
+        (None, Some("toPush")) => {
+            a.push(format!("--max-count={COMMITS_CAP}"));
+            if upstream {
+                a.push("@{upstream}..HEAD".into());
+            } else {
+                // No upstream: what is on no remote at all, as `unpublished` counts it.
+                a.extend(["HEAD".into(), "--not".into(), "--remotes".into()]);
+            }
+        }
+        (None, Some("toPull")) => {
+            if !upstream {
+                return Err(anyhow!("This branch has no upstream to pull from."));
+            }
+            a.extend([format!("--max-count={COMMITS_CAP}"), "HEAD..@{upstream}".into()]);
+        }
+        (None, Some(other)) => return Err(anyhow!("{other} is not a set of commits MacBolt knows. Use toPush or toPull.")),
+        (None, None) => a.push("-50".into()),
+    }
+    Ok(a)
+}
+
+/// `repos.commits {id, day?, only?}`: the commits the detail screen's counts and chart stand for. With `day`,
+/// every commit on any branch that day; with `only` ("toPush" or "toPull"), the commits between the branch
+/// and its upstream. With neither, the last 50 on HEAD, as `repos.get` has them.
+pub(super) fn commits(args: &Value) -> Result<Value> {
+    let repo = known_repo(args)?;
+    let day = match util::arg_opt::<String>(args, "day") {
+        Some(d) => Some(safe_day(&d)?),
+        None => None,
+    };
+    let only = util::arg_opt::<String>(args, "only");
+    let upstream = if day.is_none() && only.is_some() {
+        let st = read_status(&repo)?;
+        st.upstream.is_some() && !st.upstream_gone
+    } else {
+        false
+    };
+    let a = commits_args(day, only.as_deref(), upstream)?;
+    let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+    let out = git_read(&repo, &refs)?;
+    if !out.ok {
+        return Err(anyhow!("git could not list the commits in {}: {}", name_of(&repo), out.stderr.trim()));
+    }
+    let rows = parse_commits(&out.stdout);
+    Ok(json!({
+        "truncated": rows.len() >= COMMITS_CAP,
+        "commits": rows,
+        "command": util::shell_line("git", &refs),
+        "day": day.map(|d| d.to_string()),
+        "only": only,
+    }))
+}
+
+/// Parses `git show --numstat` lines: additions, deletions and path, in the commit's order. `-` is a binary file.
+pub(super) fn parse_numstat_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (a, d, path) = (parts.next()?, parts.next()?, parts.next()?);
+            if path.is_empty() {
+                return None;
+            }
+            Some(json!({ "path": path, "additions": a.parse::<u64>().ok(), "deletions": d.parse::<u64>().ok() }))
+        })
+        .collect()
+}
+
+/// `repos.show {id, hash}`: one commit: who, when, what, the files it touched and its patch. Files that look
+/// like they hold keys are left out of the patch and counted in `withheld`.
+pub(super) fn show(args: &Value) -> Result<Value> {
+    let repo = known_repo(args)?;
+    let hash: String = util::arg(args, "hash")?;
+    safe_hash(&hash)?;
+    let head = git_read(&repo, &["show", "--no-color", "--no-patch", "--format=%H%x1f%h%x1f%cI%x1f%an%x1f%P%x1f%s", &hash, "--"])?;
+    if !head.ok {
+        return Err(anyhow!("{} has no commit {hash}: {}", name_of(&repo), head.stderr.trim()));
+    }
+    let p: Vec<&str> = head.stdout.trim_end().splitn(6, '\u{1f}').collect();
+    if p.len() != 6 {
+        return Err(anyhow!("git did not describe commit {hash} in {}", name_of(&repo)));
+    }
+    let merge = p[4].split_whitespace().count() > 1;
+    // A merge is shown against its first parent, the branch it was merged into, so the files and the patch
+    // agree: git's own combined diff of a clean merge is empty.
+    let stat = git_read(&repo, &["show", "--no-color", "--format=", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", &hash, "--"])?;
+    let files = parse_numstat_lines(if stat.ok { &stat.stdout } else { "" });
+    let shown: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).filter(|path| !is_sensitive(path)).collect();
+    let withheld = files.len() - shown.len();
+    let mut pa: Vec<&str> = vec!["--literal-pathspecs", "show", "--no-color", "--format=", "--patch", "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-merges=first-parent", &hash, "--"];
+    pa.extend(shown.iter());
+    let mut note: Option<String> = None;
+    let (patch, truncated) = if shown.is_empty() {
+        (String::new(), false)
+    } else {
+        let out = git_read(&repo, &pa)?;
+        if !out.ok {
+            note = Some(format!("git could not read the patch: {}", out.stderr.trim()));
+            (String::new(), false)
+        } else {
+            cap(out.stdout)
+        }
+    };
+    if note.is_none() && patch.is_empty() && !shown.is_empty() {
+        note = Some("git printed no patch for these files; they may be binary or changed only in mode.".to_string());
+    }
+    if note.is_none() && merge {
+        note = Some("A merge: shown against its first parent, the branch it was merged into.".to_string());
+    }
+    Ok(json!({
+        "hash": p[0],
+        "shortHash": p[1],
+        "at": Some(p[2]).filter(|s| !s.is_empty()),
+        "author": Some(p[3]).filter(|s| !s.is_empty()),
+        "subject": p[5],
+        "files": files,
+        "patch": patch,
+        "truncated": truncated,
+        "withheld": withheld,
+        "merge": merge,
+        "note": note,
+        "command": format!("git show {}", util::shell_quote(&hash)),
+    }))
+}
+
+/// `repos.checkout {id, branch}`: switches the checkout to one of its local branches. Git stops without
+/// changing anything when that would overwrite uncommitted changes, so nothing is lost.
+pub(super) fn checkout(args: &Value) -> Result<Value> {
+    let c = ctx(args)?;
+    let branch: String = util::arg(args, "branch")?;
+    safe_branch(&branch)?;
+    let out = git_read(&c.repo, &["for-each-ref", "refs/heads", &format!("--format={BRANCH_FORMAT}")])?;
+    if !out.ok {
+        return Err(anyhow!("git could not list the branches in {}: {}", c.name(), out.stderr.trim()));
+    }
+    let rows = parse_branches(&out.stdout);
+    let Some(row) = rows.iter().find(|b| b["name"] == branch) else {
+        return Err(anyhow!("{} has no local branch named {branch}.", c.name()));
+    };
+    if row["current"] == true || c.status.branch.as_deref() == Some(branch.as_str()) {
+        return Err(anyhow!("{branch} is already checked out here."));
+    }
+    let wt = git_read(&c.repo, &["worktree", "list", "--porcelain"]).ok().filter(|o| o.ok).map(|o| parse_worktrees(&o.stdout)).unwrap_or_default();
+    if let Some(w) = wt.iter().find(|w| w["branch"] == branch) {
+        return Err(anyhow!("{branch} is checked out in the worktree at {}. Work on it there.", w["shown"].as_str().unwrap_or("?")));
+    }
+    if c.status.conflicts() > 0 {
+        return Err(anyhow!("{} has {} file(s) in conflict. Resolve them before switching branches.", c.name(), c.status.conflicts()));
+    }
+    let steps = [git_step(&["switch", &branch])];
+    change(
+        args,
+        &format!(
+            "Switches {} from {} to {branch}. Your uncommitted changes come along; git stops without changing anything if they would be overwritten.",
+            c.name(),
+            c.status.branch.as_deref().unwrap_or("a detached HEAD")
+        ),
+        &steps,
+        Some(&c.repo),
+        false,
+        30,
+        &format!("Switched to {branch}"),
+        "Switch did not work",
+    )
 }
 
 #[cfg(test)]
@@ -1123,6 +1593,17 @@ mod tests {
         assert_eq!(st.oid, None);
         assert_eq!(st.branch, None);
         assert_eq!(st.upstream, None);
+        assert!(!st.upstream_gone);
+    }
+
+    #[test]
+    fn status_tells_an_upstream_that_was_deleted_from_one_that_is_level() {
+        // git prints no branch.ab line once the upstream ref is gone.
+        let gone = parse_status("# branch.oid abc\0# branch.head feat\0# branch.upstream origin/feat\0");
+        assert!(gone.upstream_gone);
+        assert_eq!((gone.ahead, gone.behind), (0, 0));
+        let level = parse_status("# branch.oid abc\0# branch.head feat\0# branch.upstream origin/feat\0# branch.ab +0 -0\0");
+        assert!(!level.upstream_gone);
     }
 
     #[test]
@@ -1238,6 +1719,82 @@ mod tests {
         std::fs::write(repo.join(".env"), "KEY=value\n").unwrap();
         let only = testenv::only(vec![repo.clone()]);
         (Scratch { dir, _only: only }, repo)
+    }
+
+    #[test]
+    fn commit_lists_are_asked_for_the_right_range() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let a = commits_args(Some(d), None, true).unwrap();
+        assert!(a.contains(&"--since=2026-12-24T00:00:00".to_string()) && a.contains(&"--until=2026-12-25T00:00:00".to_string()));
+        assert!(a.contains(&"--branches".to_string()));
+        assert_eq!(commits_args(None, Some("toPush"), true).unwrap().last().unwrap(), "@{upstream}..HEAD");
+        assert_eq!(commits_args(None, Some("toPush"), false).unwrap().last().unwrap(), "--remotes");
+        assert_eq!(commits_args(None, Some("toPull"), true).unwrap().last().unwrap(), "HEAD..@{upstream}");
+        assert!(commits_args(None, Some("toPull"), false).is_err());
+        assert!(commits_args(None, Some("everything"), true).is_err());
+        assert_eq!(commits_args(None, None, false).unwrap().last().unwrap(), "-50");
+        let n = parse_numstat_lines("3\t1\tsrc/a.rs\n-\t-\timg.png\n");
+        assert_eq!(n[0]["additions"], 3);
+        assert_eq!(n[0]["path"], "src/a.rs");
+        assert!(n[1]["additions"].is_null());
+        assert!(safe_hash("abc1234").is_ok() && safe_hash("--all").is_err() && safe_hash("abc").is_err());
+        assert!(safe_day("2026-12-24").is_ok() && safe_day("yesterday").is_err());
+    }
+
+    #[test]
+    fn the_commits_behind_a_day_or_a_count_are_listed_and_one_commit_is_shown() {
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        commit_notes(&repo, "hello\n", "start");
+        git(&repo, &["add", ".env"]);
+        commit_notes(&repo, "second\n", "second: notes and a key");
+        let today = Local::now().format("%Y-%m-%d").to_string();
+
+        let v = commits(&json!({ "id": id, "day": today })).unwrap();
+        assert_eq!(v["commits"].as_array().unwrap().len(), 2, "{v}");
+        assert!(v["command"].as_str().unwrap().contains("--branches --remotes"));
+        assert_eq!(v["day"], today);
+        assert_eq!(commits(&json!({ "id": id, "day": "2000-01-01" })).unwrap()["commits"].as_array().unwrap().len(), 0);
+        assert!(commits(&json!({ "id": id, "day": "yesterday" })).is_err());
+        assert!(commits(&json!({ "id": id, "only": "everything" })).is_err());
+        // No upstream: what is to push is everything that is on no remote.
+        let v = commits(&json!({ "id": id, "only": "toPush" })).unwrap();
+        assert_eq!(v["commits"].as_array().unwrap().len(), 2);
+        assert!(v["command"].as_str().unwrap().ends_with("HEAD --not --remotes"));
+        assert!(commits(&json!({ "id": id, "only": "toPull" })).is_err());
+        let plain = commits(&json!({ "id": id })).unwrap();
+        assert_eq!(plain["commits"][0]["subject"], "second: notes and a key");
+
+        // One commit: its files are named, the key file's contents stay out of the patch.
+        let hash = plain["commits"][0]["hash"].as_str().unwrap().to_string();
+        let s = show(&json!({ "id": id, "hash": hash })).unwrap();
+        assert_eq!(s["subject"], "second: notes and a key");
+        assert_eq!(s["shortHash"], hash);
+        assert_eq!(s["files"].as_array().unwrap().len(), 2);
+        assert_eq!(s["withheld"], 1);
+        let patch = s["patch"].as_str().unwrap();
+        assert!(patch.contains("notes.txt") && !patch.contains("KEY=value"), "{patch}");
+        assert!(show(&json!({ "id": id, "hash": "--help" })).is_err());
+        assert!(show(&json!({ "id": id, "hash": "deadbeef" })).is_err());
+
+        // Switching: only to a branch that exists and is not out already. Previewed, not destructive.
+        git(&repo, &["branch", "side"]);
+        assert!(checkout(&json!({ "id": id, "branch": "main" })).unwrap_err().to_string().contains("already checked out"));
+        assert!(checkout(&json!({ "id": id, "branch": "nope" })).is_err());
+        assert!(checkout(&json!({ "id": id, "branch": "-f" })).is_err());
+        let v = checkout(&json!({ "id": id, "branch": "side" })).unwrap();
+        assert_eq!(v["preview"]["command"], "git switch side");
+        assert_eq!(v["preview"]["destructive"], false);
+        assert!(v.get("done").is_none());
+        assert_eq!(read_status(&repo).unwrap().branch.as_deref(), Some("main"));
+
+        // The detail names the files the branch and the remotes were read from.
+        let d = get(&json!({ "id": id, "pulls": false })).unwrap();
+        assert!(d["headFile"].as_str().unwrap().ends_with(".git/HEAD"));
+        assert!(d["configFile"].as_str().unwrap().ends_with(".git/config"));
+        assert!(d["commonDir"].as_str().unwrap().ends_with(".git"));
+        assert_eq!(d["gitDir"], d["commonDir"]);
+        assert!(open_remote(&json!({ "id": id, "remote": "nowhere" })).unwrap_err().to_string().contains("no remote named"));
     }
 
     #[test]
@@ -1392,5 +1949,298 @@ mod tests {
         let row = summary(&repo);
         assert_eq!(row["github"], "example-owner/demo");
         assert_eq!(row["defaultBranch"], "main");
+    }
+
+    /// Runs git in a scratch repository with a fixed identity, and fails the test when git does.
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let mut full = vec!["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgsign=false"];
+        full.extend_from_slice(args);
+        let out = util::run("git", &full, Some(repo), 20).unwrap();
+        assert!(out.ok, "git {args:?}: {}", out.stderr);
+        out.stdout
+    }
+
+    /// Writes `text` to notes.txt and commits it.
+    fn commit_notes(repo: &Path, text: &str, message: &str) {
+        std::fs::write(repo.join("notes.txt"), text).unwrap();
+        git(repo, &["add", "notes.txt"]);
+        git(repo, &["commit", "-q", "--no-verify", "-m", message]);
+    }
+
+    #[test]
+    fn discarding_a_staged_rename_puts_the_old_name_back() {
+        let _lock = util::test_lock();
+        let dry = DryRun::remember();
+        dry.off();
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        std::fs::write(repo.join("old.txt"), "kept\n").unwrap();
+        git(&repo, &["add", "old.txt"]);
+        commit_notes(&repo, "hello\n", "start");
+        git(&repo, &["mv", "old.txt", "new.txt"]);
+        let v = discard(&json!({ "id": id, "path": "new.txt" })).unwrap();
+        assert_eq!(v["preview"]["command"], "git --literal-pathspecs restore --source=HEAD --staged --worktree -- old.txt new.txt");
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("puts back old.txt"));
+        let v = discard(&json!({ "id": id, "path": "new.txt", "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(std::fs::read_to_string(repo.join("old.txt")).unwrap(), "kept\n");
+        assert!(!repo.join("new.txt").exists());
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn commits_after_the_upstream_was_deleted_are_counted_as_unpublished() {
+        let (tmp, repo) = scratch();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        commit_notes(&repo, "hello\n", "start");
+        let bare = tmp.path().join("remote.git");
+        assert!(util::run("git", &["init", "-q", "--bare", &bare.to_string_lossy()], None, 20).unwrap().ok);
+        git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        git(&repo, &["switch", "-q", "-c", "feat"]);
+        git(&repo, &["push", "-q", "-u", "origin", "feat"]);
+        git(&repo, &["push", "-q", "origin", "--delete", "feat"]);
+        git(&repo, &["fetch", "-q", "--prune", "origin"]);
+        commit_notes(&repo, "after\n", "after the remote branch went");
+        let row = summary(&repo);
+        assert_eq!(row["upstreamGone"], true, "{row}");
+        assert_eq!(row["ahead"], 0);
+        assert_eq!(row["unpublished"], 2, "{row}");
+    }
+
+    #[test]
+    fn a_merge_commit_is_shown_against_its_first_parent() {
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        commit_notes(&repo, "hello\n", "start");
+        git(&repo, &["switch", "-q", "-c", "side"]);
+        std::fs::write(repo.join("side.txt"), "from the side\n").unwrap();
+        git(&repo, &["add", "side.txt"]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", "side"]);
+        git(&repo, &["switch", "-q", "main"]);
+        commit_notes(&repo, "main moved\n", "main");
+        git(&repo, &["merge", "-q", "--no-ff", "--no-edit", "side"]);
+        let hash = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let v = show(&json!({ "id": id, "hash": hash })).unwrap();
+        assert_eq!(v["merge"], true);
+        assert_eq!(v["files"].as_array().unwrap().len(), 1, "{v}");
+        assert!(v["patch"].as_str().unwrap().contains("+from the side"), "{v}");
+        assert!(v["note"].as_str().unwrap().contains("first parent"));
+    }
+
+    /// Sets or clears BOLT_DRY_RUN for the rest of a test, and puts it back after. Hold `test_lock` first.
+    struct DryRun(Option<String>);
+    impl DryRun {
+        fn remember() -> Self {
+            DryRun(std::env::var("BOLT_DRY_RUN").ok())
+        }
+        fn on(&self) {
+            std::env::set_var("BOLT_DRY_RUN", "1");
+        }
+        fn off(&self) {
+            std::env::remove_var("BOLT_DRY_RUN");
+        }
+    }
+    impl Drop for DryRun {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("BOLT_DRY_RUN", v),
+                None => std::env::remove_var("BOLT_DRY_RUN"),
+            }
+        }
+    }
+
+    #[test]
+    fn stash_pop_and_drop_name_the_stash_and_keep_it_when_it_clashes() {
+        let _lock = util::test_lock();
+        let dry = DryRun::remember();
+        dry.off();
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        commit_notes(&repo, "hello\n", "start");
+        std::fs::write(repo.join("notes.txt"), "set aside\n").unwrap();
+        git(&repo, &["stash", "push", "-q", "-m", "wip notes"]);
+        let stashes = |repo: &Path| git(repo, &["stash", "list"]).lines().count();
+        assert_eq!(stashes(&repo), 1);
+
+        // Only a stash that exists, named the way git names it. The repository may be named `path`.
+        assert!(stash_pop(&json!({ "path": id, "stash": "stash@{9}" })).unwrap_err().to_string().contains("no stash named"));
+        assert!(stash_pop(&json!({ "id": id, "stash": "../x" })).unwrap_err().to_string().contains("not a stash name"));
+        assert!(stash_drop(&json!({ "path": "/definitely/not/here" })).is_err());
+        assert!(stash_pop(&json!({ "path": "/definitely/not/here" })).is_err());
+
+        let v = stash_pop(&json!({ "path": id })).unwrap();
+        assert_eq!(v["preview"]["command"], "git stash pop 'stash@{0}'");
+        assert_eq!(v["preview"]["destructive"], false);
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("wip notes"));
+        let v = stash_drop(&json!({ "path": id, "stash": "stash@{0}" })).unwrap();
+        assert_eq!(v["preview"]["command"], "git stash drop 'stash@{0}'");
+        assert_eq!(v["preview"]["destructive"], true);
+        assert_eq!(stashes(&repo), 1);
+
+        // Confirmed under BOLT_DRY_RUN: still nothing happens.
+        dry.on();
+        let v = stash_pop(&json!({ "path": id, "confirm": true })).unwrap();
+        assert_eq!(v["dryRun"], true);
+        assert_eq!(stashes(&repo), 1);
+        dry.off();
+
+        // The same lines changed since: git stops with a conflict and keeps the stash.
+        commit_notes(&repo, "moved on\n", "second");
+        let v = stash_pop(&json!({ "path": id, "confirm": true })).unwrap();
+        assert_eq!(v["done"], true);
+        assert_eq!(v["ok"], false);
+        assert!(v["message"].as_str().unwrap().contains("kept"));
+        let said = format!("{}{}", v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or(""));
+        assert!(said.contains("CONFLICT"), "{said}");
+        assert_eq!(stashes(&repo), 1);
+        assert!(read_status(&repo).unwrap().conflicts() > 0);
+        // While files are in conflict, another pop is refused before any preview.
+        assert!(stash_pop(&json!({ "path": id })).unwrap_err().to_string().contains("conflict"));
+
+        // Drop it for real, then a clean pop brings the changes back and the stash is gone.
+        git(&repo, &["reset", "-q", "--hard"]);
+        let v = stash_drop(&json!({ "path": id, "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(stashes(&repo), 0);
+        assert!(stash_pop(&json!({ "path": id })).unwrap_err().to_string().contains("no stashes"));
+        std::fs::write(repo.join("notes.txt"), "again\n").unwrap();
+        git(&repo, &["stash", "push", "-q"]);
+        let v = stash_pop(&json!({ "path": id, "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(stashes(&repo), 0);
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "again\n");
+    }
+
+    #[test]
+    fn branch_delete_keeps_the_current_default_and_unmerged_branches() {
+        let _lock = util::test_lock();
+        let dry = DryRun::remember();
+        dry.off();
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        commit_notes(&repo, "hello\n", "start");
+        git(&repo, &["remote", "add", "origin", "https://github.com/example-owner/demo.git"]);
+        std::fs::create_dir_all(repo.join(".git/refs/remotes/origin")).unwrap();
+        std::fs::write(repo.join(".git/refs/remotes/origin/HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        // merged: nothing beyond origin/main. wip: one commit more, upstream still there. gone: one commit more, upstream deleted.
+        git(&repo, &["branch", "merged"]);
+        git(&repo, &["checkout", "-q", "-b", "wip"]);
+        commit_notes(&repo, "wip\n", "wip");
+        git(&repo, &["update-ref", "refs/remotes/origin/wip", "HEAD"]);
+        git(&repo, &["branch", "--set-upstream-to=origin/wip"]);
+        git(&repo, &["checkout", "-q", "-b", "gone", "main"]);
+        commit_notes(&repo, "gone\n", "gone");
+        git(&repo, &["update-ref", "refs/remotes/origin/gone", "HEAD"]);
+        git(&repo, &["branch", "--set-upstream-to=origin/gone"]);
+        git(&repo, &["update-ref", "-d", "refs/remotes/origin/gone"]);
+        assert_eq!(summary(&repo)["upstreamGone"], true);
+        git(&repo, &["checkout", "-q", "main"]);
+        assert_eq!(summary(&repo)["upstreamGone"], false);
+
+        // The detail says which branches are merged, so the page knows where to offer Delete.
+        let d = get(&json!({ "id": id, "pulls": false })).unwrap();
+        let flag = |name: &str, key: &str| d["branches"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()[key].clone();
+        assert_eq!(flag("merged", "merged"), true);
+        assert_eq!(flag("main", "merged"), true);
+        assert_eq!(flag("wip", "merged"), false);
+        assert_eq!(flag("gone", "merged"), false);
+        assert_eq!(flag("gone", "upstreamGone"), true);
+        assert_eq!(flag("wip", "upstreamGone"), false);
+
+        let refused = |branch: &str| branch_delete(&json!({ "path": id, "branch": branch })).unwrap_err().to_string();
+        assert!(branch_delete(&json!({ "path": "/definitely/not/here", "branch": "merged" })).is_err());
+        assert!(refused("main").contains("default branch"));
+        assert!(refused("-D").contains("not a branch name"));
+        assert!(refused("nope").contains("no local branch"));
+        assert!(refused("wip").contains("still exists"), "{}", refused("wip"));
+        git(&repo, &["checkout", "-q", "wip"]);
+        assert!(refused("wip").contains("checked out here"));
+        git(&repo, &["checkout", "-q", "main"]);
+
+        let v = branch_delete(&json!({ "path": id, "branch": "merged" })).unwrap();
+        assert_eq!(v["preview"]["command"], "git branch -D merged");
+        assert_eq!(v["preview"]["destructive"], true);
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("nothing is lost"));
+        let v = branch_delete(&json!({ "path": id, "branch": "gone" })).unwrap();
+        assert_eq!(v["preview"]["command"], "git branch -D gone");
+        let effect = v["preview"]["effect"].as_str().unwrap();
+        assert!(effect.contains("origin/gone was deleted on the remote") && effect.contains("1 commit(s)"), "{effect}");
+
+        // A branch another worktree has checked out stays until that worktree goes.
+        let wt = repo.parent().unwrap().join("demo-merged");
+        git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "merged"]);
+        assert!(refused("merged").contains("worktree"));
+        git(&repo, &["worktree", "remove", wt.to_str().unwrap()]);
+
+        let exists = |branch: &str| util::run("git", &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")], Some(&repo), 10).unwrap().ok;
+        dry.on();
+        let v = branch_delete(&json!({ "path": id, "branch": "merged", "confirm": true })).unwrap();
+        assert_eq!(v["dryRun"], true);
+        assert!(exists("merged"));
+        dry.off();
+        let v = branch_delete(&json!({ "path": id, "branch": "merged", "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(!exists("merged"));
+        let v = branch_delete(&json!({ "path": id, "branch": "gone", "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(!exists("gone") && exists("wip") && exists("main"));
+    }
+
+    #[test]
+    fn worktree_remove_only_removes_a_clean_linked_checkout() {
+        let _lock = util::test_lock();
+        let dry = DryRun::remember();
+        dry.off();
+        let (_tmp, repo) = scratch();
+        let id = repo.to_string_lossy().to_string();
+        commit_notes(&repo, "hello\n", "start");
+        let wt = repo.parent().unwrap().join("demo-side");
+        let wt_str = wt.to_str().unwrap().to_string();
+        git(&repo, &["worktree", "add", "-q", "-b", "side", &wt_str]);
+
+        // The detail counts the changed files in each checkout: the key file here, nothing in the new one.
+        let d = get(&json!({ "id": id, "pulls": false })).unwrap();
+        let list = d["worktreeList"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["changed"], 1);
+        assert_eq!(list[1]["changed"], 0);
+        assert_eq!(list[1]["branch"], "side");
+
+        let refused = |worktree: &str| worktree_remove(&json!({ "path": id, "worktree": worktree })).unwrap_err().to_string();
+        assert!(worktree_remove(&json!({ "path": "/definitely/not/here", "worktree": wt_str })).is_err());
+        assert!(refused(&id).contains("main checkout"));
+        assert!(refused("/nowhere/at/all").contains("not one of the worktrees"));
+        assert!(refused("--force").contains("not a worktree path"));
+        std::fs::write(wt.join("extra.txt"), "x\n").unwrap();
+        assert!(refused(&wt_str).contains("1 changed file"));
+        std::fs::remove_file(wt.join("extra.txt")).unwrap();
+        git(&repo, &["worktree", "lock", &wt_str]);
+        assert!(refused(&wt_str).contains("locked"));
+        git(&repo, &["worktree", "unlock", &wt_str]);
+
+        let v = worktree_remove(&json!({ "path": id, "worktree": wt_str })).unwrap();
+        // git reports the worktree's real path; on macOS the temp folder sits behind a /private symlink.
+        let real = wt.canonicalize().unwrap();
+        assert_eq!(v["preview"]["command"], util::shell_line("git", &["worktree", "remove", real.to_str().unwrap()]));
+        assert_eq!(v["preview"]["destructive"], true);
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("The branch side stays"));
+
+        dry.on();
+        let v = worktree_remove(&json!({ "path": id, "worktree": wt_str, "confirm": true })).unwrap();
+        assert_eq!(v["dryRun"], true);
+        assert!(wt.is_dir());
+        dry.off();
+        let v = worktree_remove(&json!({ "path": id, "worktree": wt_str, "confirm": true })).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(!wt.exists());
+        assert_eq!(parse_worktrees(&git(&repo, &["worktree", "list", "--porcelain"])).len(), 1);
+        // The branch it had out is still there. Without a remote there is no default to compare against, so it stays.
+        let v = branch_delete(&json!({ "path": id, "branch": "side" })).unwrap_err().to_string();
+        assert!(v.contains("could not tell which branch is the default"), "{v}");
     }
 }

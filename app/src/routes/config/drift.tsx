@@ -1,16 +1,22 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useParams } from "react-router-dom";
-import { DataTable, DiffView, Empty, FieldTable, Flow, Go, Mono, Page, Tag, useCall, fmt, type ActionDef, type Column, type FlowNode, type Tone } from "@/components/bolt";
-import { Button } from "@/components/ui/button";
+import { ActionButton, DataTable, DiffView, Empty, FieldTable, Flow, Go, Mono, Page, Tag, useCall, fmt, type ActionDef, type Column, type FlowNode, type Tone } from "@/components/bolt";
 import { HistorySection } from "./editor";
-import { Gate, Section, StateTag, SuggestedCell, rowTone, stateWord, varied } from "./shared";
+import { CountFilter, FileRef, Gate, PathLink, ScopeName, Section, StateTag, SuggestedCell, hasFileRecord, openFile, rowTone, stateWord, useFilter, varied } from "./shared";
 import type { DriftDetail, DriftItem, DriftList, Resolution } from "./types";
 
 const TIER_TONE: Record<string, Tone> = { warn: "warn", decide: "warn", block: "stop", ok: "go" };
 const TIER_WORD: Record<string, string> = { warn: "Warn", decide: "Decide", block: "Block", ok: "Clear" };
 const driftTo = (id: string) => `/drift/${fmt.enc(id)}`;
 
-export function resolveAction(item: { id: string; name: string }, r: Resolution, primary = false): ActionDef {
+/**
+ * One way to settle an item, as the action that runs it. Taking the source needs the sync engine; without
+ * it the button says so instead of running a step that would do nothing.
+ */
+export function resolveAction(item: { id: string; name: string }, r: Resolution, primary = false, engineAvailable = true): ActionDef {
+  const needsEngine = r.how === "take-source" && !engineAvailable;
+  // A full sync the core already knows is refused would run a minute and then fail, so it is not offered.
+  const refused = !needsEngine && r.how === "take-source" && !!r.refused;
   return {
     label: r.label,
     kind: "change",
@@ -18,26 +24,28 @@ export function resolveAction(item: { id: string; name: string }, r: Resolution,
     args: { id: item.id, how: r.how },
     tone: primary ? "primary" : r.destructive ? "stop" : "plain",
     refresh: ["drift", "config"],
+    disabled: needsEngine || refused,
+    reason: needsEngine ? "The stratarc sync engine is not installed on this Mac, so nothing can be copied from the source." : refused ? (r.refused ?? undefined) : undefined,
   };
 }
 
-function suggestedFor(i: DriftItem) {
+function suggestedFor(i: DriftItem, engineAvailable: boolean) {
   const r = i.resolutions.find((x) => x.how === i.suggested.how);
-  if (r) return <SuggestedCell suggested={i.suggested} extra={resolveAction(i, r, true)} />;
+  if (r) return <SuggestedCell suggested={i.suggested} extra={resolveAction(i, r, true, engineAvailable)} />;
   return <SuggestedCell suggested={i.suggested} />;
 }
 
-const columns: Column<DriftItem>[] = [
+const columns = (engineAvailable: boolean): Column<DriftItem>[] => [
   { key: "name", header: "Item", value: (i) => i.name, cell: (i) => <Go to={driftTo(i.id)}>{i.name}</Go> },
-  { key: "suggested", header: "Suggested", plain: true, cell: suggestedFor },
+  { key: "suggested", header: "Suggested", plain: true, cell: (i) => suggestedFor(i, engineAvailable) },
   { key: "kind", header: "Kind", value: (i) => i.kindLabel },
-  { key: "scope", header: "Scope", value: (i) => i.scopeName },
+  { key: "scope", header: "Scope", value: (i) => i.scopeName, cell: (i) => <ScopeName name={i.scopeName} project={i.project} /> },
   { key: "state", header: "State", value: (i) => stateWord(i.state), cell: (i) => <StateTag state={i.state} /> },
   { key: "since", header: "Since", value: (i) => i.since, cell: (i) => fmt.ago(i.since) },
   { key: "tier", header: "Tier", value: (i) => TIER_WORD[i.tier], cell: (i) => <Tag tone={TIER_TONE[i.tier]}>{TIER_WORD[i.tier]}</Tag> },
   { key: "differs", header: "Differs", value: (i) => i.differs },
-  { key: "source", header: "Source", value: (i) => i.source ?? "", mono: true },
-  { key: "loaded", header: "Loaded from", value: (i) => i.loaded ?? "", mono: true },
+  { key: "source", header: "Source", value: (i) => i.source ?? "", cell: (i) => (i.source ? <FileRef rel={i.sourceRel}><Mono>{i.source}</Mono></FileRef> : null) },
+  { key: "loaded", header: "Loaded from", value: (i) => i.loaded ?? "", cell: (i) => (i.loaded ? <FileRef path={i.loaded} /> : null) },
 ];
 
 /** Every row here has drifted, so only the ones that stand out are tinted: due, blocking, edited here, or not in source. */
@@ -61,12 +69,41 @@ function byKind(d: DriftList) {
 
 const days = (n: number) => (n <= 0 ? "as soon as it is found" : `${n} ${n === 1 ? "day" : "days"} after it is found`);
 
-/** `/drift`: everything a runtime loads that differs from its source. */
+/** A count in a summary cell that narrows the list to those rows. */
+function CountLink({ n, to }: { n: number; to: string }) {
+  if (!n) return null;
+  return <Go to={to}>{n}</Go>;
+}
+
+/** `/drift`: everything a runtime loads that differs from its source. The filters (`?kind=`, `?scope=`, `?state=`, `?tier=`) live in the address. */
 export function DriftScreen() {
   const q = useCall<DriftList>("drift.list");
-  const [filter, setFilter] = useState<string | null>(null);
+  const [kind, setKind, kindTo] = useFilter("kind");
+  const [scope, setScope, scopeTo] = useFilter("scope");
+  const [state, setState] = useFilter("state");
+  // A row of the Tiers table (config.driftPolicy) sends ?tier=warn, decide or block.
+  const [tier] = useFilter("tier");
   const d = q.data;
-  const rows = useMemo(() => (d?.items ?? []).filter((i) => !filter || `kind:${i.kind}` === filter || `scope:${i.scope}` === filter).sort(byNeed), [d, filter]);
+  const rows = useMemo(
+    () => (d?.items ?? []).filter((i) => (!kind || i.kind === kind) && (!scope || i.scope === scope) && (!state || i.state === state) && (!tier || i.tier === tier)).sort(byNeed),
+    [d, kind, scope, state, tier],
+  );
+  const filtered = !!(kind || scope || state || tier);
+  /** A link to the list narrowed by one kind and one state, keeping the scope. */
+  const kindState = (k: string, s: string | null) => {
+    const p = new URLSearchParams();
+    p.set("kind", k);
+    if (s) p.set("state", s);
+    if (scope) p.set("scope", scope);
+    return `/drift?${p.toString()}`;
+  };
+  const scopeState = (sc: string, s: string | null) => {
+    const p = new URLSearchParams();
+    p.set("scope", sc);
+    if (s) p.set("state", s);
+    if (kind) p.set("kind", kind);
+    return `/drift?${p.toString()}`;
+  };
   return (
     <Page
       title="Drift"
@@ -83,65 +120,72 @@ export function DriftScreen() {
                 title={`${data.counts.drifted} drifted, ${data.counts.missing} missing, ${data.counts.unmanaged} unmanaged`}
                 note={
                   <>
+                    <span className="inline-flex flex-wrap items-center gap-1">
+                      <CountFilter n={data.counts.drifted} label="drifted" value="drifted" current={state} set={setState} />
+                      <CountFilter n={data.counts.missing} label="missing" value="missing" current={state} set={setState} />
+                      <CountFilter n={data.counts.unmanaged} label="unmanaged" value="unmanaged" current={state} set={setState} />
+                    </span>
                     <span>overall</span>
                     <Tag tone={TIER_TONE[data.tier]}>{TIER_WORD[data.tier]}</Tag>
-                    {filter ? (
-                      <Button size="xs" variant="outline" onClick={() => setFilter(null)}>
-                        Show all {data.items.length}
-                      </Button>
-                    ) : null}
+                    {!data.engineAvailable ? <Tag tone="warn">Sync engine not installed</Tag> : null}
+                    {filtered ? <ActionButton action={{ label: `Show all ${data.items.length}`, kind: "nav", to: "/drift" }} /> : null}
                   </>
                 }
               >
-                <DataTable
+                <DataTable id="drift.kinds"
                   rows={byKind(data)}
                   columns={[
-                    { key: "kindLabel", header: "Kind", value: (s) => s.kindLabel },
-                    { key: "drifted", header: "Drifted", value: (s) => s.drifted || null, align: "right" },
-                    { key: "unmanaged", header: "Unmanaged", value: (s) => s.unmanaged || null, align: "right" },
-                    { key: "missing", header: "Missing", value: (s) => s.missing || null, align: "right" },
-                    { key: "total", header: "Items", value: (s) => s.total, align: "right" },
+                    { key: "kindLabel", header: "Kind", value: (s) => s.kindLabel, cell: (s) => <Go to={kindTo(kind === s.kind ? null : s.kind)}>{s.kindLabel}</Go> },
+                    { key: "drifted", header: "Drifted", value: (s) => s.drifted || null, align: "right", cell: (s) => <CountLink n={s.drifted} to={kindState(s.kind, "drifted")} /> },
+                    { key: "unmanaged", header: "Unmanaged", value: (s) => s.unmanaged || null, align: "right", cell: (s) => <CountLink n={s.unmanaged} to={kindState(s.kind, "unmanaged")} /> },
+                    { key: "missing", header: "Missing", value: (s) => s.missing || null, align: "right", cell: (s) => <CountLink n={s.missing} to={kindState(s.kind, "missing")} /> },
+                    { key: "total", header: "Items", value: (s) => s.total, align: "right", cell: (s) => <CountLink n={s.total} to={kindState(s.kind, null)} /> },
                   ]}
                   rowKey={(s) => s.kind}
-                  onRowClick={(s) => setFilter(filter === `kind:${s.kind}` ? null : `kind:${s.kind}`)}
-                  tone={(s) => (filter === `kind:${s.kind}` ? "act" : undefined)}
+                  onRowClick={(s) => setKind(s.kind)}
+                  tone={(s) => (kind === s.kind ? "act" : undefined)}
                   searchable={false}
                 />
               </Section>
-              <Section title={filter ? `${rows.length} of ${data.items.length} items` : `${data.items.length} items`} note="drifted first · click a kind above or a scope below to narrow it">
+              <Section
+                title={filtered ? `${rows.length} of ${data.items.length} items${tier ? ` at ${(TIER_WORD[tier] ?? tier).toLowerCase()}` : ""}` : `${data.items.length} items`}
+                note="drifted first · a kind above or a scope below narrows it"
+              >
                 <DataTable
                   rows={rows}
-                  key={filter ?? "all"}
-                  columns={varied(data.items, columns, ["tier", "since"])}
+                  key={`${kind}|${scope}|${state}|${tier}`}
+                  columns={varied(data.items, columns(data.engineAvailable), ["tier", "since"])}
                   rowKey={(i) => i.id}
                   rowTo={(i) => driftTo(i.id)}
                   tone={itemTone}
                   projectOf={(i) => i.project}
-                  empty={{ title: "Nothing matches this filter" }}
+                  id="drift.items"
+                  empty={{ title: "Nothing matches this filter", action: { label: "Show all", kind: "nav", to: "/drift" } }}
                 />
               </Section>
-              <Section title="By scope" note="click a scope to narrow the list">
-                <DataTable
+              <Section title="By scope" note="a scope narrows the list; its name opens the project">
+                <DataTable id="drift.scopes"
                   rows={data.byScope}
                   columns={[
-                    { key: "scopeName", header: "Scope", value: (s) => s.scopeName },
-                    { key: "total", header: "Items", value: (s) => s.total, align: "right" },
-                    { key: "drifted", header: "Drifted", value: (s) => s.drifted || null, align: "right" },
-                    { key: "missing", header: "Missing", value: (s) => s.missing || null, align: "right" },
-                    { key: "unmanaged", header: "Unmanaged", value: (s) => s.unmanaged || null, align: "right" },
+                    { key: "scopeName", header: "Scope", value: (s) => s.scopeName, cell: (s) => <ScopeName name={s.scopeName} project={s.project} /> },
+                    { key: "total", header: "Items", value: (s) => s.total, align: "right", cell: (s) => <CountLink n={s.total} to={scopeState(s.scope, null)} /> },
+                    { key: "drifted", header: "Drifted", value: (s) => s.drifted || null, align: "right", cell: (s) => <CountLink n={s.drifted} to={scopeState(s.scope, "drifted")} /> },
+                    { key: "missing", header: "Missing", value: (s) => s.missing || null, align: "right", cell: (s) => <CountLink n={s.missing} to={scopeState(s.scope, "missing")} /> },
+                    { key: "unmanaged", header: "Unmanaged", value: (s) => s.unmanaged || null, align: "right", cell: (s) => <CountLink n={s.unmanaged} to={scopeState(s.scope, "unmanaged")} /> },
                   ]}
                   rowKey={(s) => s.scope}
-                  onRowClick={(s) => setFilter(filter === `scope:${s.scope}` ? null : `scope:${s.scope}`)}
-                  tone={(s) => (filter === `scope:${s.scope}` ? "act" : undefined)}
+                  onRowClick={(s) => setScope(s.scope)}
+                  tone={(s) => (scope === s.scope ? "act" : undefined)}
                   initialSort={{ key: "total", desc: true }}
                   searchable={false}
                 />
               </Section>
-              <Section title="Tiers" note={data.policySource}>
+              <Section title="Tiers" note={<FileRef rel="workbench/control-plane/drift-policy.json">{data.policySource}</FileRef>}>
                 <FieldTable
                   rows={data.policy.map((t) => ({
                     field: TIER_WORD[t.tier] ?? t.tier,
                     value: `${days(t.minAgeDays)}; the whole list once ${t.minItems} ${t.minItems === 1 ? "item is" : "items are"} that old`,
+                    source: <FileRef rel="workbench/control-plane/drift-policy.json">drift-policy.json</FileRef>,
                   }))}
                 />
               </Section>
@@ -179,12 +223,24 @@ function waysToSettle(d: DriftDetail) {
   return { nodes, edges, height: 50 + d.resolutions.length * 80 };
 }
 
+/** The command a drift item's record is read with. */
+const DRIFT_CMD = "drift.get";
+
 /** `/drift/:id`: one item, both sides, and the ways to settle it. */
 export function DriftDetailScreen() {
   const id = fmt.dec(useParams().id);
   const q = useCall<DriftDetail>("drift.get", { id });
   const d = q.data;
-  const actions: ActionDef[] = (d?.resolutions ?? []).map((r, i) => resolveAction(d!, r, i === 0));
+  if (d?.settled) {
+    // Settled here or elsewhere: the core says so instead of failing, so the old record does not stay up.
+    return (
+      <Page title="Drift item" crumbs={[{ to: "/drift", label: "Drift" }]}>
+        <Empty title={d.reason ?? "This item is no longer drifting"} body={d.fix} action={{ label: "Back to Drift", kind: "nav", to: "/drift", tone: "primary" }} />
+      </Page>
+    );
+  }
+  const engine = d?.engineAvailable ?? true;
+  const actions: ActionDef[] = (d?.resolutions ?? []).map((r, i) => resolveAction(d!, r, i === 0, engine));
   return (
     <Page title={d?.name ?? "Drift item"} sub={d?.detail || undefined} crumbs={[{ to: "/drift", label: "Drift" }]} actions={[...actions, ...(d?.optionTo ? [{ label: "Open in Configuration", kind: "nav" as const, to: d.optionTo }] : [])]}>
       <Gate q={q}>
@@ -193,20 +249,29 @@ export function DriftDetailScreen() {
             <Section title={data.kindLabel} note={<Tag tone={TIER_TONE[data.tier]}>{TIER_WORD[data.tier]}</Tag>}>
               <FieldTable
                 rows={[
-                  { field: "State", value: <StateTag state={data.state} /> },
-                  { field: "Scope", value: data.scopeName, source: data.project ?? "this Mac" },
-                  { field: "Differs", value: data.differs || "Not measured" },
-                  { field: "Since", value: `${fmt.dateTime(data.since)} (${fmt.ago(data.since)})`, source: "first seen by MacBolt" },
-                  { field: "Loaded from", value: data.loaded ? <Mono>{data.loaded}</Mono> : "Not loaded" },
-                  { field: "Source", value: data.source ? <Mono>{data.source}</Mono> : "Not in source", source: data.sourceRel ?? undefined },
-                  ...data.resolutions.map((r, i) => ({ field: r.label, value: r.explains, source: r.destructive ? "asks first" : "safe", action: resolveAction(data, r, i === 0) })),
+                  // The state compares the loaded copy with the source file, so the source file is where it comes from.
+                  { field: "State", value: <StateTag state={data.state} />, source: data.source ?? DRIFT_CMD },
+                  { field: "Scope", value: <ScopeName name={data.scopeName} project={data.project} />, source: DRIFT_CMD },
+                  { field: "Differs", value: data.differs || "Not measured", source: DRIFT_CMD },
+                  { field: "Since", value: `${fmt.dateTime(data.since)} (${fmt.ago(data.since)})`, source: data.firstSeenFile ?? DRIFT_CMD, action: data.firstSeenFile ? openFile(data.firstSeenFile, "Open record") : undefined },
+                  // A missing item names where its copy would be; there is no file to open until a sync delivers it.
+                  { field: "Loaded from", value: data.loaded ? <Mono>{data.loaded}</Mono> : "Not loaded", action: data.loaded && data.state !== "missing" ? openFile(data.loaded) : undefined, source: DRIFT_CMD },
+                  { field: "Source", value: data.source ? <PathLink rel={hasFileRecord(data.sourceRel) ? data.sourceRel : null}>{data.source}</PathLink> : "Not in source", source: DRIFT_CMD },
+                  ...data.resolutions.map((r, i) => ({
+                    field: r.label,
+                    value: `${r.explains}${r.destructive ? " Asks first." : ""}`,
+                    action: resolveAction(data, r, i === 0, engine),
+                    source: DRIFT_CMD,
+                  })),
                 ]}
               />
               {data.resolutions.length === 0 ? <Empty title="Settle this one by hand" body="MacBolt has no safe automatic step for it. Edit the source file that declares it, or remove the loaded copy yourself." /> : null}
             </Section>
-            {data.resolutions.length ? <Section title="Ways to settle it">
-              <Flow {...waysToSettle(data)} />
-            </Section> : null}
+            {data.resolutions.length ? (
+              <Section title="Ways to settle it" note={!engine ? <Tag tone="warn">Taking the source needs the sync engine, which is not installed</Tag> : undefined}>
+                <Flow {...waysToSettle(data)} />
+              </Section>
+            ) : null}
             <Section title="Loaded and source">
               {data.note ? <p className="border-b border-hair px-4 py-1 text-xs text-mute">{data.note}</p> : null}
               {data.left != null || data.right != null ? (
@@ -217,19 +282,20 @@ export function DriftDetailScreen() {
             </Section>
             {data.files.length ? (
               <Section title={`Files: ${data.files.length}`} note={`${data.files.filter((f) => f.state !== "in sync").length} differ`}>
-                <DataTable
+                <DataTable id="drift.item.files"
                   rows={data.files}
                   columns={[
-                    { key: "path", header: "File", value: (f) => f.path, mono: true },
+                    { key: "path", header: "File", value: (f) => f.path, cell: (f) => (hasFileRecord(f.rel) ? <PathLink rel={f.rel}><Mono>{f.path}</Mono></PathLink> : f.loaded ? <FileRef path={f.loaded}><Mono>{f.path}</Mono></FileRef> : <Mono>{f.path}</Mono>) },
                     { key: "state", header: "State", value: (f) => stateWord(f.state), cell: (f) => <StateTag state={f.state} /> },
                     { key: "size", header: "Size", value: (f) => f.size, cell: (f) => fmt.bytes(f.size), align: "right" },
                   ]}
                   rowKey={(f) => f.path}
-                  rowTo={() => data.optionTo ?? undefined}
+                  rowTo={(f) => (hasFileRecord(f.rel) ? `/config/item/file/${fmt.enc(f.rel!)}` : undefined)}
+                  tone={(f) => rowTone(f.state)}
                 />
               </Section>
             ) : null}
-            <HistorySection history={data.history} of={data.sourceRel ?? data.name} to={data.optionTo ?? undefined} />
+            <HistorySection history={data.history} of={data.sourceRel ?? data.name} />
           </>
         )}
       </Gate>

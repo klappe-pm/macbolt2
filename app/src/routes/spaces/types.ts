@@ -55,6 +55,8 @@ export interface SpaceRow {
   signins: string[];
   running: number;
   ports: number[];
+  /** The same programs as `running` counts, each with its pid, so a port can lead to its process. */
+  processes?: { pid: number; command: string; kind: "server" | "agent"; ports: number[] }[];
   lastOpened: string | null;
   opens: number;
 }
@@ -86,6 +88,10 @@ export interface Step {
   command: string;
   cwd: string | null;
   source: string | null;
+  /** The full path of `source`, for opening it in the editor. */
+  sourcePath?: string | null;
+  /** The process this step would start again, when it is already running. */
+  runningPid?: number | null;
   step?: number;
   desktopNote?: string | null;
 }
@@ -117,6 +123,16 @@ export interface Proc {
   projectName: string;
 }
 
+/** How one step of an opening went. */
+export interface OpenedStep {
+  id: string;
+  label: string;
+  ok: boolean;
+  /** Nothing was started: missing, or already running and left alone. */
+  skipped: boolean;
+  message: string;
+}
+
 export interface Opened {
   id: string;
   name: string;
@@ -124,6 +140,17 @@ export interface Opened {
   steps: number;
   failed: number;
   partial: boolean;
+  /** Empty for openings recorded before MacBolt kept each step. */
+  results?: OpenedStep[];
+}
+
+/** One row of `spaces.openings`: an opening of any space, with the space it belongs to. */
+export interface OpeningRow extends Opened {
+  project: string | null;
+  projectName: string | null;
+  /** Null when the space was deleted after it was opened: it has no page any more. */
+  to: string | null;
+  deleted?: boolean;
 }
 
 export interface Desktops {
@@ -133,6 +160,8 @@ export interface Desktops {
 
 export interface SpaceDetail {
   available: boolean;
+  reason?: string | null;
+  fix?: string | null;
   space: Space;
   saved: boolean;
   source: string;
@@ -142,9 +171,16 @@ export interface SpaceDetail {
   plan: Step[];
   access: Access[];
   signins: Signin[];
+  /** When the sign-in states were last checked, if they came from the five-minute cache. */
+  signinsCachedAt?: string | null;
   running: Proc[];
   desktops: Desktops;
+  /** The commands the Desktop facts were read with. */
+  desktopsSource?: string;
   terminalApp: string;
+  settingsFile?: string;
+  /** Whether spaces.json is on disk yet (it is written by the first save or opening). */
+  storeExists?: boolean;
   lastOpened: string | null;
   opens: number;
   history: Opened[];
@@ -188,9 +224,45 @@ export const KIND_LABEL: Record<ItemKind, string> = {
 
 export const SIGNIN_LABEL: Record<string, string> = { gh: "GitHub", vercel: "Vercel", supabase: "Supabase" };
 
+/** The Accounts screen names the GitHub tool by its service, not its command. */
+export const ACCOUNT_ID: Record<string, string> = { gh: "github", vercel: "vercel", supabase: "supabase" };
+export const accountPath = (name: string) => `/accounts/${ACCOUNT_ID[name] ?? name}`;
+
+export const SIGNIN_WORD: Record<Signin["state"], string> = {
+  signedIn: "signed in",
+  signedOut: "signed out",
+  notInstalled: "not installed",
+  unknown: "not checked",
+};
+
 export const nameOf = (path: string) => path.split("/").filter(Boolean).pop() ?? path;
 
 export const desktopText = (n: number) => (n > 0 ? `Desktop ${n}` : "Current");
+
+/** The local day (`YYYY-MM-DD`) of a time, as the by-day chart counts it. */
+export function localDay(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/**
+ * Activity keeps 30 days. Within them, a space opening has a row there on its day. Activity's range is
+ * calendar days (today and the 13 or 29 before it), so the age is counted in local calendar days too.
+ * Takes a time or a bare "YYYY-MM-DD" day, which is a local day as it stands.
+ */
+export function activityDayPath(iso: string, now = new Date()): string | undefined {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : localDay(iso);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  if (!m) return undefined;
+  const p = (n: number) => String(n).padStart(2, "0");
+  const today = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
+  // Whole days between the two dates, counted at UTC midnight so a clock change cannot shift them.
+  const age = Math.round((Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - Date.UTC(+m[1], +m[2] - 1, +m[3])) / 86_400_000);
+  if (Number.isNaN(age) || day > today || age < 0 || age >= 30) return undefined;
+  return `/activity?kind=Space&day=${day}${age >= 14 ? "&days=30" : ""}`;
+}
 
 /** A new item of a kind, with the defaults that make it work straight away. */
 export function blankItem(kind: ItemKind, taken: string[], project: string | null, options?: Options): Item {

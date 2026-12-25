@@ -23,6 +23,10 @@ pub struct Live {
     /// "busy", "idle", or empty when the runtime does not say.
     pub state: String,
     pub entrypoint: String,
+    /// The folder the status file names (Claude Code only); empty when nothing says.
+    pub cwd: String,
+    /// When the status file says the session started (Claude Code only), as ISO 8601.
+    pub started: Option<String>,
 }
 
 /// Parses `ps -axo pid=,ppid=,command=`.
@@ -92,12 +96,14 @@ pub fn claude_live(claude_dir: &Path, procs: &[Proc]) -> HashMap<String, Live> {
                 continue;
             }
             let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-            out.insert(id.to_string(), Live { pid: pid as u32, state: text("status"), entrypoint: text("entrypoint") });
+            // `startedAt` is in milliseconds since the epoch.
+            let started = v.get("startedAt").and_then(|x| x.as_i64()).and_then(super::model::iso_from_ms);
+            out.insert(id.to_string(), Live { pid: pid as u32, state: text("status"), entrypoint: text("entrypoint"), cwd: text("cwd"), started });
         }
     }
     for p in procs.iter().filter(|p| is_claude(&p.command)) {
         if let Some(id) = resumed_id(&p.command) {
-            out.entry(id).or_insert(Live { pid: p.pid, state: String::new(), entrypoint: "cli".into() });
+            out.entry(id).or_insert(Live { pid: p.pid, state: String::new(), entrypoint: "cli".into(), ..Default::default() });
         }
     }
     out
@@ -128,7 +134,7 @@ pub fn codex_live(procs: &[Proc], cwd_of: &HashMap<u32, String>, sessions: &[(St
             sessions.iter().find(|s| &s.1 == cwd && !out.contains_key(&s.0)).map(|s| s.0.clone())
         });
         if let Some(id) = id {
-            out.insert(id, Live { pid: p.pid, state: String::new(), entrypoint: "codex".into() });
+            out.insert(id, Live { pid: p.pid, state: String::new(), entrypoint: "codex".into(), ..Default::default() });
         }
     }
     out
@@ -169,6 +175,129 @@ pub fn owning_app(pid: u32, procs: &[Proc]) -> Option<String> {
     None
 }
 
+/// Parses `ps -o tty= -p <pid>`: "ttys003" becomes "/dev/ttys003"; "??" (no terminal) is `None`.
+pub fn parse_tty(text: &str) -> Option<String> {
+    let name = text.trim();
+    let ok = name.strip_prefix("tty").map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or(false);
+    ok.then(|| format!("/dev/{name}"))
+}
+
+/// The terminal a process is attached to, climbing to its parents (the shell, then the login
+/// process) when the process itself reports none. `lookup` runs `ps` for one process id.
+pub fn tty_of(pid: u32, procs: &[Proc], lookup: impl Fn(u32) -> Option<String>) -> Option<String> {
+    let mut current = pid;
+    for _ in 0..8 {
+        if let Some(tty) = lookup(current) {
+            return Some(tty);
+        }
+        let parent = procs.iter().find(|p| p.pid == current)?.ppid;
+        if parent <= 1 {
+            return None;
+        }
+        current = parent;
+    }
+    None
+}
+
+fn ps_tty(pid: u32) -> Option<String> {
+    util::run("/bin/ps", &["-o", "tty=", "-p", &pid.to_string()], None, 5).ok().and_then(|o| parse_tty(&o.stdout))
+}
+
+/// The terminal a live session is attached to, from the process list.
+pub fn find_tty(pid: u32, procs: &[Proc]) -> Option<String> {
+    tty_of(pid, procs, ps_tty)
+}
+
+/// The terminal apps whose windows can be picked by tty through their AppleScript dictionaries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TerminalKind {
+    Terminal,
+    ITerm,
+    Other,
+}
+
+pub fn terminal_kind(app: &str) -> TerminalKind {
+    match Path::new(app).file_stem().and_then(|n| n.to_str()).unwrap_or("") {
+        "Terminal" => TerminalKind::Terminal,
+        "iTerm" | "iTerm2" => TerminalKind::ITerm,
+        _ => TerminalKind::Other,
+    }
+}
+
+/// What `sessions.show` will run to bring a session forward, and how to say it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    pub program: String,
+    pub args: Vec<String>,
+    /// "Brings Terminal to the front and picks the tab on /dev/ttys003" or why it only brings the app forward.
+    pub effect: String,
+}
+
+// Terminal.app: a tab has a `tty`; a window has a `selected tab`. The tty is read from the script's
+// argument, never pasted into the script.
+const TERMINAL_SCRIPT: &str = r#"on run argv
+set wanted to item 1 of argv
+tell application "Terminal"
+repeat with w in windows
+repeat with t in tabs of w
+if tty of t is wanted then
+set selected tab of w to t
+set index of w to 1
+set frontmost of w to true
+activate
+return "picked"
+end if
+end repeat
+end repeat
+activate
+return "not found"
+end tell
+end run"#;
+
+// iTerm2: windows hold tabs, tabs hold sessions, and a session has a `tty`. `select` on each level
+// makes it current.
+const ITERM_SCRIPT: &str = r#"on run argv
+set wanted to item 1 of argv
+tell application "iTerm2"
+repeat with w in windows
+repeat with t in tabs of w
+repeat with s in sessions of t
+if tty of s is wanted then
+tell s to select
+tell t to select
+tell w to select
+activate
+return "picked"
+end if
+end repeat
+end repeat
+end repeat
+activate
+return "not found"
+end tell
+end run"#;
+
+/// How to bring the window of a session forward. `app` is the owning app's path, `tty` the session's
+/// terminal when one was found.
+pub fn focus(app: &str, tty: Option<&str>) -> Focus {
+    let name = Path::new(app).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| app.to_string());
+    let open = Focus { program: "/usr/bin/open".into(), args: vec!["-a".into(), app.to_string()], effect: String::new() };
+    match (terminal_kind(app), tty) {
+        (TerminalKind::Terminal, Some(tty)) => Focus {
+            program: "/usr/bin/osascript".into(),
+            args: vec!["-e".into(), TERMINAL_SCRIPT.into(), tty.to_string()],
+            effect: format!("Brings Terminal to the front and picks the tab on {tty}."),
+        },
+        (TerminalKind::ITerm, Some(tty)) => Focus {
+            program: "/usr/bin/osascript".into(),
+            args: vec!["-e".into(), ITERM_SCRIPT.into(), tty.to_string()],
+            effect: format!("Brings iTerm2 to the front and picks the session on {tty}."),
+        },
+        (TerminalKind::Terminal | TerminalKind::ITerm, None) => Focus { effect: format!("Brings {name} to the front. The session's terminal could not be found, so the tab is not picked."), ..open },
+        (TerminalKind::Other, _) => Focus { effect: format!("Brings {name} to the front. {name} cannot pick a tab, so look for the session there."), ..open },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,13 +331,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::write(sessions.join("2884.json"), r#"{"pid":2884,"sessionId":"aaaaaaaa-0000-0000-0000-000000000001","status":"idle","entrypoint":"claude-desktop"}"#).unwrap();
+        std::fs::write(
+            sessions.join("2884.json"),
+            r#"{"pid":2884,"sessionId":"aaaaaaaa-0000-0000-0000-000000000001","status":"idle","entrypoint":"claude-desktop","cwd":"/Users/me/projects/shop","startedAt":1798148055788}"#,
+        )
+        .unwrap();
         std::fs::write(sessions.join("9999.json"), r#"{"pid":9999,"sessionId":"aaaaaaaa-0000-0000-0000-000000000002","status":"busy"}"#).unwrap();
         std::fs::write(sessions.join("2884.abc.key"), "never read").unwrap();
         let live = claude_live(dir.path(), &parse_ps(PS));
         assert_eq!(live.len(), 2);
-        assert_eq!(live["aaaaaaaa-0000-0000-0000-000000000001"], Live { pid: 2884, state: "idle".into(), entrypoint: "claude-desktop".into() });
-        assert_eq!(live["11111111-2222-3333-4444-555555555555"].pid, 600, "found from --resume on the command line");
+        assert_eq!(
+            live["aaaaaaaa-0000-0000-0000-000000000001"],
+            Live { pid: 2884, state: "idle".into(), entrypoint: "claude-desktop".into(), cwd: "/Users/me/projects/shop".into(), started: Some("2026-12-24T21:34:15Z".into()) }
+        );
+        let resumed = &live["11111111-2222-3333-4444-555555555555"];
+        assert_eq!(resumed.pid, 600, "found from --resume on the command line");
+        assert_eq!((resumed.cwd.as_str(), &resumed.started), ("", &None), "the command line says nothing about where or when");
         assert!(!live.contains_key("aaaaaaaa-0000-0000-0000-000000000002"), "its process is gone");
     }
 
@@ -228,5 +366,47 @@ mod tests {
         assert_eq!(owning_app(600, &procs).as_deref(), Some("/Applications/Ghostty.app"));
         assert_eq!(owning_app(2884, &procs).as_deref(), Some("/Applications/Claude.app"));
         assert_eq!(owning_app(3000, &procs), None);
+    }
+
+    #[test]
+    fn reads_a_tty_and_climbs_to_the_shell_for_one() {
+        assert_eq!(parse_tty("ttys003\n").as_deref(), Some("/dev/ttys003"));
+        assert_eq!(parse_tty("  ttys012  ").as_deref(), Some("/dev/ttys012"));
+        assert_eq!(parse_tty("??\n"), None);
+        assert_eq!(parse_tty(""), None);
+        assert_eq!(parse_tty("ttys003; rm -rf ~"), None, "only a plain device name is accepted");
+        let procs = parse_ps(PS);
+        // The agent itself reports no terminal; its shell (511) does.
+        let shell_only = |pid: u32| (pid == 511).then(|| "/dev/ttys004".to_string());
+        assert_eq!(tty_of(600, &procs, shell_only).as_deref(), Some("/dev/ttys004"));
+        assert_eq!(tty_of(600, &procs, |pid| (pid == 600).then(|| "/dev/ttys001".to_string())).as_deref(), Some("/dev/ttys001"));
+        assert_eq!(tty_of(2884, &procs, |_| None), None, "a desktop app's session has no terminal");
+        assert_eq!(tty_of(4242, &procs, |_| None), None, "unknown process");
+    }
+
+    #[test]
+    fn picks_the_tab_only_where_the_app_can() {
+        let terminal = focus("/System/Applications/Utilities/Terminal.app", Some("/dev/ttys003"));
+        assert_eq!(terminal.program, "/usr/bin/osascript");
+        assert_eq!(terminal.args[0], "-e");
+        assert!(terminal.args[1].contains("tell application \"Terminal\"") && terminal.args[1].contains("tty of t is wanted"));
+        assert_eq!(terminal.args[2], "/dev/ttys003", "the tty is an argument, not part of the script");
+        assert!(!terminal.args[1].contains("ttys003"));
+        assert_eq!(terminal.effect, "Brings Terminal to the front and picks the tab on /dev/ttys003.");
+
+        let iterm = focus("/Applications/iTerm.app", Some("/dev/ttys003"));
+        assert!(iterm.args[1].contains("tell application \"iTerm2\"") && iterm.args[1].contains("sessions of t"));
+        assert_eq!(iterm.args[2], "/dev/ttys003");
+        assert!(iterm.effect.contains("picks the session on /dev/ttys003"));
+
+        let no_tty = focus("/System/Applications/Utilities/Terminal.app", None);
+        assert_eq!((no_tty.program.as_str(), no_tty.args.clone()), ("/usr/bin/open", vec!["-a".to_string(), "/System/Applications/Utilities/Terminal.app".to_string()]));
+        assert!(no_tty.effect.contains("tab is not picked"), "{}", no_tty.effect);
+
+        let ghostty = focus("/Applications/Ghostty.app", Some("/dev/ttys003"));
+        assert_eq!(ghostty.program, "/usr/bin/open");
+        assert_eq!(ghostty.effect, "Brings Ghostty to the front. Ghostty cannot pick a tab, so look for the session there.");
+        assert_eq!(terminal_kind("/Applications/iTerm2.app"), TerminalKind::ITerm);
+        assert_eq!(terminal_kind("/Applications/Claude.app"), TerminalKind::Other);
     }
 }

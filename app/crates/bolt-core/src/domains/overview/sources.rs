@@ -67,8 +67,18 @@ fn spec(key: &str) -> Option<(&'static str, Value)> {
         "ds" => ("ds.status", json!({})),
         "commands" => ("commands.list", json!({})),
         "usageToday" => ("usage.day", json!({ "day": "today" })),
-        "commits" => ("git log", json!({})),
-        "prHistory" => ("gh api graphql", json!({})),
+        "usageBudget" => ("usage.budget", json!({})),
+        "configSkills" => ("config.inventory", json!({ "kind": "skills" })),
+        "configRules" => ("config.inventory", json!({ "kind": "rules" })),
+        "configHooks" => ("config.inventory", json!({ "kind": "hooks" })),
+        "configAgents" => ("config.inventory", json!({ "kind": "agents" })),
+        // Not core commands: what the overview runs itself, named the way a person could trace it.
+        "commits" => ("git log --all --shortstat in every project", json!({})),
+        "prHistory" => ("gh api graphql: your pull requests changed in the last 30 days", json!({})),
+        "views" => ("views.list", json!({})),
+        "workspaces" => ("workspaces.list", json!({})),
+        "agents" => ("agents.list", json!({})),
+        "reports" => ("reports.list", json!({})),
         _ => return None,
     })
 }
@@ -78,11 +88,23 @@ fn ttl(key: &str) -> u64 {
         return ONE_SHOT_TTL_SECS;
     }
     match key {
-        "repos" | "sessions" | "running" | "containers" | "jobs" | "spaces" | "setups" | "commands" | "drift" => LIVE_TTL_SECS,
-        "prHistory" | "accounts" | "domains" | "ds" => SLOW_TTL_SECS,
-        "projects" | "commits" => HEAVY_TTL_SECS,
+        // Merge (pullsYours), Sync design files (ds) and Sign in (accounts) are buttons on these screens too.
+        // Their own commands keep what they read, so asking again is cheap.
+        "repos" | "sessions" | "running" | "containers" | "jobs" | "spaces" | "setups" | "commands" | "drift" | "views" | "workspaces" | "agents" | "pullsYours" | "ds"
+        | "accounts" => LIVE_TTL_SECS,
+        "prHistory" | "domains" | "usageBudget" | "configSkills" | "configRules" | "configHooks" | "configAgents" => SLOW_TTL_SECS,
+        // Reports walk every project's reports folder and the agent-runtime-config tree.
+        "projects" | "commits" | "reports" => HEAVY_TTL_SECS,
         _ => TTL_SECS,
     }
+}
+
+/// True while a remembered answer may be served without asking again. A "not available" answer (gh not
+/// installed or signed out) is kept only briefly whatever its source, so its note and Sign in button go
+/// away soon after the operator mended it.
+fn fresh(key: &str, age: u64, v: &Value) -> bool {
+    let unavailable = v.get("available").and_then(|a| a.as_bool()) == Some(false);
+    age <= if unavailable && !*ONE_SHOT { ttl(key).min(LIVE_TTL_SECS) } else { ttl(key) }
 }
 
 /// The command a source key stands for, for the notes shown to the operator.
@@ -93,7 +115,7 @@ pub fn command_of(key: &str) -> String {
 fn compute(key: &str) -> Result<Value, String> {
     let Some((cmd, args)) = spec(key) else { return Err(format!("unknown source {key}")) };
     if key == "commits" {
-        return Ok(super::git::collect_value(WINDOW_DAYS));
+        return super::git::collect_value(WINDOW_DAYS);
     }
     if key == "prHistory" {
         return super::prs::collect_value(WINDOW_DAYS);
@@ -160,6 +182,9 @@ pub struct Sources {
     map: HashMap<String, Arc<Value>>,
     /// `{source, command, problem, stale}` for every source that was left out or is older than asked.
     pub notes: Vec<Value>,
+    /// `{source, command, ageSeconds}` for every source that answered: what the screen was read from, and
+    /// how old each part is. The page shows it so a number can be traced to its command.
+    pub reads: Vec<Value>,
 }
 
 static NOTHING: Value = Value::Null;
@@ -183,23 +208,70 @@ impl Sources {
     /// A signed-out or broken source answers with an empty list: say why, or it reads as "nothing to do".
     /// Containers, setups and commands are left out: not using them is no problem to report.
     pub fn note_unavailable(&mut self) {
-        for key in ["pullsYours", "sessions", "spaces", "drift", "projects"] {
+        for key in ["pullsYours", "prHistory", "sessions", "spaces", "drift", "projects", "views", "agents", "reports"] {
             if !self.has(key) || self.answered(key) {
                 continue;
             }
             let (reason, fix) = (st(self.get(key), "reason"), st(self.get(key), "fix"));
             let reason = if reason.is_empty() { "could not be read" } else { reason };
             let problem = if fix.is_empty() { reason.to_string() } else { format!("{}. To fix it: {fix}", reason.trim_end_matches('.')) };
-            self.notes.push(json!({ "source": key, "command": command_of(key), "problem": problem, "stale": false }));
+            let mut note = json!({ "source": key, "command": command_of(key), "problem": problem, "stale": false });
+            if !fix.is_empty() {
+                note["fix"] = json!(fix);
+            }
+            // One button for one fix: signed out of GitHub, both pull request sources would offer Sign in.
+            if let Some(action) = fix_action(key, fix).filter(|a| !self.notes.iter().any(|n| n["action"] == *a)) {
+                note["action"] = action;
+            }
+            self.notes.push(note);
+        }
+        // `git log` that failed in some projects: their commits are missing, so the counts are too low.
+        let failed = num(self.get("commits"), "failed");
+        if failed > 0 {
+            let of = num(self.get("commits"), "repos");
+            let first = &self.get("commits")["unread"][0];
+            let problem = format!("git log could not read {failed} of {of} projects, so commits may count too few (first: {}: {})", st(first, "project"), st(first, "problem"));
+            self.notes.push(json!({ "source": "commits", "command": command_of("commits"), "problem": problem, "stale": true }));
         }
         if self.get("prHistory")["complete"] == json!(false) {
             self.notes.push(json!({ "source": "prHistory", "command": command_of("prHistory"), "problem": "there are more than GitHub lists in one go, so older days may count too few", "stale": true }));
         }
+        // When GitHub could not be reached, `pulls.list` answers with its last kept list and says how old it
+        // is. That is an answer, not an error, so it is noted here or the list would pass for fresh.
+        for key in ["pullsYours", "pullsReview"] {
+            let v = self.get(key);
+            if v["stale"] != json!(true) {
+                continue;
+            }
+            let problem = if st(v, "note").is_empty() { "GitHub could not be reached; the last kept list is shown".to_string() } else { st(v, "note").to_string() };
+            let mut note = json!({ "source": key, "command": command_of(key), "problem": problem, "stale": true });
+            if let Some(age) = v.get("ageSeconds").and_then(|a| a.as_u64()) {
+                note["ageSeconds"] = json!(age);
+            }
+            self.notes.push(note);
+        }
+    }
+    fn took(&mut self, key: &str, v: Arc<Value>, age: u64) {
+        self.map.insert(key.to_string(), v);
+        self.reads.push(json!({ "source": key, "command": command_of(key), "ageSeconds": age }));
     }
     #[cfg(test)]
     pub fn of(pairs: Vec<(&str, Value)>) -> Sources {
-        Sources { map: pairs.into_iter().map(|(k, v)| (k.to_string(), Arc::new(v))).collect(), notes: Vec::new() }
+        Sources { map: pairs.into_iter().map(|(k, v)| (k.to_string(), Arc::new(v))).collect(), notes: Vec::new(), reads: Vec::new() }
     }
+}
+
+/// The one button that mends a source that is not available, when MacBolt has a command for it: signing
+/// in to GitHub, or opening Settings for a folder that is not set. Other fixes stay a command to type.
+fn fix_action(key: &str, fix: &str) -> Option<Value> {
+    let fix = fix.to_lowercase();
+    if (key == "pullsYours" || key == "prHistory") && fix.contains("gh auth login") {
+        return Some(launch("Sign in to GitHub", "accounts.signIn", json!({ "id": "github" }), "", "primary"));
+    }
+    if fix.contains("settings") {
+        return Some(nav("Open Settings", "/settings"));
+    }
+    None
 }
 
 /// Reads the named sources, all at once. Never fails: what cannot be read in time is noted and left out.
@@ -219,14 +291,14 @@ fn load_with(keys: &[&'static str], quick: bool) -> Sources {
     for &key in keys {
         let cached = lookup(key);
         if let Some((age, v)) = &cached {
-            if *age <= ttl(key) {
-                out.map.insert(key.to_string(), v.clone());
+            if fresh(key, *age, v) {
+                out.took(key, v.clone(), *age);
                 continue;
             }
         }
         let reading = start(key);
-        if let (true, Some((_, v))) = (quick, &cached) {
-            out.map.insert(key.to_string(), v.clone());
+        if let (true, Some((age, v))) = (quick, &cached) {
+            out.took(key, v.clone(), *age);
             continue;
         }
         waiting.push((key, cached, reading));
@@ -242,7 +314,7 @@ fn load_with(keys: &[&'static str], quick: bool) -> Sources {
                 // Another read of this source is under way: take its answer when it lands.
                 let running = lock(&IN_FLIGHT).contains(&mem_key(key));
                 if let Some((age, v)) = lookup(key) {
-                    if age <= ttl(key) {
+                    if fresh(key, age, &v) {
                         break Ok(v);
                     }
                 }
@@ -257,10 +329,10 @@ fn load_with(keys: &[&'static str], quick: bool) -> Sources {
         };
         match (got, cached) {
             (Ok(v), _) => {
-                out.map.insert(key.to_string(), v);
+                out.took(key, v, 0);
             }
             (Err(problem), Some((age, v))) => {
-                out.map.insert(key.to_string(), v);
+                out.took(key, v, age);
                 out.notes.push(json!({ "source": key, "command": command_of(key), "problem": problem, "stale": true, "ageSeconds": age }));
             }
             (Err(problem), None) => {
@@ -404,7 +476,63 @@ mod tests {
         s.note_unavailable();
         assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
         assert_eq!(s.notes[0]["problem"], "GitHub is not signed in. To fix it: gh auth login");
+        assert_eq!(s.notes[0]["fix"], "gh auth login");
+        assert_eq!(s.notes[0]["action"], json!({ "label": "Sign in to GitHub", "kind": "launch", "cmd": "accounts.signIn", "args": { "id": "github" }, "tone": "primary" }));
+        let mut folder = Sources::of(vec![("projects", json!({ "available": false, "reason": "No project folder is set", "fix": "Add one in Settings", "projects": [] }))]);
+        folder.note_unavailable();
+        assert_eq!(folder.notes[0]["action"], json!({ "label": "Open Settings", "kind": "nav", "to": "/settings" }));
+        let mut plain = Sources::of(vec![("sessions", json!({ "available": false, "reason": "Claude Code is not installed", "fix": "brew install claude", "sessions": [] }))]);
+        plain.note_unavailable();
+        assert!(plain.notes[0].get("action").is_none(), "a shell command to type is shown, not run");
         assert!(!s.answered("pullsYours") && s.answered("sessions") && !s.answered("repos"));
+    }
+
+    #[test]
+    fn what_a_button_here_changes_is_read_again_soon() {
+        for key in ["pullsYours", "ds", "accounts", "repos", "sessions"] {
+            assert_eq!(ttl(key), LIVE_TTL_SECS, "{key}");
+        }
+        assert_eq!(ttl("prHistory"), SLOW_TTL_SECS);
+        // A signed-out answer is asked again soon, so the note goes once the operator signed in.
+        let out = json!({ "available": false, "reason": "GitHub is not signed in", "fix": "gh auth login" });
+        assert!(fresh("prHistory", LIVE_TTL_SECS, &out) && !fresh("prHistory", LIVE_TTL_SECS + 1, &out));
+        assert!(fresh("prHistory", 60, &json!({ "pulls": [] })));
+    }
+
+    #[test]
+    fn missing_gh_and_unread_projects_are_said() {
+        let mut s = Sources::of(vec![
+            ("prHistory", json!({ "available": false, "reason": "GitHub is not signed in", "fix": "gh auth login", "pulls": [], "complete": true })),
+            ("commits", json!({ "commits": [], "repos": 12, "failed": 2, "unread": [{ "project": "/p/b", "problem": "git did not finish within 10 seconds" }] })),
+        ]);
+        s.note_unavailable();
+        let pr = s.notes.iter().find(|n| n["source"] == "prHistory").expect("a note for past pull requests");
+        assert_eq!(pr["problem"], "GitHub is not signed in. To fix it: gh auth login");
+        assert_eq!(pr["action"]["cmd"], "accounts.signIn");
+        let mut both = Sources::of(vec![
+            ("pullsYours", json!({ "available": false, "reason": "GitHub is not signed in.", "fix": "gh auth login", "yours": [] })),
+            ("prHistory", json!({ "available": false, "reason": "GitHub is not signed in", "fix": "gh auth login", "pulls": [], "complete": true })),
+        ]);
+        both.note_unavailable();
+        assert_eq!((both.notes.len(), both.notes.iter().filter(|n| n.get("action").is_some()).count()), (2, 1), "one Sign in button");
+        assert!(!s.answered("prHistory"), "unknown, not zero");
+        let commits = s.notes.iter().find(|n| n["source"] == "commits").expect("a note for commits");
+        assert_eq!(commits["problem"], "git log could not read 2 of 12 projects, so commits may count too few (first: /p/b: git did not finish within 10 seconds)");
+        let mut whole = Sources::of(vec![("commits", json!({ "commits": [], "repos": 3, "failed": 0, "unread": [] }))]);
+        whole.note_unavailable();
+        assert!(whole.notes.is_empty());
+    }
+
+    #[test]
+    fn a_kept_pull_request_list_is_noted_as_old_with_its_age() {
+        let mut s = Sources::of(vec![
+            ("pullsYours", json!({ "available": true, "yours": [{ "id": "o/r#1" }], "stale": true, "ageSeconds": 7200, "note": "Showing the list from 2 hours ago; GitHub could not be reached: no network" })),
+            ("pullsReview", json!({ "available": true, "review": [] })),
+        ]);
+        s.note_unavailable();
+        assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+        assert_eq!(s.notes[0], json!({ "source": "pullsYours", "command": "pulls.list", "problem": "Showing the list from 2 hours ago; GitHub could not be reached: no network", "stale": true, "ageSeconds": 7200 }));
+        assert!(s.answered("pullsYours"), "the list itself still counts");
     }
 
     #[test]

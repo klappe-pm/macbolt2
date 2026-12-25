@@ -35,12 +35,25 @@ export interface Proc {
   session?: { id: string; name: string | null; status: string | null } | null;
 }
 
+/** Where each fact of a `running.*` answer comes from. */
+export interface ProcSources {
+  ports: string;
+  processes: string;
+  folders: string;
+  sessions: string;
+  projects: string;
+  env: string;
+  files: string;
+}
+
 export interface RunningList {
   servers: Proc[];
   agents: Proc[];
   counts: { servers: number; agents: number; exposed: number };
   readAt: string;
-  sources: { ports: string; processes: string; folders: string };
+  sources: ProcSources;
+  /** Reads that did not finish, in plain words. A list is not empty while one of its sources is missing. */
+  problems: string[];
 }
 
 export interface Relative {
@@ -78,6 +91,8 @@ export interface RunningDetail {
   envSource?: string;
   logHints?: OpenFile[];
   readAt?: string;
+  sources?: ProcSources;
+  problems?: string[];
 }
 
 export interface Container {
@@ -101,6 +116,8 @@ export interface Container {
   runningFor: string;
   networks: string;
   size: string;
+  /** The size as a number, for sorting; `size` is the runtime's own words. */
+  sizeBytes: number | null;
   engine: string;
 }
 
@@ -109,6 +126,7 @@ export interface ContainerImage {
   repository: string;
   tag: string;
   size: string;
+  sizeBytes: number | null;
   created: string | null;
   createdSince: string;
   usedBy: number;
@@ -129,6 +147,8 @@ export interface ContainersList {
   available: boolean;
   reason?: string;
   fix?: string;
+  /** False when `fix` is advice to read, not a command to run. */
+  fixIsCommand?: boolean;
   runtime?: string | null;
   tool?: string;
   canStartRuntime?: boolean;
@@ -138,6 +158,9 @@ export interface ContainersList {
   composeProjects: ComposeProject[];
   counts: { containers: number; running: number; images: number; composeProjects: number };
   source?: string;
+  /** Why `images` is empty when it could not be read (or the runtime does not list images). */
+  imagesProblem?: string | null;
+  sources?: { list: string; images: string; compose: string };
 }
 
 export interface Mount {
@@ -194,6 +217,8 @@ export interface ContainerDetail {
   found: boolean;
   reason?: string;
   fix?: string;
+  /** False when `fix` is advice to read, not a command to run. */
+  fixIsCommand?: boolean;
   runtime?: string;
   tool?: string;
   canRestart?: boolean;
@@ -202,7 +227,21 @@ export interface ContainerDetail {
   siblings?: Container[];
   logLines?: string[];
   logByDay?: DayCount[];
+  /** Why `logLines` is empty when the runtime's log call failed. */
+  logProblem?: string | null;
   sources?: { list: string; inspect: string; logs: string };
+}
+
+/** `containers.logs`: more lines than the detail reads by itself. */
+export interface ContainerLogs {
+  available: boolean;
+  found: boolean;
+  id?: string;
+  name?: string;
+  lines: string[];
+  byDay: DayCount[];
+  logProblem?: string | null;
+  source?: string;
 }
 
 export interface Job {
@@ -272,7 +311,9 @@ export interface JobDetail {
     source: string;
   } | null;
   envNames?: string[];
-  logs?: { kind: string; which: "out" | "err"; log: LogTail }[];
+  /** `byDay`: this log's own lines per day. */
+  logs?: { kind: string; which: "out" | "err"; log: LogTail; byDay?: DayCount[] }[];
+  /** Every log's lines per day, added together. */
   logByDay?: DayCount[];
   target?: string;
 }

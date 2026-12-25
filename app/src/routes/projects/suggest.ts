@@ -3,6 +3,21 @@ import type { Project } from "./types";
 
 export const projectPath = (id: string) => `/projects/${fmt.enc(id)}`;
 export const repoPath = (id: string) => `/repos/${fmt.enc(id)}`;
+/**
+ * The commits behind one bar of the chart, and behind one contributor. Both land on the record's
+ * commits section: the chart and the contributors sit in the side column, which stacks below the
+ * main one on a narrow window, so without the hash the change would happen off screen.
+ */
+export const dayTo = (id: string, day: string) => `${projectPath(id)}?day=${encodeURIComponent(day)}#recent-commits`;
+export const authorTo = (id: string, author: string) => `${projectPath(id)}?author=${encodeURIComponent(author)}#recent-commits`;
+/**
+ * A commit time in UTC, so rows sort by the moment and not by the text of each committer's offset.
+ * Still a date in words, so the table's filter box matches "2026-12-20".
+ */
+export const timeOf = (at: string | null | undefined) => {
+  const t = at ? Date.parse(at) : Number.NaN;
+  return Number.isNaN(t) ? null : new Date(t).toISOString();
+};
 
 /**
  * The one next thing to do with a project, in this order: push what is unpushed, look at what has
@@ -40,7 +55,10 @@ export const STATE_TONE: Record<string, Tone> = { active: "go", inactive: "none"
 export const stateLabel = (state: string | null | undefined) =>
   state ? state.charAt(0).toUpperCase() + state.slice(1) : "Not in registry";
 
-/** The buttons that open a project somewhere. All are launches, so each runs in a context. */
+/**
+ * The buttons that open a project somewhere. All are launches, so each runs in a context. What is
+ * running is not repeated here: the header suggests "Open" for it and every Running row has its port.
+ */
 export function openActions(p: Project, editor: string | undefined): ActionDef[] {
   const open = (label: string, target: string, extra: Partial<ActionDef> = {}): ActionDef => ({
     label,
@@ -59,7 +77,5 @@ export function openActions(p: Project, editor: string | undefined): ActionDef[]
     open("Finder", "finder"),
     p.remoteWeb ? open(remote, "github") : open(remote, "github", { disabled: true, reason: "This project has no remote." }),
   ];
-  // Only offered while something answers: a page that is not running would open to an error.
-  if (p.isRunning && p.running[0]) out.push(open(`Open :${p.running[0].port}`, "web", { tone: "go" }));
   return out;
 }

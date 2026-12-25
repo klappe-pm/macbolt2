@@ -334,7 +334,8 @@ pub fn error_of(provider: &str, status: u16, body: &str) -> Option<String> {
     };
     match found {
         Some(m) => Some(m.chars().take(300).collect()),
-        None if json.is_none() && provider != "namecheap" && !(status == 204 && body.trim().is_empty()) => {
+        // An empty success (GoDaddy answers a PATCH or PUT of records with 200 and no body) is a success.
+        None if json.is_none() && provider != "namecheap" && !((200..300).contains(&status) && body.trim().is_empty()) => {
             Some(format!("{} sent an answer MacBolt could not read (HTTP {status})", provider_name(provider)))
         }
         None if !(200..300).contains(&status) => Some(format!("{} answered HTTP {status}", provider_name(provider))),
@@ -385,9 +386,10 @@ pub fn porkbun_date(s: &str) -> Option<String> {
     chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S").ok().map(|d| format!("{}Z", d.format("%Y-%m-%dT%H:%M:%S")))
 }
 
-/// `02/15/2022` (Namecheap, month first) as an ISO date.
+/// `02/15/2022` (Namecheap, month first) as a bare ISO date. Namecheap gives a calendar day, not a moment, so no
+/// time or zone is invented: the page reads a bare date as that day where the operator is.
 pub fn namecheap_date(s: &str) -> Option<String> {
-    chrono::NaiveDate::parse_from_str(s.trim(), "%m/%d/%Y").ok().map(|d| format!("{}T00:00:00Z", d.format("%Y-%m-%d")))
+    chrono::NaiveDate::parse_from_str(s.trim(), "%m/%d/%Y").ok().map(|d| d.format("%Y-%m-%d").to_string())
 }
 
 fn editable(provider: &str, kind: &str) -> bool {
@@ -911,6 +913,10 @@ pub fn plan_save(provider: &str, domain: &str, zone_id: Option<&str>, existing: 
                 Send::Cli { args }
             }
             None => {
+                // `vercel dns add` takes no TTL, so one asked for would be dropped without a word.
+                if r.ttl.is_some() {
+                    return Err(anyhow!("Vercel sets the TTL of a new record itself. Add the record without a TTL, then change it."));
+                }
                 let mut args = vec!["dns".to_string(), "add".into(), domain.to_string(), r.name.clone(), r.kind.clone(), r.value.clone()];
                 if let Some(p) = r.priority {
                     args.push(p.to_string());
@@ -1084,6 +1090,9 @@ mod tests {
         assert!(plan_save("godaddy", "example.org", None, &existing, &rename).is_err());
         assert_eq!(error_of("godaddy", 401, r#"{"code":"UNABLE_TO_AUTHENTICATE","message":"Unauthorized : Could not authenticate API key/secret"}"#).unwrap(), "Unauthorized : Could not authenticate API key/secret");
         assert!(error_of("godaddy", 204, "").is_none());
+        assert!(error_of("godaddy", 200, "").is_none(), "GoDaddy answers a PATCH or PUT of records with 200 and no body");
+        assert!(error_of("cloudflare", 200, "  ").is_none());
+        assert!(error_of("godaddy", 200, "<html>").is_some(), "a body that cannot be read is still a problem");
     }
 
     // The List Zones and DNS record examples from developers.cloudflare.com/api.
@@ -1120,7 +1129,7 @@ mod tests {
     fn namecheap_is_read_only_and_hides_its_key() {
         let d = parse_domains("namecheap", NAMECHEAP_DOMAINS).unwrap();
         assert_eq!(d.len(), 2);
-        assert_eq!((d[0].expires.as_deref(), d[0].auto_renew, d[1].auto_renew), (Some("2022-02-15T00:00:00Z"), Some(false), Some(true)));
+        assert_eq!((d[0].expires.as_deref(), d[0].auto_renew, d[1].auto_renew), (Some("2022-02-15"), Some(false), Some(true)));
         let r = parse_records("namecheap", "domain.com", NAMECHEAP_HOSTS).unwrap();
         assert_eq!((r[1].id.as_str(), r[1].name.as_str(), r[1].ttl, r[1].priority, r[1].editable), ("14", "www", Some(1800), None, false));
         let c = creds(&[("apiuser", "ada"), ("apikey", "NC_SECRET"), ("clientip", "203.0.113.9")]);
@@ -1151,6 +1160,8 @@ mod tests {
         assert_eq!(plan.display("vercel"), "vercel dns add bought.dev @ MX mx1.example.com 20");
         let del = plan_delete("vercel", "bought.dev", None, &recs, "rec_abc123").unwrap();
         assert_eq!(del.display("vercel"), "vercel dns remove rec_abc123 --confirm-name rec_abc123");
+        let with_ttl = RecordInput { ttl: Some(300), ..add.clone() };
+        assert!(plan_save("vercel", "bought.dev", None, &recs, &with_ttl).unwrap_err().to_string().contains("TTL"), "a TTL Vercel would drop is refused");
         assert!(plan_save("vercel", "bought.dev", None, &recs, &RecordInput { id: Some("rec_sys".into()), ..add }).is_err());
     }
 

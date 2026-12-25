@@ -22,7 +22,10 @@ export interface Off {
 export interface FieldFact {
   field: string;
   value: string | number;
+  /** The command, file or table the value came from. */
   source: string;
+  /** The button that acts on the value: opens an address, runs a command. */
+  action?: Suggest;
 }
 
 export interface Account {
@@ -72,6 +75,8 @@ export interface VercelProject {
   stateLabel: string;
   site: string | null;
   deploymentId: string | null;
+  /** The deployment serving production now (vercel.get only): the newest production deploy when it went live, else the newest ready one. */
+  liveDeploymentId?: string | null;
   deploymentUrl: string | null;
   deployedAt: string | null;
   branch: string | null;
@@ -114,6 +119,10 @@ export interface VercelList extends Off {
 }
 export interface Deployment {
   id: string;
+  /** The Vercel project it belongs to, and the local folder linked to that project. */
+  projectId: string;
+  project: string | null;
+  projectName: string | null;
   url: string | null;
   state: string | null;
   stateLabel: string;
@@ -129,12 +138,14 @@ export interface Deployment {
   canRollBack: boolean | null;
 }
 export interface DeployDay {
+  projectId: string;
   day: string;
   ready: number;
   failed: number;
   other: number;
 }
 export interface ProjectDomain {
+  projectId: string;
   name: string;
   apex: string | null;
   verified: boolean | null;
@@ -143,6 +154,7 @@ export interface ProjectDomain {
   addedAt: string | null;
 }
 export interface EnvName {
+  projectId: string;
   key: string;
   production: boolean;
   preview: boolean;
@@ -156,6 +168,8 @@ export interface VercelDetail extends Off {
   project?: VercelProject;
   deployments?: Deployment[];
   deploymentsCapped?: boolean;
+  /** A later page of deployments failed, so the list ends early. */
+  deploymentsBroken?: boolean;
   byDay?: DeployDay[];
   domains?: ProjectDomain[];
   env?: EnvName[];
@@ -203,7 +217,13 @@ export interface SupabaseList extends Off {
   cachedAt?: string;
   readWith?: string;
 }
-export interface SupabaseBranch {
+/** The hosted project a sub-row belongs to, and the local folder linked to it. */
+export interface OfSupabaseProject {
+  projectRef: string;
+  project: string | null;
+  projectName: string | null;
+}
+export interface SupabaseBranch extends OfSupabaseProject {
   id: string;
   name: string | null;
   gitBranch: string | null;
@@ -215,7 +235,7 @@ export interface SupabaseBranch {
   createdAt: string | null;
   updatedAt: string | null;
 }
-export interface SupabaseFunction {
+export interface SupabaseFunction extends OfSupabaseProject {
   slug: string;
   name: string | null;
   status: string | null;
@@ -224,7 +244,7 @@ export interface SupabaseFunction {
   updatedAt: string | null;
   createdAt: string | null;
 }
-export interface Migration {
+export interface Migration extends OfSupabaseProject {
   file: string;
   version: string | null;
   name: string;
@@ -232,15 +252,21 @@ export interface Migration {
   bytes: number;
   path: string;
 }
+export interface MigrationDay extends OfSupabaseProject {
+  day: string;
+  files: number;
+}
 export interface SupabaseDetail extends Off {
   ref?: string;
+  /** False when the signed-in account does not list this ref (a branch of another project, another org). */
+  found?: boolean;
   project?: SupabaseProject;
   branches?: SupabaseBranch[];
   branchesNote?: string | null;
   functions?: SupabaseFunction[];
   functionsNote?: string | null;
   migrations?: Migration[];
-  migrationsByDay?: { day: string; files: number }[];
+  migrationsByDay?: MigrationDay[];
   remoteMigrations?: { available: boolean; reason: string; fix: string };
   readAt?: string;
   cachedAt?: string;
@@ -282,6 +308,8 @@ export interface DomainRow {
   dnsHostId: string | null;
   dnsHost: string | null;
   nameservers: string[];
+  /** Where the name servers came from: a provider's API, or the dig command that asked the public DNS. */
+  nameserversWith?: string | null;
   expires: string | null;
   daysLeft: number | null;
   autoRenew: boolean | null;
@@ -299,6 +327,8 @@ export interface DomainRow {
   projectsRead?: boolean;
   project: string | null;
   projectName: string | null;
+  /** The `.vercel/project.json` that ties the Vercel project to the local folder. */
+  linkSource?: string | null;
   suggested: Suggest;
 }
 export interface DomainList {
@@ -310,6 +340,8 @@ export interface DomainList {
   cachedAt?: string;
 }
 export interface DnsRecord {
+  /** The domain the record belongs to. */
+  domain?: string;
   id: string;
   type: string;
   name: string;
@@ -328,7 +360,13 @@ export interface RecordList {
   fix: string | null;
   addKey: string | null;
   records: DnsRecord[];
+  /** The request that listed the records at the DNS host, with every credential hidden. */
+  recordsWith?: string | null;
   public: DnsRecord[];
   publicWith: string;
+  /** The request that listed the registrar's domains, with every credential hidden. Missing when the registrar was not read. */
+  registrarWith?: string | null;
+  /** The command the Vercel projects came from. */
+  projectsWith?: string;
   readAt: string;
 }

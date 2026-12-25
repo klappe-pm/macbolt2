@@ -1,22 +1,15 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { useUi } from "@/lib/store";
 import { renderScreen } from "@/test/render";
 import { ControlProjectScreen, ControlScreen, NewControlProject, SharedComponentScreen } from "./control";
-import type { ComponentControl, ControlPlan, ControlProject, SharedComponent } from "./control-types";
+import { component, control } from "./fixtures";
+import type { ControlPlan, ControlProject, SharedComponent } from "./control-types";
 
-const component = (name: string, over: Partial<SharedComponent> = {}): SharedComponent => ({
-  name, path: name, version: "0.1.0", status: "started", kind: "library", summary: `About ${name}`, requires: [], manifest: "ok", provides: {}, options: {}, ...over,
-});
-const control: ComponentControl = {
-  available: true, checkout: "~/p/shared-components", project: "/p/shared-components",
-  components: [component("emails"), component("notifications", { status: "planned", requires: ["emails"] }), component("billing", { options: { mode: { enum: ["test", "live"] } } })],
-  projects: [{ name: "shop", path: "~/p/shop", project: "/p/shop", github: "example/shop", components: ["billing"] }],
-  template: { template: "default", summary: "The usual start", on: ["billing"], offered: ["emails", "notifications"] },
-};
 const choice = (c: SharedComponent, state: "on" | "off") => ({ ...c, state, requiredBy: [], options: {} });
 const shop: ControlProject = {
-  project: "shop", stack: { frontend: "", backend: "" }, unknown: [], problems: [], entry: control.projects[0],
+  project: "shop", stack: { frontend: "next", backend: "supabase" }, unknown: [], problems: [], entry: control.projects[0],
   components: control.components.map((c) => choice(c, c.name === "billing" ? "on" : "off")),
 };
 const plan: ControlPlan = {
@@ -26,11 +19,24 @@ const plan: ControlPlan = {
 };
 const at = (tail: string, route: string) => ({ path: `/components/control${tail}`, route: `/components/control${route}` });
 
+beforeEach(() => useUi.setState({ context: null, filterToContext: true }));
+
 describe("component control", () => {
-  it("lists projects and components with links to their screens", async () => {
+  it("lists projects and components with links to their screens, the count from the core, and the register as a source", async () => {
     renderScreen(<ControlScreen />, { mock: { "ds.componentControl": control } });
     expect(await screen.findByRole("link", { name: "shop" })).toHaveAttribute("href", "/components/control/projects/shop");
     expect(screen.getByRole("link", { name: "notifications" })).toHaveAttribute("href", "/components/control/shared/notifications");
+    const billing = screen.getByRole("link", { name: "billing" }).closest("tr")!;
+    expect(within(billing).getByText("1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open register" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "~/p/shared-components/registry/projects.json" })).toBeInTheDocument();
+  });
+
+  it("filters the register to the header context", async () => {
+    useUi.setState({ context: { kind: "project", id: "/Users/me/p/other", name: "other", projects: ["/Users/me/p/other"] }, filterToContext: true });
+    renderScreen(<ControlScreen />, { mock: { "ds.componentControl": control } });
+    expect(await screen.findByText(/Showing other only/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "shop" })).not.toBeInTheDocument();
   });
 
   it("says what to do when the tool is missing", async () => {
@@ -39,10 +45,22 @@ describe("component control", () => {
     expect(screen.getByText("brew install node")).toBeInTheDocument();
   });
 
-  it("shows which projects have a component on and what needs it", async () => {
+  it("shows which projects have a component on, what needs it, and where each value came from", async () => {
     renderScreen(<SharedComponentScreen />, { mock: { "ds.componentControl": control }, ...at("/shared/emails", "/shared/:name") });
     expect(await screen.findByText("No project has it on")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "notifications" })).toBeInTheDocument();
+    expect(screen.getAllByText("component-control list").length).toBeGreaterThan(2);
+    expect(screen.getByText("Manifest").closest("tr")).toHaveTextContent("Read");
+    // The folder is a source that opens in the editor: the checkout plus the component's path.
+    expect(screen.getByRole("button", { name: /^~\/p\/shared-components\/.*emails$/ })).toBeInTheDocument();
+  });
+
+  it("colours an unknown status plain and a missing manifest amber", async () => {
+    const odd = { ...control, components: [component("thing", { status: "archived", manifest: "missing" })] };
+    renderScreen(<SharedComponentScreen />, { mock: { "ds.componentControl": odd }, ...at("/shared/thing", "/shared/:name") });
+    const status = await screen.findByText("Archived");
+    expect(status.className).not.toMatch(/bg-(go|act|warn|stop)-soft/);
+    expect(screen.getByText("Missing").className).toContain("bg-warn-soft");
   });
 
   it("shows the exact change, and sends that diff only after a confirm", async () => {
@@ -66,6 +84,17 @@ describe("component control", () => {
     await user.click([...dialog.querySelectorAll("button")].find((b) => b.textContent === "Open pull request")!);
     expect(await screen.findByText("https://example.com/pull/1")).toBeInTheDocument();
     expect(calls.find((c) => c.cmd === "ds.controlApply" && c.args.confirm)?.args.diff).toBe(plan.diff);
+  });
+
+  it("shows the project's register entry, its stack and the problems the tool reports", async () => {
+    const troubled: ControlProject = { ...shop, problems: ["billing: manifest is missing", { message: "emails: version is not a version" }] };
+    renderScreen(<ControlProjectScreen />, { mock: { "ds.componentControl": control, "ds.controlProject": troubled }, ...at("/projects/shop", "/projects/:name") });
+    expect(await screen.findByRole("heading", { name: "Problems" })).toBeInTheDocument();
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts.map((a) => a.textContent)).toEqual(["billing: manifest is missing", "emails: version is not a version"]);
+    expect(screen.getByText("Front end").closest("tr")).toHaveTextContent("next");
+    expect(screen.getByText("GitHub").closest("tr")).toHaveTextContent("example/shop");
+    expect(screen.getAllByRole("button", { name: "Open project" }).length).toBeGreaterThan(0);
   });
 
   it("shows the new change and asks again when GitHub moved", async () => {
@@ -131,7 +160,7 @@ describe("component control", () => {
   it("plans a new project with a folder written from home", async () => {
     const user = userEvent.setup();
     const { calls } = renderScreen(<NewControlProject />, {
-      mock: { "ds.componentControl": control, "ds.controlPlan": plan, "projects.list": { projects: [{ id: "/Users/someone/p/My App", name: "My App", path: "" }, { id: "/p/shop", name: "shop", path: "" }] } },
+      mock: { "ds.componentControl": control, "ds.controlPlan": plan, "projects.list": { projects: [{ id: "/Users/someone/p/My App", name: "My App", path: "" }, { id: "/Users/me/p/shop", name: "shop", path: "" }] } },
     });
     await screen.findByRole("option", { name: "My App" });
     expect(screen.queryByRole("option", { name: "shop" })).toBeNull();
@@ -139,5 +168,28 @@ describe("component control", () => {
     await user.click(screen.getByRole("switch", { name: "emails for the new project" }));
     await user.click(screen.getByRole("button", { name: "Check the change" }));
     await waitFor(() => expect(calls.find((c) => c.cmd === "ds.controlPlan")?.args).toMatchObject({ newName: "my-app", path: "~/p/My App", on: ["emails"] }));
+  });
+
+  it("shows a failed read as a failure with a retry, not as a missing tool", async () => {
+    renderScreen(<NewControlProject />, {
+      mock: (cmd) => {
+        if (cmd === "ds.componentControl") throw new Error("component-control stopped");
+        return { projects: [] };
+      },
+    });
+    expect(await screen.findByText("component-control stopped")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(screen.queryByText("component-control is not installed yet")).not.toBeInTheDocument();
+  });
+
+  it("says when the projects on this Mac could not be read", async () => {
+    renderScreen(<NewControlProject />, {
+      mock: (cmd) => {
+        if (cmd === "projects.list") throw new Error("registry unreadable");
+        return control;
+      },
+    });
+    expect(await screen.findByText("registry unreadable")).toBeInTheDocument();
+    expect(screen.getByText("Your projects could not be read")).toBeInTheDocument();
   });
 });

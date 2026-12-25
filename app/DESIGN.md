@@ -8,7 +8,7 @@ colors:
   mute: "#566273"
   blue: "#1456f0"
   blue-soft: "#e3ecff"
-  green: "#0b8a4b"
+  green: "#0a7a43"
   green-soft: "#dff5e8"
   amber: "#8a5a00"
   amber-soft: "#fff1cc"
@@ -115,7 +115,7 @@ Ink, paper and grey rules carry the page. Four working colours carry meaning. Da
 | Colour | Name in code | Light | Dark | Meaning |
 |---|---|---|---|---|
 | Blue | `act` | #1456f0 | #6f9bff | Do this next |
-| Green | `go` | #0b8a4b | #3ecf82 | Running, or in order |
+| Green | `go` | #0a7a43 | #3ecf82 | Running, or in order |
 | Amber | `warn` | #8a5a00 | #f0b93a | Check this: drifted, missing, late or exposed |
 | Red | `stop` | #b3261e | #ff8a80 | Failing or blocked, or a button that stops or removes |
 
@@ -307,7 +307,9 @@ Small outlined buttons for one choice out of a few. The current one is solid ink
 
 ### Launch guard
 
-An action of kind `launch` always runs in a context. If the header has none, a dialog asks "Which context should this run in?". The project the row belongs to is offered first and marked. "Keep this as the context for the window" is ticked. Cancel starts nothing.
+An action of kind `launch` always runs in a context. A row that carries its `project` runs there and never asks. Otherwise the header's context is used; when that is a space of more than one project, a dialog asks which of those projects, and the window keeps the space. If the header has none, a dialog asks "Which context should this run in?". The project the row belongs to is offered first and marked. "Keep this as the context for the window" is ticked. Cancel starts nothing. The list is a real listbox: Arrow keys move the highlight and Enter takes it, so a few typed letters and Enter is enough.
+
+While an action runs its button is disabled and shows a spinner; a second click does nothing. Every change and launch is written to a log on this Mac ("What MacBolt ran" on Activity, the last 300, with output clipped to 4000 characters and anything that looks like a key blanked).
 
 `change` actions do not ask for a context. Starting a container or a background job is a `change`.
 
@@ -322,11 +324,13 @@ The core answers every launch or change with a preview before it acts. When the 
 
 Destructive means it stops, deletes, overwrites, pushes, merges or publishes. Project scripts that look like they delete, reset or publish are treated the same way. The step depends on the preview, not on the button's colour: a blue Push asks too.
 
-A short message at the bottom right says how it went.
+A short message at the bottom right says how it went. A failure stays until it is closed, with the first 400 characters of the output; a success fades by itself.
 
 ### Loading, empty and error
 
-- **Loading:** a spinner and what is being read: "Reading your projects…". Today keeps its frame and fills in block by block.
+- **Loading:** a spinner and what is being read: "Reading your projects…". After 8 s a second line says this can take a while the first time; after 30 s, how long it has been. Today keeps its frame and fills in block by block.
+- **A failed refresh:** a table that already has an answer keeps it, and one message says the refresh failed (once per command every five minutes). `Problem` is for a screen that has nothing to show.
+- **A broken screen:** a rendering fault shows "This screen hit a problem" with the message, "Try again" and "Go to Today" in the screen's place; the header and sidebar keep working.
 - **Still reading:** when some sources are slow, a line under the header names what is not shown yet. An empty list is not called empty until its source has answered.
 - **Empty:** a bold line that says what is missing, a line on what would appear here, and one button when there is something to do.
 - **Not available:** a tool that is not installed or signed in is an empty state with its fix. It is not an error.
@@ -335,6 +339,115 @@ A short message at the bottom right says how it went.
 ### Motion
 
 Very little. The sidebar folds in 150ms. Dialogs and menus fade in 100ms. With reduced motion set on the Mac, both are instant.
+
+### Workspace switcher
+
+A workspace is how the window is arranged: context, sidebar, panel sizes and columns. It is not a Space. The switcher sits in the header, right after the context control.
+
+- **Button:** a layout icon and the workspace's name, or "No workspace". Unsaved changes add a small `warn` dot and the word "unsaved". Below md the name folds to the icon, but "unsaved" stays.
+- **Menu:**
+  - A heading, with one line saying what a workspace is.
+  - The current name and a Save button. Save is filled `act` while there are unsaved changes.
+  - The saved workspaces. Each one switches on click. The current one has a `go` check and the word "current".
+  - Each workspace's options (…): a name box with Rename, then Duplicate and Delete. Delete has the `stop` tone.
+  - A name box with "Save as new workspace" at the foot. The button is disabled until a name is typed, and says why.
+- **Switching with unsaved changes** asks first: "Switch to X?", with Cancel, "Switch without saving" and "Save and switch".
+- **Honest states:**
+  - "Reading your workspaces…" while the list loads.
+  - "No saved workspaces yet. Arrange the window, then save it below." when there are none.
+  - A file that cannot be read is named with the reason.
+  - A workspace deleted elsewhere says so, and offers to save the arrangement as a new one.
+
+The palette lists every workspace under "Switch workspace".
+
+### Inspector
+
+A sheet from the right that shows what the current screen asked the core. ⌘I or the header's inspect button opens it.
+
+- **Head:** the title "Inspector", one line on what it shows, and the screen's path in mono.
+- **Calls:** a ruled table with Command (mono, bold), Took (ms), At and Result. A failed call has a soft `stop` tint and the word "error". Only this screen's calls are shown; "Show all" shows the rest.
+- **A picked call** opens beneath its row:
+  - "From a terminal": the `boltctl` line and a Copy button. Where there is no clipboard, the line is selected for ⌘C.
+  - "Arguments" and "Answer" (or "Error") in a read-only editor. An answer over 200 KB is cut, and the cut is stated.
+  - "Run again", with one line saying what it will do. A confirmed change runs as a change, so it is previewed and asks again.
+- **Focus** starts on the title, so a screen reader says where it is. Each row's one control has `aria-expanded`.
+
+### Resizable handle
+
+The rule between two panels that can be resized: the side column of a `Split`, panels in a view's row, and the sidebar's edge.
+
+- **At rest:** the 2px ink rule that separates any two sections. Nothing tells it apart until the pointer is near.
+- **Hit area:** 8px wide, centred on the rule.
+- **Hover and drag:** the band turns soft `act` and the rule `act`.
+- **Focus:** the whole band fills with `act`, so it is plain in both themes. Arrow keys move it; Home and End go to the ends.
+- **Sidebar edge:** the same look over the sidebar's own rule, between 140 and 420px. The arrow keys move it 8px. A double-click puts it back to 200px.
+- **Label:** every handle names what it resizes ("Resize the side column").
+- **No motion.** Sizes are saved when a person moves the handle, not when the window resizes.
+
+Under 1280px a `Split` stacks and has no handle. Under 1024px a view's row stacks.
+
+### Columns menu
+
+Tables with an `id` can be arranged. A small ghost "Columns" button sits beside the filter box. When columns are hidden, it says how many.
+
+- **Menu:** a "Columns" heading with Reset (disabled, with its reason, until something has changed), then one row per column: a grip, a checkbox and the column's name. The name column comes first, stays shown and says "always shown".
+- **Move:** drag a grip. From the keyboard, the Up and Down arrows on a grip move one step, and Space picks it up for a longer move.
+- **Resize:** drag a header's right edge, no narrower than 56px. The edge is a focusable separator: Left and Right move it 8px, and Escape during a drag puts the width back.
+- **Help:** one line at the foot says how to move and resize.
+- **Saved:** the settings are kept with the window's layout, so saving the workspace keeps them.
+
+### Panel
+
+One piece of a view: a dataset shown one way. A panel is a ruled `Section`, never a card.
+
+- **Head:**
+  - A grip to drag the panel to another place.
+  - The title in the section label style.
+  - A quiet note with the rows shown, of how many, and when they were read.
+  - The "Panel options" menu: Show as, Fields, Group by, Limit, Filter…, the Move items and Remove.
+- **Disabled choices** stay in the menu with their reason, such as "It is already first in its row".
+- **Presentations:** table, count, by day, share and list. A count is a one-row ruled table: title, number, time read and Open. By day is `Bars` over the last 30 days. Share is a `Donut` of the top five and "All others", with a table beside it.
+- **Every number leads to rows.** A bar or slice filters the panel to its rows, and "Clear day" or a clear button puts it back. A count opens the list screen, and each row opens its record.
+- **Honest states:**
+  - a tool that is missing shows its fix;
+  - a filter that leaves nothing says so;
+  - a panel whose data source is gone says "This panel's data source (…) is not available any more", with Remove.
+
+### Source link
+
+Where a value came from, in the source column of a `FieldTable`. It uses small grey mono, the same as any source.
+
+- **A path** (`~/…` or `/…`, with an optional `:line`) is a link with a quiet underline that turns `act` on hover. A click opens the file in the editor, at the line when one is given. The tooltip says so. The core first checks that the file is in a project, MacBolt's data folder, `~/.claude`, `~/.codex` or the agent-runtime-config tree.
+- **Anything else** (a command, a service, "file size") is plain text.
+- A click on a source never opens the row it sits in.
+
+### Agent row states
+
+Each agent row has one state word, and its tone follows the word:
+
+| State | Word | Tone |
+|---|---|---|
+| running | Running | `go` |
+| waiting | Waiting on you | `act` |
+| idle | Idle | none |
+| finished | Finished | none |
+
+- **A failed last tool turns the row `stop`**, whatever its state. The Failures column says "n failed", so the colour always has a word on the same row.
+- **Subagents** are indented under their session, with the parent's name in their own column.
+- **Suggested** is the one next action: Answer when the agent waits on a question or a permission, Show while it runs, else Resume. Stop is a separate column, with the `stop` tone.
+- **Hook line.** A line under the header says how status is read. Until MacBolt's hook is installed it is a `warn` line, "Status is guessed from processes until MacBolt's hook is installed.", with a link to the Hooks tab. Once installed, it gives the last event and today's count.
+- **Cost today** is a quiet "–" when it is not known. A tooltip says why: no price, still being read, or counted with its session.
+
+### Dependency graph
+
+A `Flow` from the central cores, through what they provide, to the projects that take it. It reads left to right, in three columns.
+
+- **Boxes:** cores, then kinds or components, then projects. Each box has a label and a short detail ("67 of 89 out of date").
+- **Edges** carry the state's tone: none when current or not checked; `warn` when behind, drifted, or switched on but not yet delivered (a sync delivers it); `stop` when a project lacks a component its record expects, or the item is not in the source. A box takes the worst tone of its edges, so red stays rare and means broken.
+- **Size:** by default the graph is grouped by kind, with the projects that most need work. With a kind chip, or "Show all", it draws the components themselves, and folds the current ones into a count. A note under the graph says how many are shown and how many are folded.
+- **Picking a box** opens that core's, component's or project's screen. The boxes are focusable, and a hidden list repeats them for screen readers. The tables under the graph list the same things, so nothing is reachable only through the picture.
+- **Push buttons** are the owning screen's guarded command: "Sync project" or "Upgrade to <version>". Where nothing can be pushed, one sentence says why.
+- **A core that is not on this Mac** is a `warn` box that says where MacBolt looked. Its row in the Cores table has a "How to fix" button. It is not an error.
 
 ## Do's and Don'ts
 

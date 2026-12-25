@@ -104,6 +104,8 @@
     --color-stop: var(--ds-role-error);
     --color-stop-soft: var(--ds-role-error-container);
     --color-stop-soft-on: var(--ds-role-on-error-container);
+    --color-stop-on: var(--ds-role-on-error);
+    --color-warn-on: var(--ds-role-on-tertiary);
     --color-band: var(--ds-role-inverse-surface);
     --color-band-on: var(--ds-role-inverse-on-surface);
     --color-rule: var(--ds-role-outline);
@@ -134,6 +136,8 @@ body { line-height: 1.4; -webkit-font-smoothing: antialiased; overflow: hidden; 
 ::selection { background: var(--ds-role-primary-container); color: var(--ds-role-on-primary-container); }
 * { scrollbar-width: thin; scrollbar-color: var(--ds-role-outline-variant) transparent; }
 :focus-visible { outline: 2px solid var(--ds-role-primary); outline-offset: 1px; }
+/* A screen's heading takes focus on arrival so screen readers announce it; it is not a control, so no ring. */
+:is(h1, h2)[tabindex="-1"]:focus-visible { outline: none; }
 a { text-underline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
 

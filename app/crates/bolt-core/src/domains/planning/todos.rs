@@ -14,10 +14,20 @@ use std::path::{Path, PathBuf};
 
 /// Code comments kept per project. The rest are counted, not listed.
 const CODE_CAP: usize = 40;
+/// The cap when the person asks for every comment (`todos.list {allCode: true}`): still bounded.
+const CODE_CAP_ALL: usize = 500;
+/// What `gh search issues` is asked for.
+const ISSUE_FIELDS: &str = "number,title,url,repository,labels,createdAt,updatedAt,assignees,author,commentsCount";
+
+/// The per-project cap on code comments for a read.
+fn code_cap(all_code: bool) -> usize {
+    if all_code { CODE_CAP_ALL } else { CODE_CAP }
+}
 /// How long a GitHub answer is reused before asking again.
 const ISSUES_TTL_SECS: i64 = 300;
 
 static ISSUE_ID: Lazy<Regex> = Lazy::new(|| Regex::new(r"^issue:([A-Za-z0-9][\w.-]{0,99}/[A-Za-z0-9_.][\w.-]{0,99})#(\d{1,9})$").unwrap());
+static LABEL_PRIORITY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bpriority[\s:/_-]*(critical|urgent|high|medium|low|p[0-3])\b|\b(critical|urgent|high|medium|low)[\s:/_-]*priority\b").unwrap());
 static REMOTE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^\s*url\s*=\s*\S*github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?\s*$").unwrap());
 
 /// Source files searched for comments. Naming them keeps git from reading large data files.
@@ -107,19 +117,33 @@ fn code_json(repo: &Path, note: &CodeNote) -> Value {
     })
 }
 
-/// TODO, FIXME and HACK comments in the files git tracks. Returns the notes kept and how many more there are.
-fn code_notes(repo: &Path) -> (Vec<CodeNote>, usize) {
+/// TODO, FIXME and HACK comments in the files git tracks. Returns the notes kept (at most `cap`) and how many more there are.
+fn code_notes(repo: &Path, cap: usize) -> (Vec<CodeNote>, usize) {
     // `-w` (whole words) because the Mac's git does not understand `\b` in a pattern.
     let mut argv: Vec<&str> = vec!["-c", "core.quotepath=off", "grep", "-n", "-I", "-w", "-E", "-e", "TODO|FIXME|HACK", "--"];
     argv.extend(GREP_INCLUDES);
     argv.extend(GREP_EXCLUDES);
     let Ok(out) = util::run("git", &argv, Some(repo), 4) else { return (Vec::new(), 0) };
     let all: Vec<CodeNote> = out.stdout.lines().filter_map(parse::parse_code_note).filter(|n| !skip_path(&n.file)).collect();
-    let more = all.len().saturating_sub(CODE_CAP);
-    (all.into_iter().take(CODE_CAP).collect(), more)
+    let more = all.len().saturating_sub(cap);
+    (all.into_iter().take(cap).collect(), more)
 }
 
-fn cache_file() -> PathBuf {
+/// True when `rel` is a file `code_notes` searches in `repo`: git tracks it, it matches the searched types,
+/// and no skipped folder holds it.
+fn listable_source(repo: &Path, rel: &str) -> bool {
+    if rel.is_empty() || skip_path(rel) {
+        return false;
+    }
+    let mut argv: Vec<&str> = vec!["-c", "core.quotepath=off", "ls-files", "-z", "--"];
+    argv.extend(GREP_INCLUDES);
+    argv.extend(GREP_EXCLUDES);
+    let Ok(out) = util::run("git", &argv, Some(repo), 4) else { return false };
+    out.ok && out.stdout.split('\0').any(|f| f == rel)
+}
+
+/// Where the last GitHub answer is kept. The calendar reads it too, so it never waits on GitHub.
+pub(super) fn cache_file() -> PathBuf {
     util::data_dir().join("cache/planning-github-issues.json")
 }
 
@@ -139,8 +163,7 @@ pub fn assigned_issues(refresh: bool) -> (Value, Vec<Value>) {
             }
         }
     }
-    let fields = "number,title,url,repository,labels,createdAt,updatedAt,assignees,author,commentsCount";
-    let out = match util::run("gh", &["search", "issues", "--assignee=@me", "--state=open", "--limit", "100", "--json", fields], None, 12) {
+    let out = match util::run("gh", &issue_search_args(), None, 12) {
         Ok(o) => o,
         Err(e) => return (json!({ "available": false, "reason": format!("GitHub did not answer: {e}"), "fix": "Check the network, then reload" }), Vec::new()),
     };
@@ -168,9 +191,8 @@ pub fn issue_json(issue: &Value, remotes: &HashMap<String, PathBuf>) -> Option<V
     let number = issue["number"].as_u64()?;
     let title = issue["title"].as_str().unwrap_or("").to_string();
     let labels: Vec<String> = issue["labels"].as_array().map(|l| l.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect()).unwrap_or_default();
-    let label_text = labels.join(" ");
     let local = remotes.get(&slug.to_lowercase());
-    let priority = parse::priority(&label_text).or_else(|| if label_text.to_lowercase().contains("priority: high") || label_text.to_lowercase().contains("high priority") { Some("High".to_string()) } else { None }).or_else(|| parse::priority(&title));
+    let priority = issue_priority(&labels, &title);
     Some(json!({
         "id": format!("issue:{slug}#{number}"),
         "text": title,
@@ -188,7 +210,7 @@ pub fn issue_json(issue: &Value, remotes: &HashMap<String, PathBuf>) -> Option<V
         "source": format!("{slug}#{number}"),
         "section": labels.join(", "),
         "priority": priority,
-        "due": parse::due_date(&title, true, source::today()),
+        "due": issue_due(&title),
         "owner": issue["assignees"].as_array().and_then(|a| a.first()).and_then(|a| a["login"].as_str()),
         "blockedBy": parse::blocked_by(&title),
         "suggested": "open",
@@ -197,6 +219,44 @@ pub fn issue_json(issue: &Value, remotes: &HashMap<String, PathBuf>) -> Option<V
         "modified": issue["updatedAt"],
         "comments": issue["commentsCount"],
     }))
+}
+
+/// An issue's priority: from a label (`priority:high`, `Priority: P1`, `high priority`, `urgent`), else from the title.
+/// Shared by the list and the detail, so both say the same.
+fn issue_priority(labels: &[String], title: &str) -> Option<String> {
+    labels
+        .iter()
+        .find_map(|l| {
+            let c = LABEL_PRIORITY.captures(l)?;
+            let word = c.get(1).or_else(|| c.get(2))?.as_str().to_lowercase();
+            Some(match word.as_str() {
+                "critical" | "urgent" => "Urgent".to_string(),
+                "high" => "High".to_string(),
+                "medium" => "P2".to_string(),
+                "low" => "P3".to_string(),
+                p => p.to_uppercase(),
+            })
+        })
+        .or_else(|| labels.iter().find_map(|l| parse::priority(l)))
+        .or_else(|| parse::priority(title))
+}
+
+/// An issue's due date. Only the title can carry one: `gh search issues` cannot return the milestone,
+/// so the detail does not use it either, or the list, the calendar and the detail would disagree.
+fn issue_due(title: &str) -> Option<String> {
+    parse::due_date(title, true, source::today())
+}
+
+/// The local day (`YYYY-MM-DD`) of a GitHub timestamp, which is in UTC.
+fn local_day<Tz: chrono::TimeZone>(stamp: &str, tz: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    chrono::DateTime::parse_from_rfc3339(stamp).ok().map(|t| t.with_timezone(tz).format("%Y-%m-%d").to_string())
+}
+
+fn issue_search_args() -> [&'static str; 8] {
+    ["search", "issues", "--assignee=@me", "--state=open", "--limit", "100", "--json", ISSUE_FIELDS]
 }
 
 fn priority_rank(v: &Value) -> u8 {
@@ -213,6 +273,9 @@ pub fn list(args: &Value) -> Result<Value> {
     let refresh = util::arg_opt::<bool>(args, "refresh").unwrap_or(false);
     // `"github": false` leaves GitHub out (the tests use it, and so can a caller that must not wait on the network).
     let with_github = util::arg_opt::<bool>(args, "github").unwrap_or(true);
+    // `"allCode": true` lifts the per-project cap on code comments (still bounded), so a "not listed" count can be opened.
+    let all_code = util::arg_opt::<bool>(args, "allCode").unwrap_or(false);
+    let cap = code_cap(all_code);
     let repos = source::repos();
     let (github, local) = rayon::join(
         || if with_github { assigned_issues(refresh) } else { (json!({ "available": false, "reason": "GitHub was left out of this read", "fix": "Reload to include it" }), Vec::new()) },
@@ -220,7 +283,7 @@ pub fn list(args: &Value) -> Result<Value> {
             repos
                 .par_iter()
                 .map(|repo| {
-                    let (notes, more) = code_notes(repo);
+                    let (notes, more) = code_notes(repo, cap);
                     let mut rows = task_rows(repo);
                     rows.extend(notes.iter().map(|n| code_json(repo, n)));
                     (rows, (repo.clone(), more))
@@ -258,23 +321,59 @@ pub fn list(args: &Value) -> Result<Value> {
         "items": items,
         "github": state,
         "notListed": not_listed,
-        "codeCap": CODE_CAP,
+        "codeCap": cap,
+        "allCode": all_code,
         "projects": projects,
         "reads": "TODO.md, TASKS.md, tasks/*.md; TODO, FIXME and HACK comments in tracked source; open GitHub issues assigned to you",
     }))
 }
 
+/// Asks GitHub again for the assigned issues, whatever the age of the kept answer. Previewed, not destructive:
+/// it only rewrites MacBolt's own cache file.
+pub fn refresh(args: &Value) -> Result<Value> {
+    if !util::has_tool("gh") {
+        return Err(anyhow!("GitHub's gh tool is not installed. To fix it: brew install gh"));
+    }
+    if let Some(v) = util::guard(args, &refresh_preview()) {
+        return Ok(v);
+    }
+    let (state, issues) = assigned_issues(true);
+    if state["available"].as_bool().unwrap_or(false) {
+        Ok(util::done(&format!("Read {} assigned {} from GitHub", issues.len(), if issues.len() == 1 { "issue" } else { "issues" }), None))
+    } else {
+        Ok(json!({ "done": true, "ok": false, "message": state["reason"], "stderr": state["fix"] }))
+    }
+}
+
+/// What `todos.refresh` shows before it runs: the exact `gh` line, and that nothing of the person's is touched.
+fn refresh_preview() -> util::Preview {
+    util::Preview {
+        effect: "Asks GitHub again for the open issues assigned to you and keeps the answer for five minutes.".into(),
+        command: util::shell_line("gh", &issue_search_args()),
+        cwd: None,
+        destructive: false,
+    }
+}
+
 /// A code comment found again in its file.
 fn locate_code(id: &str) -> Result<(PathBuf, PathBuf, String, CodeNote)> {
     let (file, line, mark) = source::split_id(id)?;
-    let repo = source::project_of(&file).ok_or_else(|| anyhow!("{} is not inside one of your projects", util::tilde(&file)))?;
+    let (repo, repo_real) = source::project_of_listed(&file).ok_or_else(|| anyhow!("{} is not inside one of your projects", util::tilde(&file)))?;
     let real = file.canonicalize().with_context(|| format!("{} is gone", util::tilde(&file)))?;
+    let not_read = || anyhow!("{} is not a source file MacBolt reads", util::tilde(&file));
+    let rel = real.strip_prefix(&repo_real).map_err(|_| not_read())?.to_string_lossy().to_string();
+    // Only a file the list can name: tracked, of a searched type, outside vendored and hidden folders.
+    // Anything else (an untracked `.env`, a key file) is never read, so its text never reaches the page.
+    if !listable_source(&repo, &rel) {
+        return Err(not_read());
+    }
     let meta = std::fs::metadata(&real)?;
     if !meta.is_file() || meta.len() > 2_000_000 {
-        return Err(anyhow!("{} is not a source file MacBolt reads", util::tilde(&real)));
+        return Err(not_read());
     }
-    let text = std::fs::read_to_string(&real).with_context(|| format!("could not read {}", util::tilde(&real)))?;
-    let rel = real.strip_prefix(&repo).unwrap_or(&real).to_string_lossy().to_string();
+    let text = std::fs::read_to_string(&real).with_context(|| format!("could not read {}", util::tilde(&file)))?;
+    // The file as the list names it, under the project path `repos()` gives.
+    let real = repo.join(&rel);
     let notes: Vec<CodeNote> = text.lines().enumerate().filter_map(|(i, l)| parse::parse_code_note(&format!("{rel}:{}:{l}", i + 1))).collect();
     let same = |n: &CodeNote| parse::fingerprint(&n.text) == mark;
     let note = notes.iter().find(|n| n.line == line && same(n)).or_else(|| {
@@ -308,14 +407,13 @@ fn get_issue(id: &str) -> Result<Value> {
     let local = remotes.get(&slug.to_lowercase());
     let title = v["title"].as_str().unwrap_or("").to_string();
     let labels: Vec<String> = v["labels"].as_array().map(|l| l.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect()).unwrap_or_default();
-    let milestone_due = v["milestone"]["dueOn"].as_str().map(|d| d.chars().take(10).collect::<String>());
     let mut per_day: std::collections::BTreeMap<String, u32> = Default::default();
     let mut comments = Vec::new();
-    if let Some(day) = v["createdAt"].as_str().map(|d| d.chars().take(10).collect::<String>()) {
+    if let Some(day) = v["createdAt"].as_str().and_then(|d| local_day(d, &chrono::Local)) {
         *per_day.entry(day).or_default() += 1;
     }
     for c in v["comments"].as_array().cloned().unwrap_or_default() {
-        if let Some(day) = c["createdAt"].as_str().map(|d| d.chars().take(10).collect::<String>()) {
+        if let Some(day) = c["createdAt"].as_str().and_then(|d| local_day(d, &chrono::Local)) {
             *per_day.entry(day).or_default() += 1;
         }
         let body = c["body"].as_str().unwrap_or("");
@@ -342,8 +440,8 @@ fn get_issue(id: &str) -> Result<Value> {
         "line": Value::Null,
         "source": format!("{slug}#{number}"),
         "section": labels.join(", "),
-        "priority": parse::priority(&labels.join(" ")).or_else(|| parse::priority(&title)),
-        "due": milestone_due.or_else(|| parse::due_date(&title, true, source::today())),
+        "priority": issue_priority(&labels, &title),
+        "due": issue_due(&title),
         "owner": v["assignees"].as_array().and_then(|a| a.first()).and_then(|a| a["login"].as_str()),
         "author": v["author"]["login"],
         "milestone": v["milestone"]["title"],
@@ -501,10 +599,22 @@ pub fn complete(args: &Value) -> Result<Value> {
     Ok(util::done(&if out.ok { format!("Closed {slug}#{number}") } else { format!("GitHub did not close {slug}#{number}") }, Some(&out)))
 }
 
+/// The address of one comment on the issue, when `url` is one `todos.get` listed for it: the issue's own page
+/// with a `#issuecomment-<digits>` anchor. Anything else is refused.
+fn comment_url(slug: &str, number: &str, url: &str) -> Option<String> {
+    let base = format!("https://github.com/{slug}/issues/{number}#issuecomment-");
+    let anchor = url.strip_prefix(base.as_str())?;
+    (!anchor.is_empty() && anchor.chars().all(|c| c.is_ascii_digit())).then(|| url.to_string())
+}
+
 pub fn open(args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     if id.starts_with("issue:") {
         let (slug, number) = issue_parts(&id)?;
+        if let Some(url) = util::arg_opt::<String>(args, "url") {
+            let url = comment_url(&slug, &number, &url).ok_or_else(|| anyhow!("that is not a comment on {slug}#{number} MacBolt listed"))?;
+            return source::open_page(args, &url, &format!("the comment on {slug}#{number}"));
+        }
         return source::open_page(args, &format!("https://github.com/{slug}/issues/{number}"), &format!("{slug}#{number}"));
     }
     if let Some(rest) = id.strip_prefix("task:") {
@@ -560,6 +670,52 @@ mod tests {
     }
 
     #[test]
+    fn issue_priority_comes_from_labels_as_written() {
+        let l = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(issue_priority(&l(&["audit:maturity", "priority:high"]), "x").as_deref(), Some("High"));
+        assert_eq!(issue_priority(&l(&["priority:medium"]), "x").as_deref(), Some("P2"));
+        assert_eq!(issue_priority(&l(&["Priority: Low"]), "x").as_deref(), Some("P3"));
+        assert_eq!(issue_priority(&l(&["priority/critical"]), "x").as_deref(), Some("Urgent"));
+        assert_eq!(issue_priority(&l(&["priority:p1"]), "x").as_deref(), Some("P1"));
+        assert_eq!(issue_priority(&l(&["high priority"]), "x").as_deref(), Some("High"));
+        assert_eq!(issue_priority(&l(&["P0"]), "x").as_deref(), Some("P0"));
+        assert_eq!(issue_priority(&l(&["highlight"]), "x"), None);
+        assert_eq!(issue_priority(&l(&["bug"]), "P1 fix it").as_deref(), Some("P1"));
+        let issue = json!({ "number": 1, "title": "t", "repository": { "nameWithOwner": "o/r" }, "labels": [{ "name": "priority:high" }] });
+        assert_eq!(issue_json(&issue, &HashMap::new()).unwrap()["priority"], "High");
+    }
+
+    #[test]
+    fn only_tracked_source_files_can_be_read_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| assert!(util::run("git", args, Some(root), 10).unwrap().ok, "git {args:?}");
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "// TODO tracked\n").unwrap();
+        std::fs::write(root.join("vendor/b.rs"), "// TODO vendored\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "# TODO not a searched type\n").unwrap();
+        std::fs::write(root.join("src/c.rs"), "// TODO untracked\n").unwrap();
+        std::fs::write(root.join(".env"), "# TODO rotate\nAPI_KEY=x\n").unwrap();
+        git(&["add", "src/a.rs", "vendor/b.rs", "notes.txt"]);
+        assert!(listable_source(root, "src/a.rs"));
+        assert!(!listable_source(root, "vendor/b.rs"));
+        assert!(!listable_source(root, "notes.txt"));
+        assert!(!listable_source(root, "src/c.rs"));
+        assert!(!listable_source(root, ".env"));
+        assert!(!listable_source(root, ""));
+    }
+
+    #[test]
+    fn issue_activity_falls_on_the_local_day() {
+        let mst = chrono::FixedOffset::west_opt(7 * 3600).unwrap();
+        assert_eq!(local_day("2026-12-25T05:00:00Z", &mst).as_deref(), Some("2026-12-24"));
+        assert_eq!(local_day("2026-12-25T08:00:00Z", &mst).as_deref(), Some("2026-12-25"));
+        assert_eq!(local_day("not a time", &mst), None);
+    }
+
+    #[test]
     fn issue_ids_are_checked_before_gh_sees_them() {
         assert_eq!(issue_parts("issue:klappe/repo.name#42").unwrap(), ("klappe/repo.name".to_string(), "42".to_string()));
         assert!(issue_parts("issue:klappe/repo#42 --delete").is_err());
@@ -587,6 +743,40 @@ mod tests {
     fn completing_a_code_comment_is_refused_with_the_reason() {
         let e = complete(&json!({ "id": "code:/x/a.rs:3:00000000", "confirm": true })).unwrap_err();
         assert!(e.to_string().contains("removed from the code"));
+    }
+
+    #[test]
+    fn the_code_comment_cap_is_lifted_only_on_request_and_stays_bounded() {
+        assert_eq!(code_cap(false), CODE_CAP);
+        assert_eq!(code_cap(true), CODE_CAP_ALL);
+        assert!(CODE_CAP_ALL > CODE_CAP && CODE_CAP_ALL <= 1000);
+    }
+
+    #[test]
+    fn a_comment_opens_only_at_its_own_issue() {
+        assert_eq!(comment_url("o/r", "7", "https://github.com/o/r/issues/7#issuecomment-123").as_deref(), Some("https://github.com/o/r/issues/7#issuecomment-123"));
+        assert!(comment_url("o/r", "7", "https://github.com/o/r/issues/8#issuecomment-123").is_none());
+        assert!(comment_url("o/r", "7", "https://github.com/o/r/issues/7#issuecomment-").is_none());
+        assert!(comment_url("o/r", "7", "https://evil.example/o/r/issues/7#issuecomment-1").is_none());
+        let ok = open(&json!({ "id": "issue:o/r#7", "url": "https://github.com/o/r/issues/7#issuecomment-123" })).unwrap();
+        assert_eq!(ok["preview"]["command"], "open 'https://github.com/o/r/issues/7#issuecomment-123'");
+        assert!(open(&json!({ "id": "issue:o/r#7", "url": "https://github.com/o/r/issues/7#x" })).is_err());
+    }
+
+    #[test]
+    fn refreshing_issues_previews_the_gh_command_and_is_not_destructive() {
+        let p = refresh_preview();
+        assert!(!p.destructive);
+        assert!(p.command.starts_with("gh search issues --assignee=@me --state=open --limit 100 --json "));
+        assert!(p.cwd.is_none());
+        // Without confirmation the command is only shown; without the tool, the answer says how to get it.
+        match refresh(&json!({})) {
+            Ok(v) => {
+                assert_eq!(v["preview"]["command"], p.command);
+                assert!(v.get("done").is_none());
+            }
+            Err(e) => assert!(e.to_string().contains("brew install gh")),
+        }
     }
 
     #[test]

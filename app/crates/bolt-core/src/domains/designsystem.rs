@@ -2,7 +2,19 @@
 //!
 //! Reads which projects use it, on which release, whether their generated files are current, what
 //! `ds lint` reports and which shared parts they use. Changes (`ds sync`, upgrading the vendored
-//! release) go through `util::guard`. Commands are prefixed `ds.`.
+//! release, adopting it in a terminal) go through `util::guard`. Commands are prefixed `ds.`.
+//!
+//! For the dependencies domain, two helpers built from what `ds.status` and `ds.componentControl`
+//! already compute (the five-minute status cache is used when it is fresh; nothing new is scanned):
+//!
+//! - `project_versions() -> Vec<(project path, version in use, latest release, behind)>`: one entry per
+//!   project that uses the design system and names a version. `latest` is "" when the checkout is not on
+//!   this Mac; `behind` is false when it cannot be worked out.
+//! - `component_usage() -> Vec<(component id, project path, version)>`: one entry per (component, project).
+//!   Ids are namespaced: `part:<id>` for a design-system part (version = the project's design-system
+//!   version, "" when unknown) and `shared:<name>` for a shared component switched on in the
+//!   shared-components register (version = the component's own version, "" when unknown). A register
+//!   project that is not on this Mac is reported by the path as written in the register (`~/...`).
 
 mod control;
 mod parse;
@@ -30,6 +42,8 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "ds.parts" => Some(parts(args)),
         "ds.part" => Some(part(args)),
         "ds.releases" => Some(releases(args)),
+        "ds.commits" => Some(commits(args)),
+        "ds.adopt" => Some(adopt(args)),
         "ds.check" => Some(check(args)),
         "ds.lint" => Some(lint(args)),
         "ds.sync" => Some(sync(args)),
@@ -154,7 +168,14 @@ fn is_system_root(path: &Path) -> bool {
 }
 
 /// The checkout of the design system: a project named `design-system` that holds the `ds` command line.
+/// The `designSystemRoot` setting wins when it holds the real thing; a folder without the `ds` command line is ignored.
 fn system_root(repos: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(set) = util::settings().get("designSystemRoot").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let p = util::expand(set);
+        if is_system_root(&p) {
+            return Some(p);
+        }
+    }
     repos
         .iter()
         .filter(|p| !is_worktree(p))
@@ -733,8 +754,44 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Where one project's `ds.get` answer is kept. It is slow to compute (ds check, ds lint, ds diff and a
+/// source scan), so it is remembered for five minutes, or until DESIGN.md changes.
+fn get_cache_dir() -> PathBuf {
+    util::data_dir().join("cache/ds-get")
+}
+
+fn get_cache_file(repo: &Path) -> PathBuf {
+    let name: String = util::tilde(repo).trim_start_matches("~/").chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
+    get_cache_dir().join(format!("{name}.json"))
+}
+
 fn clear_cache() {
     let _ = std::fs::remove_file(cache_file());
+    let _ = std::fs::remove_dir_all(get_cache_dir());
+}
+
+/// The remembered answer for a project, when it is under five minutes old and DESIGN.md has not changed since.
+fn read_get_cache(repo: &Path, now: u64, design_modified: &Option<String>) -> Option<Value> {
+    let v: Value = util::read_json(&get_cache_file(repo)).ok()?;
+    let at = v.get("at")?.as_u64()?;
+    if now.saturating_sub(at) > CACHE_SECS {
+        return None;
+    }
+    // The file name folds "/" into "_", so ~/a/b and ~/a_b share one file: it must say which project it holds.
+    if v.get("repo")?.as_str()? != repo.to_string_lossy() {
+        return None;
+    }
+    let answer = v.get("answer")?;
+    if !answer.is_object() || answer.get("designModified") != Some(&json!(design_modified)) {
+        return None;
+    }
+    Some(answer.clone())
+}
+
+fn write_get_cache(repo: &Path, now: u64, answer: &Value) {
+    if let Ok(bytes) = serde_json::to_vec(&json!({ "at": now, "repo": repo.to_string_lossy(), "answer": answer })) {
+        let _ = util::write_private(&get_cache_file(repo), &bytes);
+    }
 }
 
 fn read_cache(now: u64) -> Option<Value> {
@@ -935,9 +992,49 @@ fn git_days(cwd: &Path, paths: &[String]) -> Vec<Value> {
         args.extend(paths.iter().map(|p| p.as_str()));
     }
     match util::run("git", &args, Some(cwd), 10) {
-        Ok(out) if out.ok => parse::fill_days(parse::commits_by_day(&out.stdout), 90).into_iter().map(|(day, commits)| json!({ "day": day, "commits": commits })).collect(),
+        Ok(out) if out.ok => parse::fill_days(parse::commits_by_day(&out.stdout), 90, chrono::Local::now().date_naive()).into_iter().map(|(day, commits)| json!({ "day": day, "commits": commits })).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The paths a project's design history is read from: DESIGN.md, ds.config.json and the output folder.
+fn tracked_paths(loc: &Loc) -> Vec<String> {
+    let mut tracked = vec![relative(&loc.root, &loc.design_file), "ds.config.json".to_string()];
+    if let Some(dir) = loc.output("spec").parent() {
+        tracked.push(relative(&loc.root, dir));
+    }
+    tracked
+}
+
+/// True for a day written the way `git log --date=short` writes it: YYYY-MM-DD.
+fn is_day(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+}
+
+/// The commits of one day (author date, as `git_days` counts them) touching `paths`, newest first:
+/// `{hash, date, day, subject}`. The same log the by-day charts count, so the rows add up to the bar.
+fn git_commits(cwd: &Path, paths: &[String], day: &str) -> Vec<Value> {
+    let mut args: Vec<&str> = vec!["log", "-n", "1000", "--format=%h%x09%aI%x09%ad%x09%s", "--date=short"];
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend(paths.iter().map(|p| p.as_str()));
+    }
+    match util::run("git", &args, Some(cwd), 10) {
+        Ok(out) if out.ok => parse_commit_lines(&out.stdout).into_iter().filter(|c| c["day"] == day).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Lines of `git log --format=%h%x09%aI%x09%ad%x09%s --date=short` as rows.
+fn parse_commit_lines(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(4, '\t');
+            Some(json!({ "hash": f.next()?, "date": f.next()?, "day": f.next()?, "subject": f.next()? }))
+        })
+        .collect()
 }
 
 fn file_row(loc: &Loc, kind: &str, label: &str, path: &Path, stale: &[String]) -> Value {
@@ -971,14 +1068,33 @@ fn adoption_command(loc: &Loc, sys: &System) -> Option<String> {
 }
 
 fn get(args: &Value) -> Result<Value> {
-    let repo = known_repo(args)?;
+    let id: String = util::arg(args, "id")?;
+    let refresh = util::arg_opt::<bool>(args, "refresh").unwrap_or(false);
     let repos = util::find_repos();
-    let sys = system_root(&repos).map(|r| load_system(&r));
+    // A project that is not on this Mac is a state with a way back, not a failure.
+    let Some(repo) = repos.iter().find(|r| **r == util::expand(&id)).cloned() else {
+        return Ok(json!({
+            "available": false,
+            "id": id,
+            "reason": format!("{id} is not one of your projects"),
+            "fix": "Pick a project from the design system list. MacBolt looks for git projects in your code folders.",
+        }));
+    };
     let loc = locate(&repo);
+    let now = now_secs();
+    if !refresh {
+        if let Some(mut cached) = read_get_cache(&repo, now, &modified(&loc.design_file)) {
+            cached["cached"] = json!(true);
+            return Ok(cached);
+        }
+    }
+    let sys = system_root(&repos).map(|r| load_system(&r));
     let s = scan(&loc, sys.as_ref(), true);
     let mut out = s.row;
     out.remove("partUsage");
     out.insert("available".into(), json!(true));
+    out.insert("readAt".into(), json!(iso(SystemTime::now())));
+    out.insert("cached".into(), json!(false));
     out.insert("worktree".into(), json!(is_worktree(&repo)));
     out.insert("path".into(), json!(util::tilde(&repo)));
     out.insert("system".into(), json!(sys.as_ref().map(system_summary)));
@@ -1002,7 +1118,9 @@ fn get(args: &Value) -> Result<Value> {
     );
     if !loc.adopted() {
         out.insert("adopt".into(), json!(sys.as_ref().and_then(|s| adoption_command(&loc, s)).map(|c| json!({ "command": c, "cwd": util::tilde(&loc.root) }))));
-        return Ok(Value::Object(out));
+        let answer = Value::Object(out);
+        write_get_cache(&repo, now, &answer);
+        return Ok(answer);
     }
     let design_text = std::fs::read_to_string(&loc.design_file).unwrap_or_default();
     let materials = sys.as_ref().map(|s| s.materials()).unwrap_or_default();
@@ -1021,17 +1139,15 @@ fn get(args: &Value) -> Result<Value> {
         files.push(file_row(&loc, kind, label, &loc.output(kind), &stale));
     }
     out.insert("files".into(), Value::Array(files));
-    let mut tracked = vec![relative(&loc.root, &loc.design_file), "ds.config.json".to_string()];
-    if let Some(dir) = loc.output("spec").parent() {
-        tracked.push(relative(&loc.root, dir));
-    }
-    out.insert("history".into(), Value::Array(git_days(&loc.root, &tracked)));
+    out.insert("history".into(), Value::Array(git_days(&loc.root, &tracked_paths(&loc))));
     let upgrade_to = match (out.get("behind").and_then(|b| b.as_u64()), sys.as_ref().and_then(|s| s.latest.clone())) {
         (Some(n), Some(v)) if n > 0 => Some(v),
         _ => None,
     };
     out.insert("upgradeTo".into(), json!(upgrade_to));
-    Ok(Value::Object(out))
+    let answer = Value::Object(out);
+    write_get_cache(&repo, now, &answer);
+    Ok(answer)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1113,7 +1229,10 @@ fn part(args: &Value) -> Result<Value> {
     let repos = util::find_repos();
     let Some(sys) = system_root(&repos).map(|r| load_system(&r)) else { return Ok(no_system()) };
     // The id is only ever matched against the list read from disk, never joined into a path.
-    let p = sys.parts.iter().find(|p| p.id == id).ok_or_else(|| anyhow!("{id} is not a part of the design system"))?;
+    // An unknown id is a state (the page shows the list), not a failure.
+    let Some(p) = sys.parts.iter().find(|p| p.id == id) else {
+        return Ok(json!({ "available": false, "id": id, "reason": format!("{id} is not a part of the design system"), "fix": "Pick a part from the list of shared parts." }));
+    };
     let rel = rel_display(&sys.root, &p.path);
     let all = all_rows(args);
     let users = part_users(all["rows"].as_array().map(|a| a.as_slice()).unwrap_or(&[])).remove(&p.id).unwrap_or_default();
@@ -1204,6 +1323,126 @@ fn releases(args: &Value) -> Result<Value> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// ds.commits (read): the commits behind one bar of a by-day chart
+
+/// `ds.commits {day, id?, part?}`: the commits of one day (YYYY-MM-DD). With `id`, a project's design files
+/// (what `ds.get` counts in `history`); with `part`, one shared part's file; with neither, the whole
+/// design system checkout (what `ds.releases` counts in `commitsByDay`).
+fn commits(args: &Value) -> Result<Value> {
+    let day: String = util::arg(args, "day")?;
+    if !is_day(&day) {
+        return Err(anyhow!("{day} is not a day written as YYYY-MM-DD"));
+    }
+    let repos = util::find_repos();
+    let sys = system_root(&repos).map(|r| load_system(&r));
+    let (cwd, paths, in_what) = if args.get("id").is_some() {
+        let loc = locate(&known_repo(args)?);
+        (loc.root.clone(), tracked_paths(&loc), name_of(&loc.repo))
+    } else {
+        let Some(sys) = sys.as_ref() else { return Ok(no_system()) };
+        match util::arg_opt::<String>(args, "part") {
+            Some(id) => {
+                // The id is only ever matched against the list read from disk, never joined into a path.
+                let Some(p) = sys.parts.iter().find(|p| p.id == id) else {
+                    return Ok(json!({ "available": false, "reason": format!("{id} is not a part of the design system"), "fix": "Pick a part from the list of shared parts.", "commits": [] }));
+                };
+                (sys.root.clone(), vec![rel_display(&sys.root, &p.path)], format!("the part {id}"))
+            }
+            None => (sys.root.clone(), Vec::new(), "the design system".to_string()),
+        }
+    };
+    Ok(json!({ "available": true, "day": day, "in": in_what, "cwd": util::tilde(&cwd), "commits": git_commits(&cwd, &paths, &day) }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ds.adopt (launch, destructive): the adoption command in a terminal
+
+fn adopt(args: &Value) -> Result<Value> {
+    let loc = locate(&known_repo(args)?);
+    let repos = util::find_repos();
+    let sys = system_root(&repos).map(|r| load_system(&r)).ok_or_else(|| anyhow!("The design system checkout was not found"))?;
+    adopt_in(&loc, &sys, args)
+}
+
+/// Opens a terminal in the project and runs the adoption command built here from the release file (never
+/// from the page). It changes package.json and the lockfile, so it is destructive and the person sees it first.
+fn adopt_in(loc: &Loc, sys: &System, args: &Value) -> Result<Value> {
+    if loc.adopted() {
+        return Err(anyhow!("{} already uses the design system", name_of(&loc.repo)));
+    }
+    let version = sys.latest.clone().ok_or_else(|| anyhow!("The design system has no release yet"))?;
+    let command = adoption_command(loc, sys).ok_or_else(|| anyhow!("There is no release file for {version} in the design system's releases folder"))?;
+    let mut preview = util::terminal_preview(&loc.root, Some(&command));
+    preview.effect = format!(
+        "Opens {} in {} and adopts @klappe/design-system {version}: copies the release into vendor/, installs it and writes a starter DESIGN.md, ds.config.json and the generated files. Nothing that exists is overwritten, but package.json and the lockfile change.",
+        util::terminal_app(),
+        util::tilde(&loc.root)
+    );
+    preview.destructive = true;
+    if let Some(v) = util::guard(args, &preview) {
+        return Ok(v);
+    }
+    let out = util::open_in_terminal(&loc.root, Some(&command), &format!("Adopt the design system in {}", name_of(&loc.repo)))?;
+    clear_cache();
+    Ok(util::done(&format!("Opened a terminal in {} to adopt the design system. Read it again when it has finished.", util::tilde(&loc.root)), Some(&out)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// For the dependencies domain
+
+/// `(project path, version in use, latest release, behind)` for every project that uses the design system
+/// and names a version. See the module header.
+pub fn project_versions() -> Vec<(String, String, String, bool)> {
+    let all = all_rows(&json!({}));
+    project_versions_from(all["rows"].as_array().map(|a| a.as_slice()).unwrap_or(&[]))
+}
+
+fn project_versions_from(rows: &[Value]) -> Vec<(String, String, String, bool)> {
+    rows.iter()
+        .filter(|r| r["adopted"] == true)
+        .filter_map(|r| {
+            let project = r["project"].as_str()?.to_string();
+            let version = r["version"].as_str()?.to_string();
+            let latest = r["latest"].as_str().unwrap_or("").to_string();
+            let behind = r["behind"].as_u64().unwrap_or(0) > 0;
+            Some((project, version, latest, behind))
+        })
+        .collect()
+}
+
+/// `(component id, project path, version)` for every design-system part and shared component a project
+/// uses. See the module header for the id namespaces.
+pub fn component_usage() -> Vec<(String, String, String)> {
+    let all = all_rows(&json!({}));
+    let rows = all["rows"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    component_usage_from(rows, &control::overview_in(control::checkout()))
+}
+
+fn component_usage_from(rows: &[Value], control: &Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (part, users) in part_users(rows) {
+        for u in users {
+            if let Some(project) = u["project"].as_str() {
+                out.push((format!("part:{part}"), project.to_string(), u["version"].as_str().unwrap_or("").to_string()));
+            }
+        }
+    }
+    let versions: BTreeMap<&str, &str> = control["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["name"].as_str()?, c["version"].as_str().unwrap_or(""))))
+        .collect();
+    for p in control["projects"].as_array().into_iter().flatten() {
+        let Some(path) = p["project"].as_str().or_else(|| p["path"].as_str()).filter(|s| !s.is_empty()) else { continue };
+        for name in p["components"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+            out.push((format!("shared:{name}"), path.to_string(), versions.get(name).copied().unwrap_or("").to_string()));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // ds.check, ds.lint (read), ds.refresh
 
 fn adopted_loc(args: &Value) -> Result<Loc> {
@@ -1216,7 +1455,14 @@ fn adopted_loc(args: &Value) -> Result<Loc> {
 
 fn check(args: &Value) -> Result<Value> {
     let loc = adopted_loc(args)?;
-    let mut v = check_value(&loc, "check");
+    let v = check_answer(check_value(&loc, "check"));
+    clear_cache();
+    Ok(v)
+}
+
+/// What ds check found, as a finished action. Stale files or errors in DESIGN.md are what it reports, not a
+/// failure of the check, so a check that ran is ok and its state is in the message. Only one that could not run is not.
+fn check_answer(mut v: Value) -> Value {
     let message = match v.get("state").and_then(|s| s.as_str()) {
         Some("current") => "ds check: the generated files are current".to_string(),
         Some("stale") => format!("ds check: stale: {}", v["stale"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
@@ -1225,11 +1471,10 @@ fn check(args: &Value) -> Result<Value> {
     };
     // Answers like a finished action so a button can show the result; it changes nothing.
     v["done"] = json!(true);
-    v["ok"] = json!(v["state"] == "current");
+    v["ok"] = json!(v["available"] == true);
     v["message"] = json!(message);
     v["stdout"] = v.get("output").cloned().unwrap_or(Value::Null);
-    clear_cache();
-    Ok(v)
+    v
 }
 
 fn lint(args: &Value) -> Result<Value> {
@@ -1247,9 +1492,10 @@ fn lint(args: &Value) -> Result<Value> {
 
 fn refresh(args: &Value) -> Result<Value> {
     let file = cache_file();
+    let dir = get_cache_dir();
     let preview = Preview {
         effect: "Forgets what MacBolt remembered about each project's design system, so the next view reads every project again.".to_string(),
-        command: util::shell_line("rm", &["-f", &file.to_string_lossy()]),
+        command: util::shell_line("rm", &["-rf", &file.to_string_lossy(), &dir.to_string_lossy()]),
         cwd: None,
         destructive: false,
     };
@@ -1763,8 +2009,129 @@ mod tests {
     #[test]
     fn refresh_previews_the_cache_it_would_forget() {
         let v = refresh(&json!({})).unwrap();
-        assert!(v["preview"]["command"].as_str().unwrap().contains("ds-status.json"));
+        let command = v["preview"]["command"].as_str().unwrap();
+        assert!(command.contains("ds-status.json"));
+        assert!(command.contains("ds-get"));
         assert_eq!(v["preview"]["destructive"], false);
+    }
+
+    #[test]
+    fn a_check_that_ran_is_ok_whatever_it_found() {
+        let stale = check_answer(json!({ "available": true, "state": "stale", "stale": ["design/spec.json"], "errors": [] }));
+        assert_eq!(stale["ok"], true, "stale files are a finding, not a failed check");
+        assert_eq!(stale["message"], "ds check: stale: design/spec.json");
+        assert_eq!(check_answer(json!({ "available": true, "state": "errors", "errors": ["bad colour"] }))["ok"], true);
+        let missing = check_answer(unavailable("Node is not installed", "brew install node"));
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["message"], "Node is not installed");
+    }
+
+    #[test]
+    fn a_projects_record_is_remembered_until_design_md_changes_or_five_minutes_pass() {
+        let _lock = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", dir.path());
+        let repo = Path::new("/p/shop");
+        let answer = json!({ "project": "/p/shop", "designModified": "2026-12-20T10:00:00Z", "lint": 2 });
+        write_get_cache(repo, 1000, &answer);
+        let same = Some("2026-12-20T10:00:00Z".to_string());
+        assert_eq!(read_get_cache(repo, 1000 + CACHE_SECS, &same).unwrap()["lint"], 2);
+        assert!(read_get_cache(repo, 1000 + CACHE_SECS + 1, &same).is_none(), "too old");
+        assert!(read_get_cache(repo, 1000, &Some("2026-12-21T10:00:00Z".to_string())).is_none(), "DESIGN.md changed");
+        assert!(read_get_cache(repo, 1000, &None).is_none(), "DESIGN.md gone");
+        assert!(read_get_cache(Path::new("/p/other"), 1000, &same).is_none(), "another project");
+        // Two paths that fold to one file name: each reads only its own record.
+        let (nested, flat) = (Path::new("/p/a/b"), Path::new("/p/a_b"));
+        assert_eq!(get_cache_file(nested), get_cache_file(flat));
+        write_get_cache(nested, 1000, &json!({ "project": "/p/a/b", "designModified": null }));
+        assert!(read_get_cache(flat, 1000, &None).is_none(), "the other project's record");
+        assert_eq!(read_get_cache(nested, 1000, &None).unwrap()["project"], "/p/a/b");
+        clear_cache();
+        assert!(read_get_cache(repo, 1000, &same).is_none(), "cleared with the status cache");
+        std::env::remove_var("BOLT_DATA_DIR");
+    }
+
+    #[test]
+    fn adopt_previews_the_terminal_command_as_destructive_and_never_runs_in_a_dry_run() {
+        let _lock = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("fresh");
+        write(&repo.join("package.json"), r#"{"name":"fresh"}"#);
+        let sys = load_system(&system(dir.path()));
+        let v = adopt_in(&locate(&repo), &sys, &json!({})).unwrap();
+        assert_eq!(v["preview"]["destructive"], true, "it changes package.json and the lockfile");
+        let command = v["preview"]["command"].as_str().unwrap();
+        assert!(command.contains("klappe-design-system-0.1.12.tgz") && command.contains("npx ds init"), "{command}");
+        assert!(v["preview"]["effect"].as_str().unwrap().contains("0.1.12"));
+        std::env::set_var("BOLT_DRY_RUN", "1");
+        let v = adopt_in(&locate(&repo), &sys, &json!({ "confirm": true })).unwrap();
+        std::env::remove_var("BOLT_DRY_RUN");
+        assert_eq!(v["dryRun"], true);
+        assert!(v.get("done").is_none());
+        // A project that already uses it has nothing to adopt.
+        let adopted = project(dir.path());
+        assert!(adopt_in(&locate(&adopted), &sys, &json!({})).unwrap_err().to_string().contains("already uses"));
+    }
+
+    #[test]
+    fn commits_of_one_day_come_from_the_same_log_the_chart_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = project(dir.path());
+        let git = |a: &[&str]| {
+            let out = util::run("git", a, Some(&repo), 30).unwrap();
+            assert!(out.ok, "git {a:?}: {}", out.stderr);
+            out.stdout.trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["add", "DESIGN.md", "design/spec.json"]);
+        git(&["commit", "-qm", "design: first tokens"]);
+        git(&["add", "package.json"]);
+        git(&["commit", "-qm", "chore: package"]);
+        let loc = locate(&repo);
+        let days = git_days(&loc.root, &tracked_paths(&loc));
+        let today = days.iter().find(|d| d["commits"].as_u64().unwrap_or(0) > 0).unwrap();
+        assert_eq!(today["commits"], 1, "only the design commit touches the tracked paths");
+        let rows = git_commits(&loc.root, &tracked_paths(&loc), today["day"].as_str().unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["subject"], "design: first tokens");
+        assert_eq!(rows[0]["day"], today["day"]);
+        assert!(git_commits(&loc.root, &tracked_paths(&loc), "1999-01-01").is_empty());
+        assert!(is_day("2026-12-24") && !is_day("2026-12-2") && !is_day("yesterday"));
+        let parsed = parse_commit_lines("abc1234\t2026-12-24T10:00:00+01:00\t2026-12-24\tfeat: a\tb\n");
+        assert_eq!(parsed[0]["subject"], "feat: a\tb", "the subject keeps its own tabs");
+    }
+
+    #[test]
+    fn helpers_for_the_dependencies_domain_read_the_rows_as_they_are() {
+        let rows = vec![
+            json!({ "project": "/p/a", "projectName": "a", "adopted": true, "version": "0.1.10", "latest": "0.1.12", "behind": 2, "partUsage": [
+                { "name": "button", "part": "button", "declared": 4, "named": 1, "mui": 2, "imports": 0, "uses": 3 },
+                { "name": "Badge", "part": null, "declared": 1, "named": 0, "mui": 0, "imports": 0, "uses": 0 },
+            ] }),
+            json!({ "project": "/p/b", "projectName": "b", "adopted": true, "version": "0.1.12", "latest": "0.1.12", "behind": 0, "partUsage": [] }),
+            json!({ "project": "/p/c", "projectName": "c", "adopted": true, "version": null, "latest": "0.1.12", "behind": null, "partUsage": [] }),
+            json!({ "project": "/p/d", "projectName": "d", "adopted": false, "version": null, "latest": "0.1.12", "behind": null, "partUsage": [] }),
+        ];
+        assert_eq!(project_versions_from(&rows), vec![("/p/a".to_string(), "0.1.10".to_string(), "0.1.12".to_string(), true), ("/p/b".to_string(), "0.1.12".to_string(), "0.1.12".to_string(), false)]);
+        let control = json!({
+            "components": [{ "name": "billing", "version": "0.2.0" }, { "name": "emails", "version": "0.1.0" }],
+            "projects": [
+                { "name": "shop", "path": "~/p/shop", "project": "/p/shop", "components": ["billing", "emails"] },
+                { "name": "away", "path": "~/elsewhere/away", "project": null, "components": ["billing"] },
+                { "name": "none", "path": "", "project": null, "components": ["billing"] },
+            ],
+        });
+        let usage = component_usage_from(&rows, &control);
+        assert_eq!(usage.len(), 4);
+        assert_eq!(usage[0], ("part:button".to_string(), "/p/a".to_string(), "0.1.10".to_string()));
+        assert!(usage.contains(&("shared:billing".to_string(), "/p/shop".to_string(), "0.2.0".to_string())));
+        assert!(usage.contains(&("shared:emails".to_string(), "/p/shop".to_string(), "0.1.0".to_string())));
+        assert!(usage.contains(&("shared:billing".to_string(), "~/elsewhere/away".to_string(), "0.2.0".to_string())), "a project not on this Mac keeps the path as written");
+        // Nothing comes of the design system being missing or the register being empty.
+        assert!(component_usage_from(&[], &json!({ "available": false })).is_empty());
     }
 
     #[test]

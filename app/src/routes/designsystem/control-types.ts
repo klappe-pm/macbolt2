@@ -14,9 +14,13 @@ export interface SharedComponent {
   kind: string;
   summary: string;
   requires: string[];
+  /** Whether the component's manifest was read: "ok" or "missing". A state, not a path. */
   manifest: string;
   provides: { packages?: string[]; env?: string[]; schemas?: string[]; files?: string[] };
   options: Record<string, OptionSpec>;
+  /** Registered projects with it on, and their count. Added by the core from the register. */
+  projects: number;
+  usedBy: { name: string; project: string | null }[];
 }
 
 export interface RegisteredProject {
@@ -53,6 +57,10 @@ export interface ProjectChoice {
 }
 
 export interface ControlProject {
+  /** False when the name is not in the register: then `reason` and `fix` say so, and the rest is absent. */
+  available?: boolean;
+  reason?: string;
+  fix?: string;
   project: string;
   stack: { frontend: string; backend: string };
   components: ProjectChoice[];

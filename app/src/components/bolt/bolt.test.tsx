@@ -1,12 +1,13 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Link, useLocation } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useUi } from "@/lib/store";
 import { dec, enc } from "@/lib/format";
 import { renderScreen } from "@/test/render";
 import { DataTable, FieldTable } from ".";
-import { ActionButton } from "./primitives";
-import { Page, activeTab } from "./page";
+import { ActionButton, Loading, Problem, ScreenBoundary } from "./primitives";
+import { Page, activeTab, resetPageFocusForTests } from "./page";
 
 beforeEach(() => useUi.setState({ context: null, filterToContext: true }));
 
@@ -61,8 +62,113 @@ describe("shared parts", () => {
     await waitFor(() => expect(onDone).toHaveBeenCalledWith(expect.objectContaining({ id: "7" })));
   });
 
-  it("reads an id back, also one with a percent sign that the router already decoded", () => {
-    expect(dec(enc("/p/my app"))).toBe("/p/my app");
+  it("reads an id back as the router decoded it, never decoding it a second time", () => {
+    // useParams has already undone enc(): what dec is given is the id itself.
+    expect(dec("/p/my app")).toBe("/p/my app");
     expect(dec("50% done")).toBe("50% done");
+    expect(dec("a%41b")).toBe("a%41b");
+    expect(dec("/Users/me/My%20Notes.md")).toBe("/Users/me/My%20Notes.md");
+    expect(dec(undefined)).toBe("");
   });
 });
+
+describe("when a screen breaks", () => {
+  it("shows the problem with a way to try again and a way to Today, instead of a blank window", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    let broken = true;
+    function Boom() {
+      if (broken) throw new Error("kaput");
+      return <div>all well</div>;
+    }
+    renderScreen(
+      <ScreenBoundary>
+        <Boom />
+      </ScreenBoundary>,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("This screen hit a problem");
+    expect(alert).toHaveTextContent("kaput");
+    expect(screen.getByRole("link", { name: "Go to Today" })).toHaveAttribute("href", "#/today");
+    broken = false;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(screen.getByText("all well")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    quiet.mockRestore();
+  });
+
+  it("clears the fault when the route changes", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    function Screen() {
+      const { pathname } = useLocation();
+      return (
+        <>
+          <Link to="/ok">leave</Link>
+          <ScreenBoundary resetKey={pathname}>
+            <Boom when={pathname === "/bad"} />
+          </ScreenBoundary>
+        </>
+      );
+    }
+    function Boom({ when }: { when: boolean }) {
+      if (when) throw new Error("kaput");
+      return <div>all well</div>;
+    }
+    renderScreen(<Screen />, { path: "/bad" });
+    expect(screen.getByRole("alert")).toHaveTextContent("kaput");
+    await userEvent.click(screen.getByRole("link", { name: "leave" }));
+    expect(screen.getByText("all well")).toBeInTheDocument();
+    quiet.mockRestore();
+  });
+});
+
+describe("loading", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("says when reading takes longer than it should", () => {
+    vi.useFakeTimers();
+    render(<Loading what="Reading your projects" />);
+    expect(screen.getByRole("status")).toHaveTextContent("Reading your projects…");
+    expect(screen.queryByText(/Still reading/)).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(8_100));
+    expect(screen.getByText("Still reading… this can take a while the first time.")).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(22_000));
+    expect(screen.getByText(/Taking longer than usual: 30 s so far/)).toBeInTheDocument();
+    expect(screen.queryByText(/Still reading/)).not.toBeInTheDocument();
+  });
+});
+
+describe("page", () => {
+  beforeEach(() => resetPageFocusForTests());
+
+  it("names the window after the screen and moves focus to the heading when the route changes", async () => {
+    function Screen() {
+      const { pathname } = useLocation();
+      return (
+        <Page title={pathname === "/b" ? "Beta" : "Alpha"}>
+          <Link to="/b">next</Link>
+          <Link to="/a?x=1">same screen, other view</Link>
+        </Page>
+      );
+    }
+    renderScreen(<Screen />, { path: "/a" });
+    expect(document.title).toBe("Alpha · MacBolt 2");
+    expect(screen.getByRole("heading", { name: "Alpha" })).toHaveFocus();
+    await userEvent.click(screen.getByRole("link", { name: "same screen, other view" }));
+    expect(screen.getByRole("link", { name: "same screen, other view" })).toHaveFocus();
+    await userEvent.click(screen.getByRole("link", { name: "next" }));
+    expect(document.title).toBe("Beta · MacBolt 2");
+    expect(screen.getByRole("heading", { name: "Beta" })).toHaveFocus();
+  });
+});
+
+describe("problems", () => {
+  it("offers the way out beside Try again", async () => {
+    const retry = vi.fn();
+    renderScreen(<Problem error={new Error("gh is not signed in")} retry={retry} action={{ label: "Open Accounts", kind: "nav", to: "/accounts" }} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("gh is not signed in");
+    expect(screen.getByRole("button", { name: "Open Accounts" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalled();
+  });
+});
+

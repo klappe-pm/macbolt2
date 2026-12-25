@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { ActionButton, DataTable, Go, Loading, Page, Problem, Section, Split, Status, Tag, fmt, useUi, type ActionDef, type Column } from "@/components/bolt";
+import { ActionButton, DataTable, Go, Loading, Page, Problem, Section, Split, Tag, fmt, useUi, type ActionDef, type Column } from "@/components/bolt";
 import { Chips, DAY_TABS, FilterBar, useFilters } from "@/routes/planning/shared";
-import { Dash, Facts, HourBars, Notes, Num, ProjectName, checksTone, longDay, projectOf, since, stillReading, topNeeds, useOverview } from "./shared";
+import { ColourKey, Dash, Facts, HourBars, Notes, Num, ProjectName, checksTone, longDay, projectOf, since, stillReading, topNeeds, useOverview } from "./shared";
 import type { Need, NotificationsAnswer, PickupRow, RunningRow, StartRow, TodayAnswer } from "./types";
 
 /** Asks every source again. Changes nothing but MacBolt's own saved copy. */
@@ -12,10 +12,16 @@ const needColumns: Column<Need>[] = [
   { key: "what", header: "What", value: (n) => n.title, cell: (n) => <Go to={n.to}>{n.title}</Go> },
   { key: "suggested", header: "Suggested", plain: true, cell: (n) => (n.action ? <ActionButton action={n.action} /> : <Dash />) },
   { key: "project", header: "Project", value: (n) => n.projectName, cell: (n) => <ProjectName row={n} /> },
-  { key: "since", header: "Since", value: (n) => n.when, cell: (n) => since(n.when) || <Dash /> },
+  { key: "since", header: "Since", value: (n) => (n.when ? Date.parse(n.when) : null), cell: (n) => since(n.when) || <Dash /> },
   { key: "detail", header: "Detail", value: (n) => n.detail },
+  { key: "source", header: "Source", value: (n) => n.source ?? null, mono: true, hideBlank: true },
   { key: "kind", header: "Kind", value: (n) => n.kind },
 ];
+
+/** The running processes of one project, on the Running screen. */
+const runningOf = (project: string | null | undefined) => (project ? `/running?project=${fmt.enc(project)}` : "/running");
+/** The worktrees of one project, in this screen's own list. */
+const worktreesOf = (project: string) => `/today?show=worktrees&of=${fmt.enc(project)}`;
 
 const pickupBase: Column<PickupRow>[] = [
   { key: "suggested", header: "Suggested", value: (r) => r.suggested.label, plain: true, cell: (r) => <ActionButton action={r.suggested} /> },
@@ -26,11 +32,21 @@ const pickupBase: Column<PickupRow>[] = [
   { key: "next", header: "Next", value: (r) => r.next, cell: (r) => (r.next && r.nextTo ? <Go to={r.nextTo}>{r.next}</Go> : <Dash />) },
   { key: "changed", header: "Changed", value: (r) => r.changed, align: "right", cell: (r) => <Num n={r.changed} to={r.repoTo} /> },
   { key: "unpushed", header: "Unpushed", value: (r) => r.unpushed, align: "right", cell: (r) => <Num n={r.unpushed} to={r.repoTo} /> },
-  { key: "pr", header: "PR", value: (r) => r.pr, cell: (r) => (r.pr && r.prTo ? <span title={r.prTitle ?? undefined}><Go to={r.prTo}>{r.pr}</Go></span> : <Dash />) },
+  { key: "pr", header: "PR", value: (r) => r.pr, cell: (r) => (r.pr && r.prTo ? <Go to={r.prTo}>{r.pr}</Go> : <Dash />) },
+  { key: "prTitle", header: "PR title", value: (r) => r.prTitle, hideBlank: true },
   { key: "checks", header: "Checks", value: (r) => r.checksText, cell: (r) => (r.checksText ? <Tag tone={checksTone(r.checks)}>{r.checksText}</Tag> : <Dash />) },
-  { key: "running", header: "Running", value: (r) => r.running, align: "right", cell: (r) => <Num n={r.running} to="/running" /> },
+  { key: "servers", header: "Servers", value: (r) => r.servers || null, align: "right", hideBlank: true, cell: (r) => <Num n={r.servers} to={runningOf(r.project)} /> },
+  { key: "agents", header: "Agents", value: (r) => r.agents || null, align: "right", hideBlank: true, cell: (r) => <Num n={r.agents} to={runningOf(r.project)} /> },
   { key: "space", header: "Space", value: (r) => r.space, cell: (r) => (r.space && r.spaceTo ? <Go to={r.spaceTo}>{r.space}</Go> : <Dash />) },
+  {
+    key: "session",
+    header: "Newest session",
+    value: (r) => r.sessionStatus,
+    hideBlank: true,
+    cell: (r) => (r.sessionStatus && r.sessionTo ? <Go to={r.sessionTo}>{SESSION_WORD[r.sessionStatus] ?? r.sessionStatus}</Go> : <Dash />),
+  },
 ];
+const SESSION_WORD: Record<string, string> = { waiting: "Waiting", running: "Running", ended: "Ended" };
 const nameColumn: Column<PickupRow> = {
   key: "project",
   header: "Project",
@@ -44,8 +60,8 @@ const nameColumn: Column<PickupRow> = {
 const projectColumns: Column<PickupRow>[] = [
   nameColumn,
   ...pickupBase,
-  { key: "worktrees", header: "Worktrees", value: (r) => r.worktrees, align: "right", cell: (r) => <Num n={r.worktrees} to="/today?show=worktrees" /> },
-  { key: "worktreesOpen", header: "With open work", value: (r) => r.worktreesOpen, align: "right", cell: (r) => <Num n={r.worktreesOpen} to="/today?show=worktrees" /> },
+  { key: "worktrees", header: "Worktrees", value: (r) => r.worktrees || null, align: "right", hideBlank: true, cell: (r) => <Num n={r.worktrees} to={worktreesOf(r.id)} /> },
+  { key: "worktreesOpen", header: "With open work", value: (r) => r.worktreesOpen || null, align: "right", hideBlank: true, cell: (r) => <Num n={r.worktreesOpen} to={worktreesOf(r.id)} /> },
 ];
 const worktreeColumns: Column<PickupRow>[] = [
   { ...nameColumn, header: "Worktree" },
@@ -61,7 +77,7 @@ const worktreeColumns: Column<PickupRow>[] = [
 
 const startColumns: Column<StartRow>[] = [
   { key: "name", header: "Name", value: (r) => r.name, cell: (r) => <Go to={r.to}>{r.name}</Go> },
-  { key: "start", header: "Start", plain: true, cell: (r) => <ActionButton action={r.action} /> },
+  { key: "suggested", header: "Suggested", value: (r) => r.action.label, plain: true, cell: (r) => <ActionButton action={r.action} /> },
   { key: "kind", header: "Kind", value: (r) => (r.kind === "Setup" ? "Session setup" : r.kind) },
   { key: "detail", header: "What it does", value: (r) => r.detail },
   { key: "project", header: "Project", value: (r) => r.projectName, cell: (r) => <ProjectName row={r} /> },
@@ -70,7 +86,7 @@ const startColumns: Column<StartRow>[] = [
 ];
 
 const runningColumns: Column<RunningRow>[] = [
-  { key: "what", header: "What", value: (r) => r.title ?? r.name, cell: (r) => <span className="block max-w-40 truncate" title={r.title ?? r.name}><Go to={r.to}>{r.title ?? r.name}</Go></span> },
+  { key: "what", header: "What", value: (r) => r.title ?? r.name, cell: (r) => <Go to={r.to}>{r.title ?? r.name}</Go> },
   { key: "suggested", header: "Suggested", plain: true, cell: (r) => <ActionButton action={r.open ?? { label: "Details", kind: "nav", to: r.to }} /> },
   { key: "project", header: "Project", value: (r) => r.projectName, cell: (r) => <ProjectName row={r} /> },
   { key: "up", header: "Up", value: (r) => r.upSeconds, align: "right", cell: (r) => fmt.duration(r.upSeconds) },
@@ -89,14 +105,19 @@ export function TodayScreen() {
   const filter = useUi((s) => s.filterToContext);
   const filters = useFilters();
   const show = filters.get("show") === "worktrees" ? "worktrees" : "projects";
+  // `of` narrows the worktree list to one project's, the way a count in the project list links to it.
+  const of = show === "worktrees" ? filters.get("of") : null;
   const data = q.data;
   const needs = useMemo(() => topNeeds(data?.needs ?? [], context, filter), [data, context, filter]);
-  const [projects, trees] = useMemo(() => {
+  const [projects, allTrees] = useMemo(() => {
     const rows = data?.pickup ?? [];
     return [rows.filter((r) => !r.worktreeOf), rows.filter((r) => r.worktreeOf)];
   }, [data]);
+  const trees = of ? allTrees.filter((r) => r.worktreeOf === of) : allTrees;
+  const ofName = of ? (trees[0]?.worktreeOfName ?? projects.find((p) => p.id === of)?.projectName ?? of) : null;
 
   const pickup = show === "projects" ? projects : trees;
+  const hiddenNeeds = (data?.needs.length ?? 0) - needs.total;
   // A context filters the table by itself, so then it gets every row.
   const listed = context || filters.get("all") ? pickup : pickup.slice(0, PICKUP_SHOWN);
 
@@ -111,15 +132,30 @@ export function TodayScreen() {
   return (
     <Page title="Today" sub={`${longDay(data.day)}. Where you stopped in each project, and the next thing to do.`} tabs={DAY_TABS} actions={[READ_AGAIN]}>
       <ColourKey />
-      <Notes notes={data.notes} />
+      <Notes notes={data.notes} reads={data.reads} />
       <Split
         main={
           <>
-            <Section title="Needs you" note={needs.total ? <Go to="/inbox">{needs.rows.length < needs.total ? `See all ${needs.total}` : "Open the full list"}</Go> : null}>
+            <Section
+              title="Needs you"
+              note={
+                needs.total || hiddenNeeds > 0 ? (
+                  <>
+                    {needs.total ? <Go to="/inbox">{needs.rows.length < needs.total ? `See all ${needs.total}` : "Open the full list"}</Go> : null}
+                    {hiddenNeeds > 0 && context ? (
+                      <span>
+                        {" "}
+                        <Go to="/inbox">{hiddenNeeds === 1 ? "1 more" : `${hiddenNeeds} more`}</Go> outside {context.name}
+                      </span>
+                    ) : null}
+                  </>
+                ) : null
+              }
+            >
               {!needs.total && stillReading(data.notes) ? (
                 <Loading what="Checking what needs you" />
               ) : (
-                <DataTable
+                <DataTable id="today.needs"
                   rows={needs.rows}
                   columns={needColumns}
                   rowKey={(n) => n.id}
@@ -134,23 +170,29 @@ export function TodayScreen() {
               )}
             </Section>
             <Section title="Pick up where you left off" note="Last 14 days, newest first">
-              {trees.length ? (
+              {allTrees.length ? (
                 <FilterBar>
                   <Chips
                     label="Show"
                     value={show}
-                    onChange={(v) => filters.set({ show: v === "projects" ? null : v, all: null })}
+                    onChange={(v) => filters.set({ show: v === "projects" ? null : v, all: null, of: null })}
                     options={[
                       { value: "projects", label: "Projects", count: projects.length },
-                      { value: "worktrees", label: "Worktrees", count: trees.length },
+                      { value: "worktrees", label: "Worktrees", count: allTrees.length },
                     ]}
                   />
+                  {of ? (
+                    <span className="flex items-center gap-2 text-xs text-mute">
+                      Worktrees of {ofName}
+                      <ActionButton action={{ label: "Show every worktree", kind: "nav", to: "/today?show=worktrees" }} />
+                    </span>
+                  ) : null}
                 </FilterBar>
               ) : null}
               {!pickup.length && stillReading(data.notes, ["repos", "sessions"]) ? (
                 <Loading what="Reading your projects" />
               ) : (
-                <DataTable
+                <DataTable id={`today.pickup.${show}`}
                   key={show}
                   rows={listed}
                   columns={show === "projects" ? projectColumns : worktreeColumns}
@@ -159,19 +201,25 @@ export function TodayScreen() {
                   tone={(r) => r.tone ?? undefined}
                   projectOf={projectOf}
                   searchable={listed.length > PICKUP_SHOWN}
-                  empty={{
-                    title: "No project was worked on in the last 14 days",
-                    body: "Commits and agent sessions in your project folders show up here.",
-                    action: { label: "See all projects", kind: "nav", to: "/projects" },
-                  }}
+                  empty={
+                    data.projectsProblem
+                      ? {
+                          title: data.projectsProblem.reason,
+                          body: `${data.projectsProblem.fix}. Commits and agent sessions in your project folders show up here once one is set.`,
+                          action: { label: "Open Settings", kind: "nav", to: "/settings" },
+                        }
+                      : {
+                          title: "No project was worked on in the last 14 days",
+                          body: "Commits and agent sessions in your project folders show up here.",
+                          action: { label: "See all projects", kind: "nav", to: "/projects" },
+                        }
+                  }
                 />
               )}
               {listed.length < pickup.length ? (
-                <p className="px-4 py-1 text-xs text-mute">
-                  The {listed.length} newest.{" "}
-                  <button className="underline" onClick={() => filters.set({ all: "1" })}>
-                    Show all {pickup.length}
-                  </button>
+                <p className="flex items-center gap-2 px-4 py-1 text-xs text-mute">
+                  The {listed.length} newest.
+                  <ActionButton action={{ label: `Show all ${pickup.length}`, kind: "nav", to: `/today?all=1${show === "worktrees" ? `&show=worktrees${of ? `&of=${fmt.enc(of)}` : ""}` : ""}` }} />
                 </p>
               ) : null}
             </Section>
@@ -186,7 +234,7 @@ export function TodayScreen() {
               {!data.start.length && stillReading(data.notes, ["spaces", "setups", "commands"]) ? (
                 <Loading what="Reading spaces, setups and commands" />
               ) : (
-                <DataTable
+                <DataTable id="today.start"
                   rows={data.start}
                   columns={startColumns}
                   rowKey={(r) => r.id}
@@ -204,29 +252,17 @@ export function TodayScreen() {
         }
         side={
           <>
-            <Section title="Running now" note={<Go to="/running">All {data.running.length}</Go>}>
+            <Section title="Running now" note={<Go to="/running">{data.running.length ? `All ${data.running.length}` : "Running"}</Go>}>
               {!data.running.length && stillReading(data.notes, ["running"]) ? <Loading what="Reading running processes" /> : <RunningTable rows={data.running} />}
             </Section>
             <Section title="Today so far" note={<Go to={`/activity?day=${data.day}`}>Activity</Go>}>
-              <HourBars rows={data.byHour} reading={stillReading(data.notes, ["commits"])} onPick={() => navigate(`/activity?day=${data.day}`)} />
+              <HourBars rows={data.byHour} reading={stillReading(data.notes, ["commits"])} onPick={(hour) => navigate(`/activity?day=${data.day}&hour=${Number(hour)}`)} />
               <Facts facts={data.facts} />
             </Section>
           </>
         }
       />
     </Page>
-  );
-}
-
-/** What the colours mean, once, where the day starts. */
-function ColourKey() {
-  return (
-    <p className="flex flex-wrap items-center gap-x-4 gap-y-0.5 border-b border-hair px-4 py-1 text-xs text-mute">
-      <Status tone="act">Do this next</Status>
-      <Status tone="go">Running</Status>
-      <Status tone="warn">Check this</Status>
-      <Status tone="stop">Failing, or stops something</Status>
-    </p>
   );
 }
 
@@ -246,7 +282,7 @@ function TodayFilling() {
           <>
             <Section title="Needs you" note={needs.total ? <Go to="/inbox">See all {needs.total}</Go> : null}>
               {needs.rows.length ? (
-                <DataTable rows={needs.rows} columns={needColumns} rowKey={(n) => n.id} rowTo={(n) => n.to} tone={(n) => n.tone} searchable={false} />
+                <DataTable id="today.needs" rows={needs.rows} columns={needColumns} rowKey={(n) => n.id} rowTo={(n) => n.to} tone={(n) => n.tone} searchable={false} />
               ) : (
                 <Loading what="Checking what needs you" />
               )}
@@ -275,7 +311,7 @@ function RunningTable({ rows }: { rows: RunningRow[] }) {
   const shown = context ? rows : rows.slice(0, RUNNING_SHOWN);
   return (
     <>
-      <DataTable
+      <DataTable id="today.running"
         rows={shown}
         columns={runningColumns}
         rowKey={(r) => `${r.kind}:${r.id}`}

@@ -6,6 +6,8 @@ import { JobsScreen } from "./jobs-list";
 import { RunningDetailScreen } from "./running-detail";
 import { RunningScreen } from "./running-list";
 
+export { datasets } from "./datasets";
+
 /**
  * Live: what runs on this Mac now. Local servers and agents, containers, and launchd background jobs.
  * Each list has a detail screen per row.

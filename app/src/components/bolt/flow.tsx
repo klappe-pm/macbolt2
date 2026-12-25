@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Background, Controls, MarkerType, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type { Tone } from "./primitives";
@@ -27,17 +27,25 @@ const FILL: Record<Tone, [string, string]> = {
   none: ["var(--ds-role-surface)", "var(--ds-role-outline)"],
 };
 
-/** A flowchart: what leads to what. Use for a space's launch order, a session's agents, a sync's steps. */
+/**
+ * A flowchart: what leads to what. Use for a space's launch order, a session's agents, a sync's steps.
+ *
+ * With `onPick` the chart is a group of buttons: Tab reaches each box, Enter or Space picks it. Without one
+ * it is a picture and nothing inside takes focus.
+ */
 export function Flow({
   nodes,
   edges,
   height = 280,
   onPick,
+  label = "Flowchart",
 }: {
   nodes: FlowNode[];
   edges: FlowEdge[];
   height?: number;
   onPick?: (id: string) => void;
+  /** What the chart shows, read aloud: "Launch order of shop". */
+  label?: string;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -64,6 +72,8 @@ export function Flow({
         return {
           id: n.id,
           position: down ? { x: (n.row ?? 0) * 192, y: (n.col ?? i) * 84 } : { x: (n.col ?? i) * 244, y: (n.row ?? 0) * 76 },
+          ariaRole: onPick ? "button" : undefined,
+          ariaLabel: n.detail ? `${n.label}, ${n.detail}` : n.label,
           data: {
             label: (
               <div className="text-left leading-tight">
@@ -85,8 +95,16 @@ export function Flow({
           },
         };
       }),
-    [nodes, down],
+    [nodes, down, onPick],
   );
+  // React Flow selects a focused node on Enter; here Enter and Space also pick it, as a click does.
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!onPick || (e.key !== "Enter" && e.key !== " ")) return;
+    const id = (e.target as HTMLElement).closest<HTMLElement>(".react-flow__node")?.dataset.id;
+    if (!id) return;
+    e.preventDefault();
+    onPick(id);
+  };
   const rfEdges = useMemo<Edge[]>(
     () =>
       edges.map((e) => ({
@@ -102,7 +120,27 @@ export function Flow({
     [edges],
   );
   return (
-    <div ref={box} style={{ height: down ? columns * 84 + 24 : height }} className="border-b border-hair [&_.react-flow\_\_handle]:opacity-0" role="img" aria-label="Flowchart">
+    <div
+      ref={box}
+      style={{ height: down ? columns * 84 + 24 : height }}
+      className="border-b border-hair [&_.react-flow\_\_handle]:opacity-0"
+      role={onPick ? "group" : "img"}
+      aria-label={label}
+      onKeyDown={onPick ? onKeyDown : undefined}
+    >
+      {onPick ? (
+        // The same boxes as plain buttons, for a screen reader that cannot see inside the canvas. Out of the tab
+        // order: the boxes themselves take focus (nodesFocusable), so each step is one visible stop, not two.
+        <ul className="sr-only">
+          {nodes.map((n) => (
+            <li key={n.id}>
+              <button type="button" tabIndex={-1} onClick={() => onPick(n.id)}>
+                {n.detail ? `${n.label}, ${n.detail}` : n.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       <ReactFlow
         key={down ? "down" : wide ? "wide" : "fit"}
         defaultViewport={{ x: 16, y: 20, zoom: 0.9 }}
@@ -113,6 +151,8 @@ export function Flow({
         fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
         nodesDraggable={false}
         nodesConnectable={false}
+        nodesFocusable={!!onPick}
+        edgesFocusable={false}
         proOptions={{ hideAttribution: true }}
         onNodeClick={onPick ? (_, n) => onPick(n.id) : undefined}
       >

@@ -35,6 +35,25 @@ fn launch_agents_dir() -> PathBuf {
     util::home().join("Library/LaunchAgents")
 }
 
+/// The job record on the Background jobs screen: `jobs.get` takes "user:<label>" for a job file of the person's own.
+fn job_link(label: &str) -> String {
+    format!("/jobs/{}", enc(&format!("user:{label}")))
+}
+
+/// The job file in `dir` whose Label (or file name) is `label`. Only files of that folder are ever returned.
+fn job_file_in(dir: &Path, label: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map(|x| x == "plist").unwrap_or(false)).collect();
+    paths.sort();
+    paths.into_iter().take(300).find(|path| {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        match plist::Value::from_file(path) {
+            Ok(value) => job_schedule(&value, &stem).map(|(l, _)| l == label).unwrap_or(stem == label),
+            Err(_) => stem == label,
+        }
+    })
+}
+
 fn spec_from(dict: &plist::Dictionary) -> CalendarSpec {
     let n = |key: &str| dict.get(key).and_then(|v| v.as_unsigned_integer().or_else(|| v.as_signed_integer().map(|i| i.max(0) as u64))).map(|v| v as u32);
     CalendarSpec { minute: n("Minute"), hour: n("Hour"), day: n("Day"), weekday: n("Weekday"), month: n("Month") }
@@ -82,8 +101,8 @@ fn job_rows(to: NaiveDate) -> (Vec<Value>, Value) {
                     "projectName": project.as_ref().map(|p| source::name_of(p)),
                     "kind": "job",
                     "source": util::tilde(&path),
-                    "to": "/jobs",
-                    "open": Value::Null,
+                    "to": job_link(&label),
+                    "open": "Open job file",
                     "state": "scheduled",
                 }));
             }
@@ -135,11 +154,22 @@ fn release_rows(repos: &[PathBuf], from: NaiveDate, to: NaiveDate) -> (Vec<Value
     (rows, state)
 }
 
-fn due_rows(repos: &[PathBuf], from: NaiveDate, to: NaiveDate) -> (Vec<Value>, Vec<Value>) {
+/// The plan source's note: says how many plan files the capped read left out, so their dates are not missed silently.
+fn plan_note(skipped: usize) -> String {
+    match skipped {
+        0 => "Dates written as due in plan items".to_string(),
+        1 => "Dates written as due in plan items. 1 plan file was not read, so its dates are not here; open Plan to read every file".to_string(),
+        n => format!("Dates written as due in plan items. {n} plan files were not read, so their dates are not here; open Plan to read every file"),
+    }
+}
+
+/// Plan rows, to-do rows, and how many plan files the capped read left out.
+fn due_rows(repos: &[PathBuf], from: NaiveDate, to: NaiveDate) -> (Vec<Value>, Vec<Value>, usize) {
     let today = source::today();
     let today_text = today.to_string();
     let state_of = |done: bool, due: &str| if done { "done" } else if due < today_text.as_str() { "overdue" } else { "due" };
-    let (plan_files, _) = plan::read_all();
+    let (plan_files, skipped) = plan::read_all();
+    let skipped: usize = skipped.iter().map(|s| s.1).sum();
     let mut plan_rows = Vec::new();
     for f in &plan_files {
         for item in &f.items {
@@ -194,7 +224,7 @@ fn due_rows(repos: &[PathBuf], from: NaiveDate, to: NaiveDate) -> (Vec<Value>, V
         })
         .collect();
     // Issues are only read from the copy `todos.list` keeps, so the calendar never waits on GitHub.
-    if let Ok(cached) = util::read_json::<Value>(&util::data_dir().join("cache/planning-github-issues.json")) {
+    if let Ok(cached) = util::read_json::<Value>(&todos::cache_file()) {
         let remotes = todos::github_remotes(repos);
         for issue in cached["issues"].as_array().cloned().unwrap_or_default() {
             let Some(row) = todos::issue_json(&issue, &remotes) else { continue };
@@ -218,7 +248,7 @@ fn due_rows(repos: &[PathBuf], from: NaiveDate, to: NaiveDate) -> (Vec<Value>, V
             }));
         }
     }
-    (plan_rows, todo_rows)
+    (plan_rows, todo_rows, skipped)
 }
 
 /// A stored UTC time as a clock on this Mac shows it.
@@ -316,15 +346,23 @@ fn sort_rows(rows: &mut [Value]) {
     });
 }
 
+/// What the to-do source can say about GitHub issues: they come from the copy `todos.list` kept, or not at all yet.
+fn issues_note() -> String {
+    match util::read_json::<Value>(&todos::cache_file()).ok().and_then(|c| c["fetchedAt"].as_str().map(|t| clock(t))) {
+        Some(at) => format!("Assigned GitHub issues as read at {at}."),
+        None => "GitHub issues not read yet: open To-dos to read them.".to_string(),
+    }
+}
+
 pub fn list(args: &Value) -> Result<Value> {
     let (from, to, today, days) = window(args);
     let repos = source::repos();
-    let ((plan_rows, todo_rows), (release, release_state)) = rayon::join(|| due_rows(&repos, from, to), || release_rows(&repos, from, to));
+    let ((plan_rows, todo_rows, plan_skipped), (release, release_state)) = rayon::join(|| due_rows(&repos, from, to), || release_rows(&repos, from, to));
     let (jobs, job_state) = job_rows(to);
     let (miles, mile_state) = milestones(&repos, from, to, false, false);
     let sources = vec![
-        json!({ "kind": "plan", "label": "Plan due dates", "available": true, "count": plan_rows.len(), "reads": "plan files", "note": "Dates written as due in plan items" }),
-        json!({ "kind": "todo", "label": "To-do due dates", "available": true, "count": todo_rows.len(), "reads": "task files and assigned issues", "note": "Dates written as due in to-dos" }),
+        json!({ "kind": "plan", "label": "Plan due dates", "available": true, "count": plan_rows.len(), "reads": "plan files", "note": plan_note(plan_skipped) }),
+        json!({ "kind": "todo", "label": "To-do due dates", "available": true, "count": todo_rows.len(), "reads": "task files and the kept GitHub answer", "note": format!("Dates written as due in task files. {}", issues_note()) }),
         job_state,
         mile_state,
         release_state,
@@ -358,6 +396,12 @@ pub fn open(args: &Value) -> Result<Value> {
         }
         return source::open_page(args, url, "the milestone on GitHub");
     }
+    if let Some(rest) = id.strip_prefix("job:") {
+        // "job:<label>:<day>": the day is for the row; the file is found by its label, in the person's own LaunchAgents folder only.
+        let (label, _day) = rest.rsplit_once(':').ok_or_else(|| anyhow!("that is not a scheduled job MacBolt listed"))?;
+        let file = job_file_in(&launch_agents_dir(), label).ok_or_else(|| anyhow!("no job file in {} has the label {label}", util::tilde(&launch_agents_dir())))?;
+        return util::open_in_editor(args, &file, None);
+    }
     if let Some(rest) = id.strip_prefix("release:") {
         let (path, line) = rest.rsplit_once(':').ok_or_else(|| anyhow!("that is not a release MacBolt listed"))?;
         let file = Path::new(path);
@@ -375,6 +419,13 @@ pub fn open(args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_source_says_how_many_files_were_left_out() {
+        assert_eq!(plan_note(0), "Dates written as due in plan items");
+        assert!(plan_note(1).contains("1 plan file was not read"));
+        assert!(plan_note(314).contains("314 plan files were not read"));
+    }
 
     #[test]
     fn reads_a_launchd_calendar_schedule() {
@@ -418,6 +469,19 @@ mod tests {
     }
 
     #[test]
+    fn a_job_row_leads_to_its_job_record_and_its_file_is_found_by_label() {
+        assert_eq!(job_link("dev.example.drift-report"), "/jobs/user%3Adev.example.drift-report");
+        let dir = tempfile::tempdir().unwrap();
+        let xml = |label: &str| format!(r#"<plist version="1.0"><dict><key>Label</key><string>{label}</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>6</integer></dict></dict></plist>"#);
+        std::fs::write(dir.path().join("a.plist"), xml("dev.example.one")).unwrap();
+        std::fs::write(dir.path().join("dev.example.two.plist"), r#"<plist version="1.0"><dict><key>Label</key><string>other</string></dict></plist>"#).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "dev.example.one").unwrap();
+        assert_eq!(job_file_in(dir.path(), "dev.example.one"), Some(dir.path().join("a.plist")));
+        assert_eq!(job_file_in(dir.path(), "dev.example.two"), Some(dir.path().join("dev.example.two.plist")));
+        assert!(job_file_in(dir.path(), "dev.example.three").is_none());
+    }
+
+    #[test]
     fn ids_are_encoded_like_the_page_encodes_them() {
         assert_eq!(enc("/Users/k/my app/PLAN.md:3:0a1b2c3d"), "%2FUsers%2Fk%2Fmy%20app%2FPLAN.md%3A3%3A0a1b2c3d");
     }
@@ -426,7 +490,8 @@ mod tests {
     fn opening_refuses_ids_it_did_not_make() {
         assert!(open(&json!({ "id": "milestone:https://evil.example/x" })).is_err());
         assert!(open(&json!({ "id": "milestone:https://github.com/a/b/milestone/1 --args" })).is_err());
-        assert!(open(&json!({ "id": "job:x:2026-12-25" })).is_err());
+        // A job id without its day is refused before any folder is read; a label that names no file is covered on a tempdir above.
+        assert!(open(&json!({ "id": "job:nocolon" })).is_err());
         let ok = open(&json!({ "id": "milestone:https://github.com/a/b/milestone/1" })).unwrap();
         assert_eq!(ok["preview"]["command"], "open https://github.com/a/b/milestone/1");
     }

@@ -43,6 +43,34 @@ pub(crate) fn off_state() -> Option<Value> {
     None
 }
 
+/// `vercel whoami --json`, as the CLI printed it (user name, team, plan). `Ok(Some)` when signed in,
+/// `Ok(None)` when signed out, `Err` when the CLI did not answer in time. A signed-in answer is kept for
+/// five minutes in `cache/vercel-whoami.json` so the screens that ask (`vercel.projects`, `dns.providers`)
+/// do not each run the CLI; a signed-out one is never kept, so a sign-in shows at once.
+pub(crate) fn whoami(refresh: bool) -> Result<Option<Value>> {
+    if !refresh {
+        if let Some(cached) = cache_read("vercel-whoami", CACHE_SECS) {
+            return Ok(Some(cached));
+        }
+    }
+    let out = util::run("vercel", &["whoami", "--json", "--non-interactive"], None, 10)?;
+    let Some(kept) = whoami_kept(&out.stdout) else { return Ok(None) };
+    cache_write("vercel-whoami", &kept);
+    Ok(Some(kept))
+}
+
+/// What `vercel whoami --json` printed, cut down to the names the page shows: `None` when it is not a
+/// signed-in answer (an error line, an empty answer), so nothing is kept for a signed-out CLI. The raw
+/// answer carries an email and token claims; they are dropped here.
+fn whoami_kept(stdout: &str) -> Option<Value> {
+    let v = serde_json::from_str::<Value>(stdout.trim()).ok().filter(|v| v.get("username").is_some())?;
+    Some(json!({
+        "username": str_of(&v, "username"),
+        "team": v.get("team").map(|t| json!({ "slug": str_of(t, "slug"), "name": str_of(t, "name") })),
+        "plan": str_of(&v, "plan"),
+    }))
+}
+
 /// One GET through `vercel api`. The CLI adds the sign-in itself, so no token is ever handled here.
 pub(crate) fn api(path: &str) -> std::result::Result<Value, Off> {
     if let Some(state) = off_state() {
@@ -113,16 +141,28 @@ pub(crate) fn env_names(project: &Value) -> Vec<Value> {
     rows
 }
 
-/// Puts the project's own domains on its row. The row only knows the names of the newest production deploy,
-/// and a deploy that failed or was cancelled never got them, though the site is still served there.
+/// Puts the project's own domains on its row. The row only knows the names of the newest production deploy:
+/// a domain added after that deploy is missing from them, and a deploy that failed or was cancelled never got
+/// them, though the site is still served there. The project's domain list is the record, so it decides
+/// `domains`, `domainCount` and the `aliases` the DNS screen matches domains against.
 fn with_domains(row: &mut Value, domains: &[Value]) {
     let live = |d: &&Value| d["redirect"].is_null() && d["branch"].is_null();
     let custom: Vec<&str> = domains.iter().filter_map(|d| d["name"].as_str()).filter(|n| !n.ends_with(".vercel.app")).collect();
     let site = domains.iter().filter(live).filter_map(|d| d["name"].as_str()).find(|n| !n.ends_with(".vercel.app"));
     let site = site.or_else(|| domains.iter().filter(live).find_map(|d| d["name"].as_str())).map(|s| s.to_string());
+    let mut aliases = strings(row.get("aliases"));
+    for name in domains.iter().filter_map(|d| d["name"].as_str()) {
+        if !aliases.iter().any(|a| a == name) {
+            aliases.push(name.to_string());
+        }
+    }
+    // A live deploy's own custom name stays the site; otherwise the project's first served domain is.
+    let has_custom_site = row["site"].as_str().map(|s| !s.ends_with(".vercel.app")).unwrap_or(false);
+    let replace_site = not_live(row) || !has_custom_site;
     row["domainCount"] = json!(custom.len());
     row["domains"] = json!(custom);
-    if let Some(site) = site {
+    row["aliases"] = json!(aliases);
+    if let Some(site) = site.filter(|_| replace_site) {
         row["site"] = json!(site);
     }
 }
@@ -210,7 +250,7 @@ fn projects(args: &Value) -> Result<Value> {
         }
     }
     let links = links::scan();
-    let (who, listed) = rayon::join(|| util::run("vercel", &["whoami", "--json", "--non-interactive"], None, 10), || api("/v9/projects?limit=100"));
+    let (who, listed) = rayon::join(|| whoami(refresh), || api("/v9/projects?limit=100"));
     let raw = match listed {
         Ok(v) => v,
         Err(Off::State(mut state)) => {
@@ -221,9 +261,10 @@ fn projects(args: &Value) -> Result<Value> {
         }
         Err(Off::Broke(e)) => return Err(e),
     };
-    let whoami: Option<Value> = who.ok().and_then(|o| serde_json::from_str(o.stdout.trim()).ok());
+    let whoami: Option<Value> = who.ok().flatten();
     let mut rows: Vec<Value> = raw.get("projects").and_then(|p| p.as_array()).map(|list| list.iter().filter_map(|p| project_row(p, &links)).collect()).unwrap_or_default();
-    rows.par_iter_mut().filter(|r| not_live(r)).for_each(|row| {
+    // Every project's own domain list: the newest deploy's names miss a domain added since, and a failed one has none.
+    rows.par_iter_mut().for_each(|row| {
         let id = row["id"].as_str().unwrap_or_default().to_string();
         if let Ok(v) = api(&format!("/v9/projects/{id}/domains")) {
             with_domains(row, &domain_rows(&v));
@@ -324,6 +365,18 @@ fn domain_rows(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Puts the parent's ids on every sub-row, so a row pulled out of the answer on its own (a view panel, a
+/// dataset) still knows which project it belongs to.
+fn tag(rows: &mut [Value], extra: &[(&str, Value)]) {
+    for row in rows.iter_mut() {
+        if let Some(obj) = row.as_object_mut() {
+            for (key, value) in extra {
+                obj.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+}
+
 fn checked_id(args: &Value) -> Result<String> {
     let id: String = arg(args, "id")?;
     if !PROJECT_ID.is_match(&id) {
@@ -340,10 +393,19 @@ fn or_state(r: std::result::Result<Value, Off>) -> Result<std::result::Result<Va
     }
 }
 
+/// What `deployment_pages` read: the rows, whether Vercel has older ones it did not read (`more`), and whether
+/// a later page failed (`broken`), so the list is cut short where it should not be.
+struct Pages {
+    rows: Vec<Value>,
+    more: bool,
+    broken: bool,
+}
+
 /// Up to `pages` pages of a project's deployments, newest first. Each page is one call.
-fn deployment_pages(id: &str, pages: usize) -> std::result::Result<Vec<Value>, Off> {
+fn deployment_pages(id: &str, pages: usize) -> std::result::Result<Pages, Off> {
     let mut rows: Vec<Value> = Vec::new();
     let mut until: Option<i64> = None;
+    let mut broken = false;
     for page in 0..pages {
         let path = match until {
             Some(u) => format!("/v6/deployments?projectId={id}&limit=100&until={u}"),
@@ -352,7 +414,10 @@ fn deployment_pages(id: &str, pages: usize) -> std::result::Result<Vec<Value>, O
         let v = match api(&path) {
             Ok(v) => v,
             Err(e) if page == 0 => return Err(e),
-            Err(_) => break,
+            Err(_) => {
+                broken = true;
+                break;
+            }
         };
         rows.extend(v.get("deployments").and_then(|d| d.as_array()).map(|l| l.iter().filter_map(deployment_row).collect::<Vec<_>>()).unwrap_or_default());
         until = v.get("pagination").and_then(|p| p.get("next")).and_then(|n| n.as_i64());
@@ -360,7 +425,16 @@ fn deployment_pages(id: &str, pages: usize) -> std::result::Result<Vec<Value>, O
             break;
         }
     }
-    Ok(rows)
+    Ok(Pages { rows, more: until.is_some() && !broken, broken })
+}
+
+/// The deployment serving production: the newest production deploy when it went live, else the newest ready
+/// production deployment, which still holds the production domains after a failed or cancelled deploy.
+fn live_deployment(row: &Value, deployments: &[Value]) -> Option<String> {
+    if row["state"].as_str() == Some("READY") {
+        return row["deploymentId"].as_str().map(|s| s.to_string());
+    }
+    deployments.iter().find(|d| d["target"].as_str() == Some("production") && d["state"].as_str() == Some("READY")).and_then(|d| d["id"].as_str()).map(|s| s.to_string())
 }
 
 fn get(args: &Value) -> Result<Value> {
@@ -385,33 +459,48 @@ fn get(args: &Value) -> Result<Value> {
         }
     };
     let mut row = project_row(&project, &links).ok_or_else(|| anyhow!("Vercel has no project {id}"))?;
-    let deployments: Vec<Value> = match deployments {
-        Ok(rows) => rows,
+    let (mut deployments, more, broken): (Vec<Value>, bool, bool) = match deployments {
+        Ok(p) => (p.rows, p.more, p.broken),
         Err(Off::Broke(e)) => return Err(e),
-        Err(Off::State(_)) => vec![],
+        Err(Off::State(_)) => (vec![], false, false),
     };
-    let domains = match or_state(domains)? {
+    let mut domains = match or_state(domains)? {
         Ok(v) => domain_rows(&v),
         Err(_) => vec![],
     };
-    if not_live(&row) {
+    if !domains.is_empty() {
         with_domains(&mut row, &domains);
     }
+    row["liveDeploymentId"] = json!(live_deployment(&row, &deployments));
     let team = cache_read("vercel", 60 * 60 * 24).and_then(|c| str_of(&c, "team"));
     let dashboard = team.as_ref().map(|t| format!("https://vercel.com/{t}/{}", row["name"].as_str().unwrap_or("")));
+    // Cut short, by the page limit or by a page that failed: days before the oldest row read are unknown.
+    let capped = more || broken;
+    let mut days = by_day(&deployments, chrono::Local::now().date_naive(), 30, &chrono::Local, capped);
+    let mut env = env_names(&project);
+    // Every sub-row names its project: the Vercel id, and the local folder when one is linked.
+    let owner = [("projectId", json!(id)), ("project", row["project"].clone()), ("projectName", row["projectName"].clone())];
+    tag(&mut deployments, &owner);
+    tag(&mut days, &owner[..1]);
+    tag(&mut domains, &owner[..1]);
+    tag(&mut env, &owner[..1]);
     let data = json!({
         "available": true,
         "project": row,
         "deployments": deployments,
-        "deploymentsCapped": deployments.len() >= 300,
-        "byDay": by_day(&deployments, chrono::Local::now().date_naive(), 30, &chrono::Local, deployments.len() >= 300),
+        "deploymentsCapped": capped,
+        "deploymentsBroken": broken,
+        "byDay": days,
         "domains": domains,
-        "env": env_names(&project),
+        "env": env,
         "dashboard": dashboard,
         "readAt": now_iso(),
         "readWith": format!("vercel api '/v6/deployments?projectId={id}&limit=100'"),
     });
-    cache_write(&cache_name, &data);
+    // A list cut short by a failed page is shown once, never kept as if it were whole.
+    if !broken {
+        cache_write(&cache_name, &data);
+    }
     Ok(data)
 }
 
@@ -446,8 +535,9 @@ fn change(args: &Value, kind: Kind) -> Result<Value> {
     if !DEPLOYMENT_ID.is_match(&deployment_id) {
         return Err(anyhow!("That is not a Vercel deployment id"));
     }
-    // Confirm the deployment belongs to this project by reading the project's own list.
-    let (project, deployments) = rayon::join(|| api(&format!("/v9/projects/{id}")), || api(&format!("/v6/deployments?projectId={id}&limit=100")));
+    // Confirm the deployment belongs to this project by reading the deployment itself, so any of the up to 300
+    // the detail screen lists can be acted on, not only the newest 100.
+    let (project, found) = rayon::join(|| api(&format!("/v9/projects/{id}")), || api(&format!("/v13/deployments/{deployment_id}")));
     let unwrap = |r: std::result::Result<Value, Off>| -> Result<Value> {
         match r {
             Ok(v) => Ok(v),
@@ -456,12 +546,7 @@ fn change(args: &Value, kind: Kind) -> Result<Value> {
         }
     };
     let project = unwrap(project)?;
-    let deployments = unwrap(deployments)?;
-    let deployment = deployments
-        .get("deployments")
-        .and_then(|d| d.as_array())
-        .and_then(|l| l.iter().filter_map(deployment_row).find(|d| d["id"].as_str() == Some(deployment_id.as_str())))
-        .ok_or_else(|| anyhow!("That deployment is not one of this project's last 100 deployments"))?;
+    let deployment = owned_deployment(&unwrap(found)?, &id, &deployment_id)?;
     let name = str_of(&project, "name").unwrap_or_else(|| id.clone());
     let (cli, effect) = change_plan(kind, &name, str_of(&project, "accountId").as_deref(), &deployment)?;
     let refs: Vec<&str> = cli.iter().map(|s| s.as_str()).collect();
@@ -479,6 +564,15 @@ fn change(args: &Value, kind: Kind) -> Result<Value> {
         (Kind::Promote, false) => format!("The promotion for {name} did not finish"),
     };
     Ok(util::done(&message, Some(&out)))
+}
+
+/// The deployment Vercel returned for `/v13/deployments/{id}`, as a row, when it is that id and belongs to `project_id`.
+fn owned_deployment(found: &Value, project_id: &str, deployment_id: &str) -> Result<Value> {
+    let row = deployment_row(found).filter(|d| d["id"].as_str() == Some(deployment_id));
+    match row {
+        Some(d) if str_of(found, "projectId").as_deref() == Some(project_id) => Ok(d),
+        _ => Err(anyhow!("That deployment does not belong to this project")),
+    }
 }
 
 /// Opens a project's live site, or one deployment's page on vercel.com, in the browser.
@@ -609,6 +703,52 @@ mod tests {
     }
 
     #[test]
+    fn a_domain_added_after_the_last_deploy_still_counts() {
+        // casework: its newest production deploy only knows the vercel.app names; the project lists its own domains.
+        let mut p = sample_project();
+        p["targets"]["production"]["alias"] = json!(["casework-rho.vercel.app", "casework-acme.vercel.app"]);
+        let mut row = project_row(&p, &Links::default()).unwrap();
+        assert_eq!(row["domainCount"], 0);
+        with_domains(&mut row, &domain_rows(&json!({ "domains": [{ "name": "www.casework.legal", "redirect": "casework.legal" }, { "name": "casework.legal" }, { "name": "casework-rho.vercel.app" }] })));
+        assert_eq!(row["domains"], json!(["www.casework.legal", "casework.legal"]));
+        assert_eq!(row["domainCount"], 2);
+        assert!(row["aliases"].as_array().unwrap().iter().any(|a| a == "casework.legal"), "the DNS screen matches domains against these");
+        assert_eq!(row["site"], "casework.legal");
+        // A live deploy's own custom name stays the site.
+        let mut live = project_row(&sample_project(), &Links::default()).unwrap();
+        with_domains(&mut live, &domain_rows(&json!({ "domains": [{ "name": "other.example.com" }, { "name": "shop.example.com" }] })));
+        assert_eq!(live["site"], "shop.example.com");
+        assert_eq!(live["domainCount"], 2);
+    }
+
+    #[test]
+    fn after_a_failed_deploy_the_last_ready_one_is_live() {
+        let mut p = sample_project();
+        p["targets"]["production"]["readyState"] = json!("ERROR");
+        let row = project_row(&p, &Links::default()).unwrap();
+        let deployments = vec![
+            json!({ "id": "dpl_prod1", "state": "ERROR", "target": "production" }),
+            json!({ "id": "dpl_prev", "state": "READY", "target": "preview" }),
+            json!({ "id": "dpl_old", "state": "READY", "target": "production" }),
+            json!({ "id": "dpl_older", "state": "READY", "target": "production" }),
+        ];
+        assert_eq!(live_deployment(&row, &deployments).as_deref(), Some("dpl_old"));
+        let ready = project_row(&sample_project(), &Links::default()).unwrap();
+        assert_eq!(live_deployment(&ready, &deployments).as_deref(), Some("dpl_prod1"));
+        assert_eq!(live_deployment(&row, &deployments[..2]), None, "no ready production deployment was read");
+    }
+
+    #[test]
+    fn a_deployment_is_checked_against_its_own_project() {
+        let found = json!({ "id": "dpl_6BZ8", "projectId": "prj_abc123", "url": "shop-7ux458y7a.vercel.app", "readyState": "READY", "target": null, "createdAt": 1797350818179i64 });
+        let d = owned_deployment(&found, "prj_abc123", "dpl_6BZ8").unwrap();
+        assert_eq!((d["url"].as_str(), d["target"].as_str()), (Some("shop-7ux458y7a.vercel.app"), Some("preview")));
+        assert!(owned_deployment(&found, "prj_other", "dpl_6BZ8").is_err(), "another project's deployment is refused");
+        assert!(owned_deployment(&found, "prj_abc123", "dpl_else").is_err());
+        assert!(owned_deployment(&json!({ "error": { "code": "not_found" } }), "prj_abc123", "dpl_6BZ8").is_err());
+    }
+
+    #[test]
     fn deployments_are_counted_by_day() {
         let raw = json!({ "uid": "dpl_1", "url": "shop-1.vercel.app", "readyState": "READY", "target": "production", "created": 1700000000000i64, "buildingAt": 1700000001000i64, "ready": 1700000039000i64,
             "creator": { "username": "ada", "email": "ada@example.com" }, "meta": { "githubCommitSha": "0123456789abcdef", "githubCommitRef": "main" }, "inspectorUrl": "https://vercel.com/acme/shop/abc" });
@@ -627,6 +767,39 @@ mod tests {
         assert_eq!(by_day(&rows, today, 3, &east, false)[2]["ready"], 1, "22:13 UTC is already the next day in Tokyo");
         let running = json!({ "uid": "dpl_3", "readyState": "BUILDING", "buildingAt": 1700000001000i64, "ready": 1700000001000i64 });
         assert!(deployment_row(&running).unwrap()["buildSeconds"].is_null());
+    }
+
+    #[test]
+    fn sub_rows_carry_their_project() {
+        let mut rows = vec![json!({ "id": "dpl_1" }), json!({ "id": "dpl_2" })];
+        tag(&mut rows, &[("projectId", json!("prj_1")), ("project", Value::Null)]);
+        assert_eq!(rows[1]["projectId"], "prj_1");
+        assert!(rows[0]["project"].is_null());
+    }
+
+    #[test]
+    fn whoami_keeps_only_the_names_shown_and_nothing_when_signed_out() {
+        // Signed out: the CLI prints an error line, not JSON. Nothing is kept, so a sign-in shows at once.
+        assert!(whoami_kept("Error: No existing credentials found. Please run `vercel login`").is_none());
+        assert!(whoami_kept("").is_none());
+        assert!(whoami_kept(r#"{"error":"not signed in"}"#).is_none(), "JSON without a username is not a signed-in answer");
+        // Signed in: the email and token claims the CLI prints are dropped; the names the page shows stay.
+        let raw = r#"{"username":"ada","email":"ada@example.com","id":"usr_1","team":{"slug":"acme","name":"Acme","id":"team_1"},"plan":"pro","token":{"scope":"x"}}"#;
+        let v = whoami_kept(raw).unwrap();
+        assert_eq!(v, json!({ "username": "ada", "team": { "slug": "acme", "name": "Acme" }, "plan": "pro" }));
+        assert!(v.get("email").is_none() && v.get("token").is_none() && v["team"].get("id").is_none());
+    }
+
+    #[test]
+    fn whoami_reads_a_kept_answer_without_running_the_cli() {
+        let _g = crate::util::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BOLT_DATA_DIR", dir.path());
+        assert!(cache_read("vercel-whoami", CACHE_SECS).is_none());
+        cache_write("vercel-whoami", &json!({ "username": "ada", "team": { "slug": "acme", "name": "Acme" }, "plan": "pro" }));
+        let v = whoami(false).unwrap().unwrap();
+        assert_eq!((v["username"].as_str(), v["team"]["slug"].as_str()), (Some("ada"), Some("acme")));
+        std::env::remove_var("BOLT_DATA_DIR");
     }
 
     #[test]

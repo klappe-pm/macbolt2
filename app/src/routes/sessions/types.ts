@@ -2,6 +2,9 @@
 
 export type SessionStatus = "running" | "waiting" | "ended";
 
+/** Why a waiting session waits: it asked something, a tool call needs approval, or it is simply your turn. */
+export type WaitingFor = "question" | "permission" | "turn-ended";
+
 export interface SessionRow {
   id: string;
   runtime: string;
@@ -28,6 +31,8 @@ export interface SessionRow {
   pullRequests: number;
   permissionMode: string;
   status: SessionStatus;
+  /** Set only while `status` is "waiting". */
+  waitingFor: WaitingFor | null;
   liveState: string | null;
   pid: number | null;
   openedIn: string | null;
@@ -35,6 +40,8 @@ export interface SessionRow {
   canResume: boolean;
   resumeNote: string;
   file: string;
+  /** The id of the setup MacBolt started it from, when a launch was recorded for it. */
+  setup?: string | null;
 }
 
 export interface Unavailable {
@@ -46,10 +53,11 @@ export interface Unavailable {
 export interface SessionList extends Unavailable {
   sessions: SessionRow[];
   days?: number;
-  counts?: { running: number; waiting: number; older: number; helperThreads: number; imported?: number; all: number };
+  counts?: { running: number; waiting: number; needsAnswer?: number; older: number; helperThreads: number; imported?: number; startedBefore?: number; all: number };
   byDay: { day: string; claude: number; codex: number }[];
-  sources?: { runtime: string; folder: string; transcripts: number; installed: boolean }[];
-  index?: { file: string; readNow: number; tooLarge: number };
+  /** `exists`: the folder is on this Mac (older cores leave it out). */
+  sources?: { runtime: string; folder: string; exists?: boolean; transcripts: number; installed: boolean }[];
+  index?: { file: string; exists?: boolean; readNow: number; tooLarge: number };
 }
 
 export interface SessionDetailRow extends SessionRow {
@@ -67,9 +75,12 @@ export interface SessionPrompt {
   n: number;
   time: string;
   text: string;
+  /** Capped at 4,000 characters and with keys hidden: for reading. "Use again" sends `n` and the core reads the prompt itself. */
   full: string;
   words: number;
   historyId: string | null;
+  /** False when the prompt is too long to start a session with. */
+  reusable?: boolean;
 }
 
 export interface ToolCount {
@@ -122,6 +133,16 @@ export interface TimelineEntry {
   role: "You" | "Agent" | "Tool";
   time: string;
   text: string;
+  /** The line of the transcript it was read from, counted from 1. */
+  line?: number;
+}
+
+export interface TimelinePage {
+  offset: number;
+  limit: number;
+  total: number;
+  all: number;
+  entries: TimelineEntry[];
 }
 
 export interface SessionDetail {
@@ -135,7 +156,37 @@ export interface SessionDetail {
   flow: FlowData;
   activity: { unit: "hour" | "day"; rows: ActivityRow[] };
   pullRequests: { url: string; number: number; repository: string; time: string }[];
-  timeline: { offset: number; limit: number; total: number; all: number; entries: TimelineEntry[] };
+  timeline: TimelinePage;
+}
+
+/** `sessions.agent`: one agent a Claude Code session started, read from the agent's own log. */
+export interface AgentDetail {
+  found: boolean;
+  reason?: string;
+  agent?: Subagent;
+  /** The session that holds the agent; `file` is its transcript. */
+  session?: { id: string; title: string; runtime: string; cwd: string; project: string | null; projectName: string; projectKnown: boolean; file?: string };
+  summary?: {
+    turns: number;
+    replies: number;
+    models: string[];
+    tokensIn: number;
+    tokensCached: number;
+    tokensOut: number;
+    toolCalls: number;
+    filesTouched: number;
+    durationSecs: number;
+    started: string | null;
+    lastActive: string | null;
+    endedTurn: boolean;
+    lastReply: string;
+    lastReplyTime: string;
+    firstPrompt: string;
+  };
+  tools?: ToolCount[];
+  files?: FileTouched[];
+  activity?: { unit: "hour" | "day"; rows: ActivityRow[] };
+  timeline?: TimelinePage;
 }
 
 export interface PromptRow {
@@ -169,6 +220,8 @@ export interface PromptDetail {
   prompt: PromptRow & { fullText: string; source: string };
   session: SessionRow | null;
   sameSession: PromptRow[];
+  /** Prompts of the session left out: at most 100 either side of this one are sent. */
+  sameSessionLeftOut?: number;
 }
 
 /** What is stored for a setup. Only these keys are sent back when saving. */
@@ -218,6 +271,8 @@ export interface SetupPreview {
   run: string;
   cwd?: string | null;
   terminal?: string;
+  /** Where the terminal was chosen: MacBolt's settings file with its line, or the built-in rule in words. */
+  terminalFrom?: string;
   flags: { flag: string; value: string; meaning: string; set: boolean }[];
   loads: { what: string; path: string; scope: string; exists: boolean; bytes: number | null; changed: string | null }[];
   problems: string[];
@@ -228,8 +283,12 @@ export interface SetupPreview {
 export interface SetupGet {
   found: boolean;
   reason?: string;
+  /** The setups file is there but could not be read or parsed; `reason` says why. */
+  storeError?: boolean;
   setup?: SetupRow;
   preview?: SetupPreview;
   file: string;
+  /** The line of each of the setup's keys in the setups file, counted from 1. */
+  lines?: Record<string, number>;
   options: SetupOptions;
 }

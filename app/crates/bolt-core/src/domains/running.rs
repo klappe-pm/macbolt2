@@ -10,12 +10,20 @@ mod containers;
 mod jobs;
 mod procs;
 
+/// The coding agents running now (the `agents` rows of `running.list`), for the agents domain to join with
+/// its hook events. Empty when the process list could not be read.
+pub fn agent_processes() -> Vec<Value> {
+    procs::agent_rows().into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect()
+}
+
 pub fn dispatch(cmd: &str, args: &Value) -> Option<anyhow::Result<Value>> {
     match cmd {
         "running.list" => Some(procs::list(args)),
         "running.get" => Some(procs::get(args)),
         "running.stop" => Some(procs::stop(args)),
         "running.open" => Some(procs::open(args)),
+        "running.openFolder" => Some(procs::open_folder(args)),
+        "running.openLog" => Some(procs::open_log(args)),
 
         "containers.list" => Some(containers::list(args)),
         "containers.get" => Some(containers::get(args)),
@@ -31,6 +39,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<anyhow::Result<Value>> {
         "jobs.start" => Some(jobs::start(args)),
         "jobs.stop" => Some(jobs::stop(args)),
         "jobs.openLog" => Some(jobs::open_log(args)),
+        "jobs.openFile" => Some(jobs::open_file(args)),
         "jobs.reveal" => Some(jobs::reveal(args)),
         _ => None,
     }

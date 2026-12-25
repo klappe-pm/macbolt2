@@ -16,9 +16,34 @@ pub struct Listener {
     pub addresses: Vec<String>,
     /// The folder the program was started in.
     pub directory: Option<String>,
-    /// True when other machines on the network can reach it.
+    /// True when other machines on the network can reach it: it listens on an address that is not
+    /// loopback (every interface, or one LAN, VPN or Tailscale address).
     pub exposed: bool,
     pub url: String,
+}
+
+fn is_loopback(a: &str) -> bool {
+    let a = a.trim_start_matches('[').trim_end_matches(']');
+    a == "localhost" || a == "::1" || a.starts_with("127.") || a.starts_with("::ffff:127.")
+}
+
+fn is_wildcard(a: &str) -> bool {
+    matches!(a, "*" | "0.0.0.0" | "[::]" | "::")
+}
+
+/// localhost answers when the program listens on loopback or everywhere. A program bound to one
+/// other address answers only there.
+fn url_of(port: u16, addresses: &[String]) -> String {
+    if addresses.iter().any(|a| is_loopback(a) || is_wildcard(a)) {
+        return format!("http://localhost:{port}/");
+    }
+    match addresses.first() {
+        Some(host) => {
+            let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+            format!("http://{host}:{port}/")
+        }
+        None => format!("http://localhost:{port}/"),
+    }
 }
 
 /// Parses `lsof -nP -iTCP -sTCP:LISTEN -F pcn`: "p" starts a process, "c" names it, "n" is `host:port`.
@@ -50,7 +75,8 @@ pub fn parse_listeners(text: &str) -> Vec<Listener> {
         }
     }
     for l in &mut list {
-        l.exposed = l.addresses.iter().any(|a| ["*", "0.0.0.0", "[::]", "::"].contains(&a.as_str()));
+        l.exposed = l.addresses.iter().any(|a| !is_loopback(a));
+        l.url = url_of(l.port, &l.addresses);
     }
     list.sort_by_key(|l| l.port);
     list
@@ -164,6 +190,20 @@ mod tests {
         assert!(!list[0].exposed);
         assert_eq!(list[0].url, "http://localhost:3330/");
         assert!(list[2].exposed);
+    }
+
+    #[test]
+    fn a_server_bound_to_a_network_address_is_exposed_and_opens_there() {
+        let list = parse_listeners("p9\ncnode\nn192.168.1.20:3000\np10\ncnode\nn100.64.0.2:5000\nn127.0.0.1:5000\np11\ncnode\nn[fd7a:115c::1]:4000\np12\ncnode\nn[::1]:6000\nn127.0.0.1:6000\n");
+        let by_port = |p: u16| list.iter().find(|l| l.port == p).unwrap();
+        assert!(by_port(3000).exposed, "a LAN address is reachable from the network");
+        assert_eq!(by_port(3000).url, "http://192.168.1.20:3000/");
+        assert!(by_port(5000).exposed, "a Tailscale address beside loopback is still reachable");
+        assert_eq!(by_port(5000).url, "http://localhost:5000/");
+        assert!(by_port(4000).exposed);
+        assert_eq!(by_port(4000).url, "http://[fd7a:115c::1]:4000/");
+        assert!(!by_port(6000).exposed, "loopback only, in both families");
+        assert_eq!(by_port(6000).url, "http://localhost:6000/");
     }
 
     #[test]

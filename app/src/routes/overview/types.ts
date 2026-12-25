@@ -4,15 +4,29 @@ import type { Notice } from "@/app/shell";
 /** A source that was left out or is older than asked for. */
 export interface SourceNote {
   source: string;
+  /** The core command (or program) behind the source. */
   command: string;
   problem: string;
   stale: boolean;
   ageSeconds?: number;
+  /** The command to type that mends it, when the source said so. */
+  fix?: string;
+  /** The one button that mends it, when MacBolt has a command for that. */
+  action?: ActionDef;
+}
+
+/** A source that answered: the command behind it and how old its answer is. */
+export interface SourceRead {
+  source: string;
+  command: string;
+  ageSeconds: number;
 }
 
 /** What every overview answer carries besides its rows. */
 export interface Answer {
   readAt: string;
+  /** What the answer was read from, one row per core command. */
+  reads?: SourceRead[];
   notes: SourceNote[];
 }
 
@@ -26,15 +40,33 @@ export interface InProject {
   known?: boolean;
 }
 
-export type Need = Notice & Pick<InProject, "worktreeOf" | "known">;
+export type Need = Notice &
+  Pick<InProject, "worktreeOf" | "known"> & {
+    /** On a put-aside notice: when it comes back (ISO 8601), or null when it was dismissed for good. */
+    until?: string | null;
+    dismissedAt?: string;
+    /** The file and line a to-do or plan item was read from ("TODO.md:3"). */
+    source?: string;
+  };
 
 export interface KindCount {
   kind: string;
   count: number;
 }
 
+/** Why no project can be listed, when the projects source said so. */
+export interface ProjectsProblem {
+  reason: string;
+  fix: string;
+}
+
 export interface NotificationsAnswer extends Answer {
+  /** What needs the operator: the bell counts these. */
   items: Need[];
+  /** Worth knowing, not waiting on anyone: a repository behind its remote, a domain renewing by itself. */
+  later?: Need[];
+  /** Put aside, for good or until a time. */
+  dismissed?: Need[];
   kinds: KindCount[];
   total: number;
 }
@@ -65,12 +97,18 @@ export interface PickupRow extends InProject {
   checks: string | null;
   checksText: string | null;
   running: number;
+  servers: number;
+  agents: number;
   space: string | null;
   spaceTo: string | null;
   spaceSaved: boolean;
   worktreeOfName?: string;
   worktrees?: number;
   worktreesOpen?: number;
+  /** The newest session in it: its id, state and screen. */
+  session: string | null;
+  sessionStatus: "running" | "waiting" | "ended" | null;
+  sessionTo: string | null;
 }
 
 export interface StartRow extends InProject {
@@ -92,7 +130,10 @@ export interface RunningRow extends InProject {
   title: string | null;
   waiting: boolean;
   port: number | null;
+  url: string | null;
   exposed: boolean;
+  /** When it started (ISO 8601), when the process says. */
+  started: string | null;
   upSeconds: number;
   to: string;
   open: ActionDef | null;
@@ -112,14 +153,20 @@ export interface Fact {
   field: string;
   value: string | number | null;
   format?: "count" | "money";
+  /** The list behind the number. */
   to: string;
+  /** The command the number was counted from. */
+  source?: string;
 }
 
 export interface TodayAnswer extends Answer {
   day: string;
   weekday: string;
   needs: Need[];
+  later?: Need[];
   pickup: PickupRow[];
+  /** Set when no project folder could be read at all, so an empty list is not mistaken for "nothing was worked on". */
+  projectsProblem?: ProjectsProblem | null;
   start: StartRow[];
   running: RunningRow[];
   byHour: HourRow[];
@@ -144,9 +191,12 @@ export interface DayProject extends InProject {
   deletions: number;
   first: string | null;
   last: string | null;
-  doneBy: string | null;
+  /** Everyone who worked in it that day: you, agents, other authors. */
+  doneBy: string[];
+  /** The first thing done that day, the record behind it, and what kind of record that is. */
   didThen: string | null;
-  leftOpen: string | null;
+  didThenTo: string | null;
+  didThenKind: "Prompt" | "Commit" | "Session" | "Pull request" | null;
   /** The same, one fact each. */
   waiting?: boolean;
   conflicts?: number;
@@ -215,11 +265,30 @@ export interface ActivityEvent extends InProject {
   kind: string;
   what: string;
   by: string | null;
-  detail: string | null;
   to: string;
   day: string;
   /** False when only the day is known. */
   timed: boolean;
+  /** A commit. */
+  short?: string;
+  merge?: boolean;
+  files?: number;
+  additions?: number;
+  deletions?: number;
+  /** A session. */
+  turns?: number;
+  model?: string | null;
+  /** A pull request. */
+  branch?: string | null;
+  base?: string | null;
+  /** A space opened. */
+  steps?: number;
+  failed?: number;
+  /** A command run. */
+  command?: string;
+  /** A job that ran, or failed. */
+  lines?: number;
+  exit?: string | null;
 }
 
 export interface ActivityDay {
@@ -233,9 +302,21 @@ export interface ActivityAnswer extends Answer {
   maxDays: number;
   from: string;
   to: string;
+  /** The filters the rows were narrowed by; the chart never is. */
+  day: string | null;
+  hour: number | null;
+  kind: string | null;
   events: ActivityEvent[];
   total: number;
   truncated: boolean;
   byDay: ActivityDay[];
   kinds: { kind: string; key: string; count: number }[];
+}
+
+/** Every commit of the last days, for panels (`overview.commits`). */
+export interface CommitsAnswer extends Answer {
+  days: number;
+  total: number;
+  commits: DayCommit[];
+  command: string;
 }

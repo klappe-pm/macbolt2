@@ -62,7 +62,10 @@ export interface PlanList {
   projects: PlanProjectRow[];
   counts: { items: number; open: number; done: number; blocked: number; due: number; overdue: number; files: number };
   reads: string;
+  /** The newest files kept per project (all its plans folders together) in this read. */
   folderCap: number;
+  /** True when the read was asked for every folder file (`{allFiles: true}`). */
+  allFiles: boolean;
 }
 
 export interface Context {
@@ -108,12 +111,20 @@ export interface PlanDetail {
 
 export type TodoKind = "task" | "code" | "issue";
 
+/** A to-do of any of the three kinds. Task rows carry everything a plan item does (they come from the same parser). */
 export interface Todo {
   id: string;
   text: string;
   kind: TodoKind;
   done: boolean;
   status: string;
+  /** Task rows only: the status as written, how the line is written, whether it is a box to tick, and its place in the section. */
+  statusText?: string;
+  written?: string;
+  canTick?: boolean;
+  order?: number;
+  label?: string | null;
+  note?: string | null;
   project: string | null;
   projectName: string;
   path: string | null;
@@ -154,7 +165,10 @@ export interface TodoList {
   counts: { all: number; task: number; code: number; issue: number; due: number; overdue: number };
   github: Availability;
   notListed: { project: string; projectName: string; codeComments: number }[];
+  /** Code comments kept per project in this read. */
   codeCap: number;
+  /** True when the read was asked for every code comment (`{allCode: true}`). */
+  allCode: boolean;
   projects: { project: string; projectName: string }[];
   reads: string;
 }

@@ -2,6 +2,7 @@
 //! copy matches. The state rules follow the Workbench's `scan-managed-state.py`.
 
 use super::files::{self, Ctx, Scope};
+use super::hooks;
 use super::matrix::{self, OptionRow, Snapshot};
 use anyhow::{anyhow, Result};
 use rayon::prelude::*;
@@ -145,14 +146,7 @@ fn walk_commands(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// The script a hook command runs, by file name. `None` for an inline command.
-pub fn hook_script(command: &str) -> Option<String> {
-    command
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c| c == '"' || c == '\''))
-        .find(|t| [".sh", ".py", ".js", ".ts", ".mjs"].iter().any(|e| t.ends_with(e)))
-        .and_then(|t| Path::new(t).file_name().map(|n| n.to_string_lossy().to_string()))
-}
+pub use super::hooks::{hook_name, hook_script};
 
 pub fn registered(ctx: &Ctx, kind: &str) -> Registered {
     let mut r = Registered::default();
@@ -269,6 +263,34 @@ struct Build<'a> {
     declared_mcp: BTreeSet<String>,
     declared_plugins: BTreeSet<String>,
     global_instructions: Option<String>,
+    /// Hook names each project checkout registers in its own `.claude/settings*.json`, by scope id.
+    project_hooks: BTreeMap<String, Vec<String>>,
+}
+
+/// `+4 −1 lines` between a loaded file and its source, or `differs` when one cannot be read as text.
+fn text_delta(loaded: &Path, source: &Path, rule: bool) -> String {
+    match (files::read_text(loaded), files::read_text(source).map(|t| if rule { rule_head(&t) } else { t })) {
+        (Some(l), Some(s)) => {
+            let (only_l, only_s) = files::line_delta(&l, &s);
+            format!("+{only_s} −{only_l} lines")
+        }
+        _ => "differs".into(),
+    }
+}
+
+/// Hook names a project checkout registers in its own settings files. Names only.
+pub fn project_hook_names(project: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for rel in hooks::PROJECT_SETTINGS {
+        for e in hooks::settings_entries(&project.join(rel)).unwrap_or_default() {
+            if let Some(n) = e.name {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Build<'_> {
@@ -300,7 +322,40 @@ impl Build<'_> {
         };
         let source = row.source.as_ref().map(|s| self.ctx.rel(s));
         match self.kind {
-            "skills" | "rules" | "hooks" | "agents" | "commands" => {
+            "hooks" => {
+                // A hook is deployed when its script is in the runtime's hooks folder and the runtime's
+                // settings register it. One without the other runs nothing.
+                let Some(source) = source else { return d };
+                let file = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let loaded = base.join("hooks").join(&file);
+                let registered = if scope.is_global() {
+                    self.reg.hooks.iter().any(|c| hook_name(c).as_deref() == Some(file.as_str()))
+                } else {
+                    self.project_hooks.get(&scope.id).map(|v| v.contains(&file)).unwrap_or(false)
+                };
+                let exists = loaded.is_file();
+                d.loaded = Some(loaded.clone());
+                if !on && !exists && !registered {
+                    return d;
+                }
+                let same = exists && registered && same_file(&source, &loaded);
+                let differs = if exists && !same { text_delta(&loaded, &source, false) } else { String::new() };
+                let mut d = self.judge(d, on, exists && registered, same, "The deployed script differs from source.".into(), differs);
+                let settings = if scope.is_global() { "~/.claude/settings.json".to_string() } else { ".claude/settings.json".to_string() };
+                let folder = if scope.is_global() { "~/.claude/hooks".to_string() } else { ".claude/hooks".to_string() };
+                if d.state == MISSING {
+                    d.detail = match (exists, registered) {
+                        (true, false) => format!("The script is in {folder} but {settings} does not register it. Run sync to register it."),
+                        (false, true) => format!("{settings} registers it but the script is not in {folder}. Run sync to copy it."),
+                        _ => format!("Not deployed: the script is not in {folder} and {settings} does not register it. Run sync to deliver it."),
+                    };
+                    d.differs = "not deployed".into();
+                } else if d.state == UNMANAGED {
+                    d.detail = format!("Deployed here ({settings}) but switched off in source.");
+                }
+                d
+            }
+            "skills" | "rules" | "agents" | "commands" => {
                 let dir = loaded_dir(self.kind).unwrap();
                 let Some(source) = source else { return d };
                 if self.kind == "rules" && scope.is_global() && row.tier != "project" {
@@ -336,17 +391,7 @@ impl Build<'_> {
                         } else {
                             same_file(&source, &loaded)
                         };
-                    let differs = if present && !same {
-                        match (files::read_text(&loaded), files::read_text(&source).map(|t| if rule { rule_head(&t) } else { t })) {
-                            (Some(l), Some(s)) => {
-                                let (only_l, only_s) = files::line_delta(&l, &s);
-                                format!("+{only_s} −{only_l} lines")
-                            }
-                            _ => "differs".into(),
-                        }
-                    } else {
-                        String::new()
-                    };
+                    let differs = if present && !same { text_delta(&loaded, &source, rule) } else { String::new() };
                     self.judge(d, on, present, same, if rule { "The delivered rule's binding section differs from source.".into() } else { "The loaded copy differs from source.".into() }, differs)
                 }
             }
@@ -535,9 +580,31 @@ pub fn options(ctx: &Ctx, snap: &Snapshot, scopes: &[Scope], kind: &str) -> Vec<
         declared_mcp: names("mcp_servers"),
         declared_plugins: names("plugins"),
         global_instructions: if kind == "rules" { files::read_text(&ctx.home.join(".claude/CLAUDE.md")) } else { None },
+        project_hooks: if kind == "hooks" {
+            scopes.iter().filter(|s| !s.is_global()).filter_map(|s| s.path.as_ref().map(|p| (s.id.clone(), project_hook_names(p)))).collect()
+        } else {
+            BTreeMap::new()
+        },
     };
+    // Hooks: the registry hooks/hooks.json is the primary list. A matrix row adds the delivery switches; a
+    // hook declared with no row is still listed, with no switch to flip.
     let hooks_json = if kind == "hooks" { crate::util::read_json::<Value>(&ctx.rel("hooks/hooks.json")).unwrap_or(json!({})) } else { json!({}) };
-    let rows: Vec<(&str, &OptionRow)> = snap.sections.iter().filter(|s| section_matches(kind, &s.id)).flat_map(|s| s.rows.iter().map(move |r| (s.id.as_str(), r))).collect();
+    let declared: Vec<hooks::Entry> = if kind == "hooks" { hooks::entries(&hooks_json) } else { vec![] };
+    let readme = if kind == "hooks" { hooks::readme_table(&files::read_text(&ctx.rel("docs/hooks/README.md")).unwrap_or_default()) } else { BTreeMap::new() };
+    let matrix_rows: Vec<(String, OptionRow)> = snap.sections.iter().filter(|s| section_matches(kind, &s.id)).flat_map(|s| s.rows.iter().map(move |r| (s.id.clone(), r.clone()))).collect();
+    let mut rows = matrix_rows;
+    if kind == "hooks" {
+        let in_matrix: BTreeSet<String> = rows.iter().filter_map(|(_, r)| r.source.as_deref().and_then(|s| s.rsplit('/').next()).map(|s| s.to_string())).collect();
+        let mut added = BTreeSet::new();
+        for e in declared.iter() {
+            let Some(name) = &e.name else { continue };
+            if in_matrix.contains(name) || !added.insert(name.clone()) {
+                continue;
+            }
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+            rows.push((format!("hooks-{}", hooks::event_slug(&e.event)), OptionRow { option: format!("hook:{stem}"), source: Some(format!("hooks/{name}")), tier: String::new(), values: vec![] }));
+        }
+    }
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for (_, r) in &rows {
         *seen.entry(r.name().to_string()).or_default() += 1;
@@ -545,9 +612,17 @@ pub fn options(ctx: &Ctx, snap: &Snapshot, scopes: &[Scope], kind: &str) -> Vec<
     let mut out: Vec<Opt> = rows
         .par_iter()
         .map(|(section, row)| {
+            let section = section.as_str();
             let name = row.name().to_string();
             let id = if seen.get(&name).copied().unwrap_or(0) > 1 { format!("{section}~{name}") } else { name.clone() };
-            let deliveries: Vec<Delivery> = build.scopes.iter().filter(|s| s.is_global() || row.values.iter().any(|(c, _)| *c == s.id)).map(|s| build.delivery(section, row, s)).collect();
+            let mut deliveries: Vec<Delivery> = build.scopes.iter().filter(|s| s.is_global() || row.values.iter().any(|(c, _)| *c == s.id)).map(|s| build.delivery(section, row, s)).collect();
+            // A hook declared in hooks.json with no matrix row has nothing to switch.
+            let no_row = kind == "hooks" && row.values.is_empty();
+            if no_row {
+                for d in deliveries.iter_mut() {
+                    d.locked = Some("Declared in hooks/hooks.json but has no row in control-plane.md, so there is no switch here. Add a row to deliver it.".into());
+                }
+            }
             let mut extra = Map::new();
             let mut description = String::new();
             let mut group = row.tier.clone();
@@ -578,11 +653,38 @@ pub fn options(ctx: &Ctx, snap: &Snapshot, scopes: &[Scope], kind: &str) -> Vec<
                     description = source_text.as_deref().map(hook_comment).unwrap_or_default();
                     let file = row.source.as_deref().and_then(|s| s.rsplit('/').next()).unwrap_or("").to_string();
                     let registration = hook_registration(&hooks_json, &file);
-                    extra.insert("event".into(), json!(group));
+                    let registered_here = build.reg.hooks.iter().any(|c| hook_name(c).as_deref() == Some(file.as_str()));
+                    let in_projects: Vec<&String> = build.project_hooks.iter().filter(|(_, names)| names.contains(&file)).map(|(id, _)| id).collect();
+                    let global_script = ctx.home.join(".claude/hooks").join(&file).is_file();
+                    let deployed = registered_here && global_script;
+                    let (tag, label) = hooks::deployment(registration.is_some(), deployed, false);
+                    let documented = readme.get(&file).cloned().unwrap_or_default();
+                    // What it writes: from its page when it has one, else from the script's own header.
+                    let (writes, writes_from): (Vec<String>, Option<String>) = match &documented.doc {
+                        Some(doc) => (files::read_text(&ctx.rel(doc)).map(|t| hooks::writes_in(&t)).unwrap_or_default(), Some(doc.clone())),
+                        None => (source_text.as_deref().map(|t| hooks::writes_in(&hooks::header_comment(t))).unwrap_or_default(), row.source.clone()),
+                    };
+                    extra.insert("event".into(), json!(registration.as_ref().map(|r| hooks::event_words(&r.0)).unwrap_or_else(|| group.clone())));
+                    extra.insert("eventName".into(), json!(registration.as_ref().map(|r| r.0.clone())));
                     extra.insert("matcher".into(), json!(registration.as_ref().map(|r| r.1.clone()).unwrap_or_default()));
                     extra.insert("timeoutSeconds".into(), json!(registration.as_ref().and_then(|r| r.2)));
                     extra.insert("registeredInSource".into(), json!(registration.is_some()));
-                    extra.insert("registeredHere".into(), json!(build.reg.hooks.iter().any(|c| hook_script(c).as_deref() == Some(file.as_str()))));
+                    extra.insert("registeredHere".into(), json!(registered_here));
+                    extra.insert("registeredInProjects".into(), json!(in_projects));
+                    extra.insert("scriptDeployed".into(), json!(global_script));
+                    extra.insert("inMatrix".into(), json!(!row.values.is_empty()));
+                    extra.insert("deployment".into(), json!(tag));
+                    extra.insert("deploymentLabel".into(), json!(label));
+                    extra.insert("blocks".into(), json!(documented.blocks));
+                    extra.insert("blocksNote".into(), json!(documented.blocks_note));
+                    extra.insert("doc".into(), json!(documented.doc));
+                    extra.insert("writes".into(), json!(writes.iter().map(|p| json!({ "path": p, "from": writes_from })).collect::<Vec<_>>()));
+                    extra.insert("writesCount".into(), json!(writes.len()));
+                    extra.insert("writesKnown".into(), json!(documented.doc.is_some() || source_text.is_some()));
+                    // The beads worker profile (decision record 048): the line where the script steps aside, or null when it runs in every session.
+                    let skip = source_text.as_deref().and_then(hooks::worker_skip_line);
+                    extra.insert("workerSkip".into(), json!(source_text.as_ref().map(|_| skip.is_some())));
+                    extra.insert("workerSkipAt".into(), json!(skip.and_then(|n| row.source.as_ref().map(|s| format!("{s}:{n}")))));
                 }
                 "mcp" | "plugins" => {
                     let entry = component(&comps, if kind == "mcp" { "mcp_servers" } else { "plugins" }, &name);
@@ -613,8 +715,8 @@ pub fn options(ctx: &Ctx, snap: &Snapshot, scopes: &[Scope], kind: &str) -> Vec<
                     extra.insert("adapter".into(), json!(ctx.rel(&format!("adapters/{name}.py")).is_file()));
                 }
                 "instructions" => {
-                    group = if *section == "instruction-file" { "Shared".into() } else { "Per project".into() };
-                    description = if *section == "instruction-file" {
+                    group = if section == "instruction-file" { "Shared".into() } else { "Per project".into() };
+                    description = if section == "instruction-file" {
                         "The shared instruction file every runtime reads.".into()
                     } else {
                         format!("Each project's own {} from projects/roots/<project>/.", name)
@@ -645,7 +747,15 @@ fn unmanaged(build: &Build, comps: &Value, known: &[Opt], snap: &Snapshot) -> Ve
             description: detail.clone(),
             source: None,
             managed: false,
-            deliveries: vec![Delivery { scope: scope.id.clone(), on: false, state: UNMANAGED, detail, loaded, locked: Some("Not in source, so there is nothing to switch. Adopt it first.".into()), differs: "not in source".into() }],
+            deliveries: vec![Delivery {
+                scope: scope.id.clone(),
+                on: false,
+                state: UNMANAGED,
+                detail,
+                loaded,
+                locked: Some(if ADOPTABLE.contains(&kind) { "Not in source, so there is nothing to switch. Adopt it first.".into() } else { "Not in source, so there is nothing to switch. Add it to the source by hand first.".into() }),
+                differs: "not in source".into(),
+            }],
             extra,
         });
     };
@@ -722,26 +832,151 @@ fn unmanaged(build: &Build, comps: &Value, known: &[Opt], snap: &Snapshot) -> Ve
     }
     if kind == "hooks" {
         let source_files: BTreeSet<String> = known.iter().filter_map(|o| o.source.as_deref().and_then(|s| s.rsplit('/').next()).map(|s| s.to_string())).collect();
-        let foreign = comps.get("foreign_hooks").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+        let settings = ctx.home.join(".claude/settings.json");
+        let registered = hooks::settings_entries(&settings).unwrap_or_default();
         let mut done = BTreeSet::new();
+        let mut wanted_rows: Vec<Opt> = Vec::new();
         for cmd in &build.reg.hooks {
-            // Only the script name is kept: a command line can carry anything.
-            let Some(script) = hook_script(cmd) else { continue };
+            // Only a short name is kept: a command line can carry anything.
+            let Some(script) = hook_name(cmd) else { continue };
             if source_files.contains(&script) || !done.insert(script.clone()) {
                 continue;
             }
-            let declared = foreign.iter().find(|f| f.get("match").and_then(|m| m.as_str()).map(|m| !m.is_empty() && cmd.contains(m)).unwrap_or(false));
-            if declared.and_then(|f| f.get("wanted")).and_then(|w| w.as_bool()) == Some(true) {
+            let (declared, detail, extra) = foreign_hook(comps, cmd, &script, "~/.claude/settings.json", &registered);
+            if declared {
+                // A wanted foreign hook is declared in components.json: its installer owns it, and it is listed so nothing deployed is hidden.
+                wanted_rows.push(Opt {
+                    id: format!("unmanaged:global:{script}"),
+                    name: script.clone(),
+                    kind: kind.to_string(),
+                    section: String::new(),
+                    option: String::new(),
+                    group: "Foreign hook".into(),
+                    description: detail.clone(),
+                    source: None,
+                    managed: false,
+                    deliveries: vec![Delivery { scope: "global".into(), on: false, state: IN_SYNC, detail, loaded: Some(settings.clone()), locked: Some("Declared as a foreign hook in components.json; its own installer registers it.".into()), differs: String::new() }],
+                    extra,
+                });
                 continue;
             }
-            let detail = match declared {
-                Some(f) => format!("Declared in components.json as unwanted ({}), still registered in ~/.claude/settings.json.", f.get("name").and_then(|n| n.as_str()).unwrap_or("foreign hook")),
-                None => "Registered in ~/.claude/settings.json; not in hooks/hooks.json and not a declared foreign hook.".to_string(),
-            };
-            push(global, script, Some(ctx.home.join(".claude/settings.json")), detail, Map::new());
+            push(global, script, Some(settings.clone()), detail, extra);
         }
+        out.extend(wanted_rows);
     }
     out
+}
+
+/// What components.json says about a hook command that is not in hooks.json: whether it is a wanted foreign
+/// hook, the words for the row, and the fields the hooks table shows for it. Never the command text.
+fn foreign_hook(comps: &Value, cmd: &str, script: &str, settings_file: &str, registered: &[hooks::Entry]) -> (bool, String, Map<String, Value>) {
+    let foreign = comps.get("foreign_hooks").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+    let declared = foreign.iter().find(|f| f.get("match").and_then(|m| m.as_str()).map(|m| !m.is_empty() && cmd.contains(m)).unwrap_or(false));
+    // A foreign hook counts as declared for Claude Code only when its entry wants it there (or names no runtimes).
+    let for_claude = declared.and_then(|f| f.get("runtimes")).and_then(|r| r.as_array()).map(|r| r.iter().any(|x| x.as_str() == Some("claude"))).unwrap_or(true);
+    let wanted = declared.and_then(|f| f.get("wanted")).and_then(|w| w.as_bool()) == Some(true) && for_claude;
+    let mine: Vec<&hooks::Entry> = registered.iter().filter(|e| e.name.as_deref() == Some(script)).collect();
+    let events: Vec<String> = mine.iter().map(|e| e.event.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let matcher = mine.iter().map(|e| e.matcher.clone()).find(|m| !m.is_empty()).unwrap_or_default();
+    let (tag, label) = hooks::deployment(false, true, wanted);
+    let detail = match (declared, wanted) {
+        (Some(f), true) => format!("Declared in components.json as a wanted foreign hook ({}); registered in {settings_file} by its installer.", f.get("name").and_then(|n| n.as_str()).unwrap_or("foreign hook")),
+        (Some(f), false) if !for_claude => format!(
+            "Declared in components.json ({}) for {}, not for Claude Code, yet registered in {settings_file}.",
+            f.get("name").and_then(|n| n.as_str()).unwrap_or("foreign hook"),
+            f.get("runtimes").and_then(|r| r.as_array()).map(|r| r.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+        ),
+        (Some(f), false) => format!("Declared in components.json as unwanted ({}), still registered in {settings_file}.", f.get("name").and_then(|n| n.as_str()).unwrap_or("foreign hook")),
+        (None, _) => format!("Registered in {settings_file}; not in hooks/hooks.json and not a declared foreign hook."),
+    };
+    let mut extra = Map::new();
+    extra.insert("event".into(), json!(events.iter().map(|e| hooks::event_words(e)).collect::<Vec<_>>().join(", ")));
+    extra.insert("eventName".into(), json!(events.first()));
+    extra.insert("events".into(), json!(events));
+    extra.insert("matcher".into(), json!(matcher));
+    extra.insert("timeoutSeconds".into(), json!(mine.iter().find_map(|e| e.timeout)));
+    extra.insert("registeredInSource".into(), json!(false));
+    extra.insert("registeredHere".into(), json!(settings_file.starts_with("~/.claude/")));
+    extra.insert("registeredInProjects".into(), json!([] as [String; 0]));
+    // The command names its own program; whether that file exists is not checked, so this is not known.
+    extra.insert("scriptDeployed".into(), Value::Null);
+    extra.insert("inMatrix".into(), json!(false));
+    extra.insert("deployment".into(), json!(tag));
+    extra.insert("deploymentLabel".into(), json!(label));
+    extra.insert("blocks".into(), Value::Null);
+    extra.insert("blocksNote".into(), json!(""));
+    extra.insert("doc".into(), Value::Null);
+    extra.insert("writes".into(), json!([] as [Value; 0]));
+    extra.insert("writesCount".into(), json!(0));
+    extra.insert("writesKnown".into(), json!(false));
+    if let Some(f) = declared {
+        extra.insert("foreignName".into(), f.get("name").cloned().unwrap_or(Value::Null));
+        extra.insert("owner".into(), f.get("owner").cloned().unwrap_or(Value::Null));
+        extra.insert("wanted".into(), json!(wanted));
+    }
+    (wanted, detail, extra)
+}
+
+/// Adds what the current project's own settings files register: a column for the declared hooks and a
+/// row for each hook only the project registers. Only for a checkout MacBolt knows.
+pub fn overlay_project_hooks(ctx: &Ctx, opts: &mut Vec<Opt>, project: &Path) -> Value {
+    let name = project.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut files = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    for rel in hooks::PROJECT_SETTINGS {
+        let file = project.join(rel);
+        let entries = hooks::settings_entries(&file);
+        files.push(json!({ "file": rel, "path": ctx.show(&file), "found": entries.is_some(), "hooks": entries.as_ref().map(|e| e.len()).unwrap_or(0) }));
+        for e in entries.unwrap_or_default() {
+            if let Some(n) = e.name {
+                if !names.iter().any(|(x, _)| *x == n) {
+                    names.push((n, rel.to_string()));
+                }
+            }
+        }
+    }
+    let comps = components(ctx);
+    let known: BTreeSet<String> = opts.iter().map(|o| o.name.clone()).collect();
+    for o in opts.iter_mut() {
+        let file = o.source.as_deref().and_then(|s| s.rsplit('/').next()).unwrap_or(&o.name).to_string();
+        o.extra.insert("registeredInProject".into(), json!(names.iter().any(|(n, _)| *n == file)));
+    }
+    for (n, rel) in &names {
+        if known.contains(n) {
+            continue;
+        }
+        let file = project.join(rel);
+        let registered = hooks::settings_entries(&file).unwrap_or_default();
+        // The command is read only to match a foreign-hook declaration; it goes no further.
+        let cmd = crate::util::read_json::<Value>(&file).ok().and_then(|s| {
+            let mut cmds = Vec::new();
+            walk_commands(s.get("hooks").unwrap_or(&Value::Null), &mut cmds);
+            cmds.into_iter().find(|c| hook_name(c).as_deref() == Some(n.as_str()))
+        }).unwrap_or_default();
+        let shown = format!("{name}/{rel}");
+        let (wanted, detail, mut extra) = foreign_hook(&comps, &cmd, n, &shown, &registered);
+        extra.insert("registeredHere".into(), json!(false));
+        extra.insert("registeredInProject".into(), json!(true));
+        extra.insert("project".into(), json!(project.to_string_lossy()));
+        extra.insert("projectName".into(), json!(name));
+        extra.insert("settingsFile".into(), json!(ctx.show(&file)));
+        // These rows have no record of their own: the project screen is where they lead.
+        extra.insert("to".into(), json!(format!("/projects/{}", urlencode(&project.to_string_lossy()))));
+        opts.push(Opt {
+            id: format!("unmanaged:project:{n}"),
+            name: n.clone(),
+            kind: "hooks".into(),
+            section: String::new(),
+            option: String::new(),
+            group: if wanted { "Foreign hook".into() } else { "Not in source".into() },
+            description: detail.clone(),
+            source: None,
+            managed: false,
+            deliveries: vec![Delivery { scope: format!("project:{name}"), on: false, state: if wanted { IN_SYNC } else { UNMANAGED }, detail, loaded: Some(file), locked: Some(format!("Registered by {name} in its own settings file; there is nothing to switch in the source.")), differs: if wanted { String::new() } else { "not in source".into() } }],
+            extra,
+        });
+    }
+    json!({ "project": project.to_string_lossy(), "projectName": name, "files": files, "hooks": names.len() })
 }
 
 /// True when components.json says a third party installer owns this skill.
@@ -752,14 +987,27 @@ fn skill_declared(comps: &Value, name: &str) -> bool {
     })
 }
 
+/// Kinds whose loaded-but-not-in-source items Drift can adopt into the source. A hook is not one: its
+/// command line can carry anything, so it is copied in by hand. `drift::resolutions` offers adopt by this list.
+pub const ADOPTABLE: &[&str] = &["skills", "rules", "agents", "commands", "mcp", "plugins"];
+
 fn suggested(opt: &Opt) -> Value {
     let item = format!("/config/item/{}/{}", opt.kind, urlencode(&opt.id));
     let first = |state: &str| opt.deliveries.iter().find(|d| d.state == state).map(|d| format!("/drift/{}", urlencode(&delivery_drift_id(opt, d))));
+    // A row with no record of its own (a hook only a project registers) leads where it says.
+    if let Some(to) = opt.extra.get("to").and_then(|t| t.as_str()) {
+        return json!({ "label": "Open project", "to": to, "tone": "plain" });
+    }
     match opt.state() {
         DRIFTED => json!({ "label": "Compare", "to": first(DRIFTED).unwrap_or(item), "tone": "primary" }),
         MISSING => json!({ "label": "Preview sync", "to": "/config/sync", "tone": "primary" }),
-        UNMANAGED if !opt.managed => json!({ "label": "Adopt", "to": first(UNMANAGED).unwrap_or(item), "tone": "primary" }),
+        UNMANAGED if !opt.managed && ADOPTABLE.contains(&opt.kind.as_str()) => json!({ "label": "Adopt", "to": first(UNMANAGED).unwrap_or(item), "tone": "primary" }),
+        // Drift has no adopt step for this kind, so the row promises only the comparison.
+        UNMANAGED if !opt.managed => json!({ "label": "Details", "to": first(UNMANAGED).unwrap_or(item), "tone": "plain" }),
         UNMANAGED => json!({ "label": "Switch on in source", "to": first(UNMANAGED).unwrap_or(item), "tone": "primary" }),
+        _ if !opt.managed => json!({ "label": "Details", "to": item, "tone": "plain" }),
+        // A protected source opens read only, so the row must not promise an edit.
+        _ if opt.source.as_deref().map(files::protected).unwrap_or(false) => json!({ "label": "Open", "to": item, "tone": "plain" }),
         _ => json!({ "label": "Edit", "to": item, "tone": "plain" }),
     }
 }
@@ -843,10 +1091,21 @@ fn counts(opts: &[Opt]) -> Value {
 }
 
 /// `config.inventory {kind}` for the kinds the matrix holds.
-pub fn matrix_inventory(ctx: &Ctx, kind: &str) -> Result<Value> {
+/// The table for one kind, with the current project's own settings files read as a fourth hook source when
+/// `project` names a checkout MacBolt knows. Other kinds ignore it.
+pub fn matrix_inventory_for(ctx: &Ctx, kind: &str, project: Option<&Path>) -> Result<Value> {
     let snap = ctx.snapshot()?;
     let scopes = files::scopes(ctx, &snap);
-    let opts = options(ctx, &snap, &scopes, kind);
+    let mut opts = options(ctx, &snap, &scopes, kind);
+    let mut project_section = Value::Null;
+    if kind == "hooks" {
+        let in_control_plane = |p: &Path| scopes.iter().any(|s| s.path.as_deref() == Some(p));
+        project_section = match project {
+            Some(p) if in_control_plane(p) || crate::util::is_known_project(p) => overlay_project_hooks(ctx, &mut opts, p),
+            Some(p) => json!({ "project": p.to_string_lossy(), "projectName": p.file_name().map(|n| n.to_string_lossy().to_string()), "files": [], "hooks": 0, "unknown": true }),
+            None => Value::Null,
+        };
+    }
     let dates = files::last_changed(ctx);
     // A project column is worth showing when something is switched on there or needs attention there.
     let overrides: Vec<&str> = scopes
@@ -867,7 +1126,20 @@ pub fn matrix_inventory(ctx: &Ctx, kind: &str) -> Result<Value> {
         "options": opts.iter().map(|o| opt_json(ctx, o, &dates)).collect::<Vec<_>>(),
         "counts": counts(&opts),
         "pending": opts.iter().map(|o| o.deliveries.iter().filter(|d| d.state == DRIFTED || d.state == MISSING).count()).sum::<usize>(),
+        "project": project_section,
+        "deployment": if kind == "hooks" { json!(deployment_counts(&opts)) } else { Value::Null },
     }))
+}
+
+/// How many hooks stand in each deployment state.
+fn deployment_counts(opts: &[Opt]) -> Map<String, Value> {
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    for o in opts {
+        if let Some(tag) = o.extra.get("deployment").and_then(|t| t.as_str()) {
+            *m.entry(tag.to_string()).or_default() += 1;
+        }
+    }
+    m.into_iter().map(|(k, v)| (k, json!(v))).collect()
 }
 
 /// What a permission rule lets an agent do, in plain words.
@@ -916,7 +1188,7 @@ pub fn permissions_inventory(ctx: &Ctx) -> Result<Value> {
             rules.push(json!({
                 "id": format!("{key}:{rule}"), "rule": files::clean(rule), "group": key, "action": action, "does": does, "tool": tool,
                 "scope": "Global", "state": UNMANAGED, "source": "~/.claude/settings.json", "managed": false,
-                "suggested": json!({ "label": "Review", "to": format!("/config/item/permissions/{}", urlencode(&format!("{key}:{rule}"))), "tone": "primary" }),
+                "suggested": json!({ "label": "Review", "to": format!("/config/item/permissions/{}", urlencode(&format!("{key}:{rule}"))), "tone": "plain" }),
             }));
         }
     }
@@ -978,10 +1250,9 @@ pub fn permissions_inventory(ctx: &Ctx) -> Result<Value> {
 }
 
 /// `config.inventory {kind: "models"}`: the catalog in `models/index.json`.
-pub fn models_inventory(ctx: &Ctx) -> Result<Value> {
-    let index: Value = crate::util::read_json(&ctx.rel("models/index.json"))?;
-    let dates = files::last_changed(ctx);
-    let agents: Vec<(String, String)> = std::fs::read_dir(ctx.rel("agents"))
+/// Each agent definition and the model its frontmatter names.
+pub fn agent_models(ctx: &Ctx) -> Vec<(String, String)> {
+    std::fs::read_dir(ctx.rel("agents"))
         .into_iter()
         .flatten()
         .flatten()
@@ -990,14 +1261,25 @@ pub fn models_inventory(ctx: &Ctx) -> Result<Value> {
             let model = files::frontmatter(&text).into_iter().find(|(k, _)| k == "model")?.1;
             Some((e.path().file_stem()?.to_string_lossy().to_string(), model))
         })
-        .collect();
+        .collect()
+}
+
+/// The agents whose frontmatter names this model, by family or exact id.
+pub fn agents_using(agents: &[(String, String)], family: &str, model_id: &str) -> Vec<String> {
+    agents.iter().filter(|(_, model)| !model.is_empty() && (family.ends_with(model.as_str()) || model_id == model)).map(|(a, _)| a.clone()).collect()
+}
+
+pub fn models_inventory(ctx: &Ctx) -> Result<Value> {
+    let index: Value = crate::util::read_json(&ctx.rel("models/index.json"))?;
+    let dates = files::last_changed(ctx);
+    let agents = agent_models(ctx);
     let mut rows = Vec::new();
     for (id, m) in index.get("models").and_then(|m| m.as_object()).into_iter().flatten() {
         let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let provider = s("provider");
         let source = format!("models/{provider}.json");
         let family = s("family");
-        let used_by: Vec<&str> = agents.iter().filter(|(_, model)| !model.is_empty() && (family.ends_with(model.as_str()) || s("model_id") == *model)).map(|(a, _)| a.as_str()).collect();
+        let used_by = agents_using(&agents, &family, &s("model_id"));
         rows.push(json!({
             "id": id,
             "name": s("display_name"),
@@ -1016,6 +1298,8 @@ pub fn models_inventory(ctx: &Ctx) -> Result<Value> {
             "lastVerified": s("last_verified"),
             "description": s("strengths"),
             "usedBy": used_by.join(", "),
+            "usedByAgents": used_by,
+            "aliases": index.get("aliases").and_then(|a| a.as_object()).map(|a| a.iter().filter(|(_, ids)| ids.as_array().map(|x| x.iter().any(|v| v.as_str() == Some(id.as_str()))).unwrap_or(false)).map(|(k, _)| k.clone()).collect::<Vec<_>>()).unwrap_or_default(),
             "source": ctx.show(&ctx.rel(&source)),
             "sourceRel": source,
             "changed": dates.get(&source).map(|d| d.0.clone()),
@@ -1031,15 +1315,17 @@ pub fn models_inventory(ctx: &Ctx) -> Result<Value> {
         "source": ctx.show(&ctx.rel("models/index.json")),
         "options": rows,
         "aliases": index.get("aliases").and_then(|a| a.as_object()).map(|a| a.len()).unwrap_or(0),
+        "aliasList": index.get("aliases").and_then(|a| a.as_object()).map(|a| a.iter().map(|(k, ids)| json!({ "alias": k, "models": ids })).collect::<Vec<_>>()).unwrap_or_default(),
         "pending": 0,
     }))
 }
 
-pub fn inventory(ctx: &Ctx, kind: &str) -> Result<Value> {
+/// The inventory of one kind. The current project, when given, is a fourth source for the hooks table.
+pub fn inventory_for(ctx: &Ctx, kind: &str, project: Option<&Path>) -> Result<Value> {
     match kind {
         "permissions" => permissions_inventory(ctx),
         "models" => models_inventory(ctx),
-        k if KINDS.contains(&k) => matrix_inventory(ctx, k),
+        k if KINDS.contains(&k) => matrix_inventory_for(ctx, k, project),
         other => Err(anyhow!("{other} is not a kind of configuration. Use one of: {}.", KINDS.join(", "))),
     }
 }

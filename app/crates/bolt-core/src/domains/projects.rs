@@ -5,8 +5,9 @@
 //! |---|---|---|
 //! | `projects.list` | read | every project with its git, run and registry summary |
 //! | `projects.get {id}` | read | everything about one project, each field with its source |
+//! | `projects.commits {id, day?, author?}` | read | the commits behind one bar of the chart (a local day, all branches) or one contributor |
 //! | `projects.run {id, script}` | launch | runs one of the project's own scripts in a terminal |
-//! | `projects.open {id, target}` | launch | opens the project in a terminal, Finder, the editor, GitHub or its page |
+//! | `projects.open {id, target}` | launch | opens the project in a terminal, Finder, the editor, GitHub, its page, or one commit's page (`target: commit, sha`) |
 //! | `projects.setField {id, field, value}` | change | edits a Workbench registry field in its source file |
 
 mod git;
@@ -26,6 +27,7 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
     match cmd {
         "projects.list" => Some(list()),
         "projects.get" => Some(get(args)),
+        "projects.commits" => Some(commits(args)),
         "projects.run" => Some(run_script(args)),
         "projects.open" => Some(open(args)),
         "projects.setField" => Some(set_field(args)),
@@ -34,6 +36,17 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
 }
 
 const ACTIVITY_DAYS: i64 = 60;
+/// How many commits `projects.commits` returns at most.
+const COMMITS_CAP: usize = 200;
+/// Every commit of the project for the history reads: all branches, tags, remotes and a detached
+/// HEAD, but not a stash. A stash is two or three internal commits (one with three parents, which
+/// would count as a merge) by "git stash", and they have no page on GitHub.
+const EVERY_REF: [&str; 2] = ["--exclude=refs/stash", "--all"];
+
+/// A path as one URL segment, the way the page's `fmt.enc` does it.
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
 
 // ---------------------------------------------------------------------------------------------
 // Reading
@@ -143,7 +156,23 @@ fn checkouts(cores: &[Core]) -> Vec<registry::Checkout<'_>> {
     cores.iter().map(|c| registry::Checkout { path: &c.path, slug: c.remote.as_ref().map(|r| r.slug.as_str()), worktree: c.worktree }).collect()
 }
 
+/// An empty list would read as "no projects"; the first run on a Mac with no folder set says what to do instead.
+fn no_folder() -> Value {
+    json!({
+        "available": false,
+        "reason": "No project folder is set",
+        "fix": "Add one in Settings",
+        "projects": [],
+        "counts": { "all": 0, "active": 0, "inactive": 0, "archived": 0, "unregistered": 0 },
+        "notOnThisMac": [],
+        "registry": registry_state(&workbench()),
+    })
+}
+
 fn list() -> Result<Value> {
+    if util::repo_roots().is_empty() {
+        return Ok(no_folder());
+    }
     let repos = util::find_repos();
     let (listeners, cores) = rayon::join(live::scan, || repos.par_iter().map(|p| read_core(p)).collect::<Vec<Core>>());
     let by_project = live::by_project(&listeners, &repos);
@@ -176,6 +205,7 @@ fn list() -> Result<Value> {
 
     let count = |state: &str| rows.iter().filter(|r| r["state"] == state).count();
     Ok(json!({
+        "available": true,
         "projects": rows,
         "counts": {
             "all": rows.len(),
@@ -299,25 +329,40 @@ fn supabase_project_id(text: &str) -> Option<String> {
     toml::from_str::<toml::Value>(text).ok()?.get("project_id")?.as_str().map(String::from)
 }
 
+/// The ref of the linked Supabase project, from `supabase/.temp/project-ref`: twenty lowercase letters.
+fn supabase_ref(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("supabase/.temp/project-ref")).ok()?;
+    let r = text.trim();
+    (r.len() == 20 && r.bytes().all(|b| b.is_ascii_lowercase())).then(|| r.to_string())
+}
+
 /// The services a project is connected to, from the files that say so.
 fn connected(dir: &Path, core: &Core) -> Vec<Value> {
     let id = core.path.to_string_lossy().to_string();
-    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let mut out = Vec::new();
     let mut add = |service: &str, value: String, detail: Option<String>, file: &str, to: Option<String>| {
         out.push(json!({ "service": service, "value": value, "detail": detail, "source": util::tilde(&dir.join(file)), "to": to }));
     };
     if let Some(r) = &core.remote {
-        add(if r.is_github { "GitHub" } else { "Git remote" }, r.slug.clone(), Some(r.url.clone()), ".git/config", Some(format!("/repos/{}", enc(&id))));
+        // In a linked worktree .git is a file: the remote is in the main checkout's git folder. An
+        // absolute path replaces the folder when `add` joins it.
+        let config = git::common_dir(dir).map(|c| c.join("config")).unwrap_or_else(|| dir.join(".git/config"));
+        add(if r.is_github { "GitHub" } else { "Git remote" }, r.slug.clone(), Some(r.url.clone()), &config.to_string_lossy(), Some(format!("/repos/{}", enc(&id))));
     }
     if let Ok(v) = util::read_json::<Value>(&dir.join(".vercel/project.json")) {
         let name = v.get("projectName").and_then(|n| n.as_str()).unwrap_or("linked").to_string();
-        let detail = v.get("projectId").and_then(|n| n.as_str()).map(|p| format!("project {p}"));
-        add("Vercel", name, detail, ".vercel/project.json", Some("/vercel".into()));
+        let project_id = v.get("projectId").and_then(|n| n.as_str()).filter(|p| !p.is_empty());
+        // The Vercel screen is keyed by the project id; without one the list is the nearest record.
+        let to = project_id.map(|p| format!("/vercel/{}", enc(p))).unwrap_or_else(|| "/vercel".into());
+        add("Vercel", name, project_id.map(|p| format!("project {p}")), ".vercel/project.json", Some(to));
     }
     if dir.join("supabase/config.toml").is_file() {
         let project = std::fs::read_to_string(dir.join("supabase/config.toml")).ok().and_then(|t| supabase_project_id(&t));
-        add("Supabase", project.unwrap_or_else(|| "configured".into()), None, "supabase/config.toml", Some("/supabase".into()));
+        // `project_id` in config.toml is only the local name. The Supabase screen is keyed by the linked
+        // project's ref, which `supabase link` writes to .temp/project-ref; only that reaches the record.
+        let project_ref = supabase_ref(dir);
+        let to = project_ref.as_deref().map(|r| format!("/supabase/{}", enc(r))).unwrap_or_else(|| "/supabase".into());
+        add("Supabase", project.unwrap_or_else(|| "configured".into()), project_ref.map(|r| format!("linked to {r}")), "supabase/config.toml", Some(to));
     } else if dir.join("supabase").is_dir() {
         add("Supabase", "folder only".into(), Some("supabase/ has no config.toml".into()), "supabase", Some("/supabase".into()));
     }
@@ -342,14 +387,15 @@ fn connected(dir: &Path, core: &Core) -> Vec<Value> {
             parts.push("design/spec.json");
         }
         let file = if ds_spec.is_some() { "package.json" } else if has_design { "DESIGN.md" } else { "ds.config.json" };
-        add("Design system", value, (!parts.is_empty()).then(|| parts.join(", ")), file, Some("/components".into()));
+        add("Design system", value, (!parts.is_empty()).then(|| parts.join(", ")), file, Some(format!("/components/projects/{}", enc(&id))));
     }
     if let Some(compose) = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"].iter().find(|f| dir.join(f).is_file()) {
         add("Containers", compose.to_string(), None, compose, Some("/containers".into()));
     }
     let workflows = names_in(&dir.join(".github/workflows")).into_iter().filter(|n| n.ends_with(".yml") || n.ends_with(".yaml")).count();
     if workflows > 0 {
-        add("GitHub Actions", format!("{workflows} workflow{}", if workflows == 1 { "" } else { "s" }), None, ".github/workflows", Some("/pulls".into()));
+        // MacBolt has no screen for workflows; the row's source opens the folder instead.
+        add("GitHub Actions", format!("{workflows} workflow{}", if workflows == 1 { "" } else { "s" }), None, ".github/workflows", None);
     }
     // Environment files: that they exist, never what is in them.
     let envs: Vec<String> = scripts::top_level(dir).into_iter().filter(|n| n == ".env" || n.starts_with(".env.")).collect();
@@ -376,9 +422,9 @@ fn get(args: &Value) -> Result<Value> {
     let log_format = format!("--format=%H{0}%cI{0}%s{0}%an", git::SEP);
     let author_format = format!("--format=%an{}%cI", git::SEP);
     let tasks: Vec<(&str, Vec<&str>)> = vec![
-        ("activity", vec!["log", "--all", &since, "--format=%cI %P"]),
+        ("activity", [&["log"][..], &EVERY_REF, &[since.as_str(), "--format=%cI %P"]].concat()),
         ("recent", vec!["log", "-25", &log_format]),
-        ("authors", vec!["log", "-5000", &author_format]),
+        ("authors", [&["log"][..], &EVERY_REF, &["-5000", author_format.as_str()]].concat()),
         ("total", vec!["rev-list", "--count", "HEAD"]),
         ("branches", vec!["for-each-ref", "--format=%(refname:short)", "refs/heads"]),
         ("default", vec!["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]),
@@ -448,21 +494,28 @@ fn get(args: &Value) -> Result<Value> {
         details.push(field("Kind", "Linked worktree", format!("{shown}/.git")));
     }
 
-    // Git summary.
+    // Git summary. When `git status` failed or ran out of time, its rows are unknown, not "no commits
+    // yet" and zero changes: they are sent blank and the answer says why.
+    let read = core.status.is_some();
+    let git_problem = (!read).then(|| format!("git status could not be read in {shown}: it failed or took longer than 10 seconds. Branch, changes and upstream are not known."));
     let status = core.status.clone().unwrap_or_default();
+    let known = |v: Value| if read { v } else { Value::Null };
+    let unread = "git status could not be read";
+    let from_status = |s: &'static str| if read { s } else { unread };
     let mut git_rows = vec![
-        field("Branch", status.branch.clone().unwrap_or_else(|| if status.has_commits { "detached HEAD".into() } else { "no commits yet".into() }), "git status"),
-        field("Upstream", status.upstream.clone(), "git status"),
-        field("Changed files", status.dirty, "git status"),
-        field("Untracked files", status.untracked, "git status"),
+        field("Branch", known(json!(status.branch.clone().unwrap_or_else(|| if status.has_commits { "detached HEAD".into() } else { "no commits yet".into() }))), from_status("git status")),
+        field("Upstream", known(json!(status.upstream.clone())), from_status("git status")),
+        field("Changed files", known(json!(status.dirty)), from_status("git status")),
+        field("Untracked files", known(json!(status.untracked)), from_status("git status")),
         field("Unpushed commits", core.unpushed, if status.ahead.is_some() { "git status" } else { "git rev-list HEAD --not --remotes" }),
-        field("Behind upstream", status.behind, "git status (as of the last fetch)"),
+        field("Behind upstream", known(json!(status.behind)), from_status("git status (as of the last fetch)")),
     ];
     if status.conflicts > 0 {
         git_rows.push(field("Conflicts", status.conflicts, "git status"));
     }
     if let Some(c) = &core.last {
-        git_rows.push(json!({ "field": "Last commit", "value": c.subject, "at": c.at, "detail": format!("{} · {}", c.sha, c.author), "source": "git log -1" }));
+        // `sha` and `author` are their own values; `detail` stays for anything that still reads it.
+        git_rows.push(json!({ "field": "Last commit", "value": c.subject, "at": c.at, "sha": c.sha, "author": c.author, "detail": format!("{} · {}", c.sha, c.author), "source": "git log -1" }));
     }
     git_rows.push(field("Commits", text("total").and_then(|t| t.trim().parse::<u64>().ok()), "git rev-list --count HEAD"));
     git_rows.push(field("Local branches", lines("branches"), "git for-each-ref refs/heads"));
@@ -492,7 +545,9 @@ fn get(args: &Value) -> Result<Value> {
                 }
             }
             if let Some(script) = profile.get("script").and_then(|s| s.as_str()) {
-                launch.push(field("Start script", format!("{} ({})", script, profile.get("packagePath").and_then(|p| p.as_str()).unwrap_or("package.json")), src.clone()));
+                // One value per row: the script, then the package file it is in.
+                launch.push(field("Start script", script, src.clone()));
+                launch.push(field("Package file", profile.get("packagePath").and_then(|p| p.as_str()).unwrap_or("package.json"), src.clone()));
             }
         }
     }
@@ -509,6 +564,7 @@ fn get(args: &Value) -> Result<Value> {
         "project": project,
         "details": details,
         "git": git_rows,
+        "gitProblem": git_problem,
         "scripts": core.scripts,
         "running": running,
         "launch": launch,
@@ -523,6 +579,56 @@ fn get(args: &Value) -> Result<Value> {
         "terminal": util::terminal_app(),
         "registry": registry_state(&wb),
     }))
+}
+
+/// `projects.commits {id, day?, author?}`: the commits behind one bar of the chart (one local day,
+/// all branches, the way `commits_by_day` counts them) or behind one contributor's count. Newest
+/// first, at most `COMMITS_CAP`; `truncated` says when there were more. With neither filter it is
+/// the newest commits on all branches.
+fn commits(args: &Value) -> Result<Value> {
+    let id: String = arg(args, "id")?;
+    let day: Option<String> = arg_opt(args, "day");
+    let author: Option<String> = arg_opt(args, "author");
+    let dir = known(&id, &util::find_repos())?;
+    commits_in(&dir, day.as_deref(), author.as_deref())
+}
+
+/// Narrows in git first (the day's window, the name as a substring), then exactly in Rust, and caps
+/// only after that, so the rows behind a count are never cut off before they are picked.
+fn commits_in(dir: &Path, day: Option<&str>, author: Option<&str>) -> Result<Value> {
+    let date = day.map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| anyhow!("{d} is not a day (YYYY-MM-DD)"))).transpose()?;
+    // Written back in full ("2026-1-5" is read, but only "2026-01-05" matches a bar).
+    let day = date.map(|d| d.format("%Y-%m-%d").to_string());
+    let format = format!("--format=%H{0}%cI{0}%s{0}%an", git::SEP);
+    // --date-order: newest first, but never a parent before its child, so commits made in the same second keep their order.
+    let mut a: Vec<String> = std::iter::once("log").chain(["--date-order"]).chain(EVERY_REF).map(String::from).chain([format]).collect();
+    if let Some(date) = date {
+        // git reads a time without a zone as local time, the zone `local_day` buckets in; the exact
+        // edges are decided in Rust below.
+        a.push(format!("--since={}T00:00:00", date));
+        a.push(format!("--until={}T00:00:00", date + Duration::days(1)));
+    }
+    match author {
+        // `--author` matches a part of the name ("T" also brings "Tim"), so git is not asked to cut
+        // the list: the whole name is matched below and the cap applied after.
+        Some(name) => {
+            a.push("--fixed-strings".into());
+            a.push(format!("--author={name}"));
+        }
+        None => a.push(format!("-{}", COMMITS_CAP + 1)),
+    }
+    let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+    let text = git::git(dir, &refs, 15).ok_or_else(|| anyhow!("git log could not be read in {}", util::tilde(dir)))?;
+    let mut found = git::parse_log(&text);
+    if let Some(d) = &day {
+        found = git::commits_on_day(found, d);
+    }
+    if let Some(name) = author {
+        found = git::commits_by_author(found, name);
+    }
+    let truncated = found.len() > COMMITS_CAP;
+    found.truncate(COMMITS_CAP);
+    Ok(json!({ "project": dir.to_string_lossy(), "day": day, "author": author, "cap": COMMITS_CAP, "truncated": truncated, "commits": found }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -568,6 +674,18 @@ fn open_preview(effect: String, target: &str, app: Option<&str>) -> Preview {
         None => util::shell_line("open", &[target]),
     };
     Preview { effect, command, cwd: None, destructive: false }
+}
+
+/// The web page of one commit. Only GitHub's address shape is known; the sha must be hex, 7 to 40 long,
+/// so nothing from the page can change the address beyond that one segment.
+fn commit_url(remote: &git::Remote, sha: &str) -> Result<String> {
+    if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{sha} is not a commit id");
+    }
+    if !remote.is_github {
+        bail!("Only GitHub commit pages are known; this remote is on {}", remote.host);
+    }
+    Ok(format!("{}/commit/{}", remote.web.trim_end_matches('/'), sha.to_ascii_lowercase()))
 }
 
 /// A local page address MacBolt may open: this Mac only, http, a port.
@@ -665,6 +783,16 @@ fn open(args: &Value) -> Result<Value> {
             }
             let out = util::open_with(&remote.web, None)?;
             Ok(util::done(&format!("Opened {}", remote.slug), Some(&out)))
+        }
+        "commit" => {
+            let sha: String = arg(args, "sha")?;
+            let remote = git::remote(&dir).ok_or_else(|| anyhow!("{name} has no remote, so its commits have no web page"))?;
+            let url = commit_url(&remote, &sha)?;
+            if let Some(v) = util::guard(args, &open_preview(format!("Opens commit {} of {} in your browser.", &sha[..sha.len().min(12)], remote.slug), &url, None)) {
+                return Ok(v);
+            }
+            let out = util::open_with(&url, None)?;
+            Ok(util::done(&format!("Opened commit {}", &sha[..sha.len().min(12)]), Some(&out)))
         }
         "web" => {
             // The page of something that is running for this project now, else its fixed address.
@@ -775,6 +903,90 @@ mod tests {
     }
 
     #[test]
+    fn no_project_folder_is_a_state_not_an_empty_list() {
+        // `list()` answers with this when `util::repo_roots()` is empty. The shape is checked here
+        // without moving HOME, which every other test thread would see.
+        let v = no_folder();
+        assert_eq!(v["available"], false);
+        assert_eq!(v["reason"], "No project folder is set");
+        assert_eq!(v["fix"], "Add one in Settings");
+        assert_eq!(v["projects"], json!([]));
+        assert_eq!(v["counts"]["all"], 0);
+        assert_eq!(v["notOnThisMac"], json!([]));
+        assert!(v["registry"].is_object(), "the page reads registry.available");
+    }
+
+    /// A repository with five commits by "T" at noon UTC on one day, then 205 by "Tim" at noon UTC on
+    /// the next, written in one go with fast-import. Returns the two local days.
+    fn repo_with_two_days(repo: &Path) -> (String, String) {
+        let ok = |args: &[&str], input: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(args).current_dir(repo).stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() }).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            if let Some(text) = input {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        ok(&["init", "-q"], None);
+        let a = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00+00:00").unwrap();
+        let b = a + Duration::days(1);
+        let mut stream = String::new();
+        let mut commit = |name: &str, stamp: i64, n: usize| {
+            let msg = format!("{name} {n}");
+            stream.push_str(&format!("commit refs/heads/main\ncommitter {name} <{}@example.com> {stamp} +0000\ndata {}\n{msg}\n", name.to_lowercase(), msg.len()));
+        };
+        for n in 0..5 {
+            commit("T", a.timestamp() + n as i64, n);
+        }
+        for n in 0..205 {
+            commit("Tim", b.timestamp() + n as i64, n);
+        }
+        ok(&["fast-import", "--quiet"], Some(&stream));
+        (git::local_day(&a.to_rfc3339()).unwrap(), git::local_day(&b.to_rfc3339()).unwrap())
+    }
+
+    #[test]
+    fn commits_behind_a_count_are_picked_before_they_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (day_a, day_b) = repo_with_two_days(dir.path());
+        let names = |v: &Value| v["commits"].as_array().unwrap().iter().map(|c| c["author"].as_str().unwrap().to_string()).collect::<BTreeSet<_>>();
+
+        // The five by "T" sit behind 205 newer ones: a cap in git would have lost them.
+        let on_a = commits_in(dir.path(), Some(&day_a), None).unwrap();
+        assert_eq!(on_a["commits"].as_array().unwrap().len(), 5, "{on_a}");
+        assert_eq!(on_a["truncated"], false);
+        assert_eq!(on_a["day"], day_a);
+        let by_t = commits_in(dir.path(), None, Some("T")).unwrap();
+        assert_eq!(by_t["commits"].as_array().unwrap().len(), 5, "whole name only, not Tim");
+        assert_eq!(names(&by_t), BTreeSet::from(["T".to_string()]));
+        assert_eq!(by_t["truncated"], false);
+
+        // More than the cap: the newest are listed and the answer says so.
+        let by_tim = commits_in(dir.path(), None, Some("Tim")).unwrap();
+        assert_eq!(by_tim["commits"].as_array().unwrap().len(), COMMITS_CAP);
+        assert_eq!(by_tim["truncated"], true);
+        assert_eq!(by_tim["commits"][0]["subject"], "Tim 204");
+        let on_b = commits_in(dir.path(), Some(&day_b), None).unwrap();
+        assert_eq!((on_b["commits"].as_array().unwrap().len(), on_b["truncated"].as_bool()), (COMMITS_CAP, Some(true)));
+        let all = commits_in(dir.path(), None, None).unwrap();
+        assert_eq!((all["commits"].as_array().unwrap().len(), all["truncated"].as_bool()), (COMMITS_CAP, Some(true)));
+        assert_eq!(names(&on_b), BTreeSet::from(["Tim".to_string()]));
+
+        // A day is read loosely and answered in full; what is not a day is refused.
+        let loose = commits_in(dir.path(), Some("2026-1-5"), None).unwrap();
+        assert_eq!(loose["day"], "2026-01-05");
+        assert_eq!(loose["commits"], json!([]));
+        assert!(commits_in(dir.path(), Some("yesterday"), None).is_err());
+
+        // Not a repository: a problem, not an empty day.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(commits_in(plain.path(), Some(&day_a), None).is_err());
+    }
+
+    #[test]
     fn set_field_only_previews_until_it_is_confirmed_and_never_writes_in_a_dry_run() {
         let _env = crate::util::test_lock();
         let dir = workbench_copy();
@@ -855,6 +1067,114 @@ mod tests {
         for bad in ["-", "klappe-pm", "a/b/c", "a/b?x=1", "../x", "a/b c", "evil.com@a/b"] {
             assert!(open_repository(bad, &json!({ "confirm": true })).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_commit_page_opens_only_for_a_real_sha_on_github() {
+        let gh = git::parse_remote("git@github.com:klappe-pm/jobbing.git").unwrap();
+        assert_eq!(commit_url(&gh, "0A1B2C3D4E5F").unwrap(), "https://github.com/klappe-pm/jobbing/commit/0a1b2c3d4e5f");
+        for bad in ["", "0a1b2c", "0a1b2c3d4e5f/../settings", "0a1b2c3d4e5f?x=1", "main", "0a1b2c3d4e5f0a1b2c3d4e5f0a1b2c3d4e5f0a1b2c3d4e5f"] {
+            assert!(commit_url(&gh, bad).is_err(), "{bad}");
+        }
+        let other = git::parse_remote("https://gitlab.com/o/r.git").unwrap();
+        assert!(commit_url(&other, "0a1b2c3d4e5f").is_err());
+    }
+
+    /// Runs git in `dir` as a fixed person, so a test needs no git identity on the machine.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    #[test]
+    fn history_leaves_out_a_stash_and_keeps_a_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"]);
+        std::fs::write(p.join("a.txt"), "one\n").unwrap();
+        git_in(p, &["add", "a.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        // A stash with an untracked file: three internal commits, the first with three parents.
+        std::fs::write(p.join("a.txt"), "two\n").unwrap();
+        std::fs::write(p.join("new.txt"), "x\n").unwrap();
+        git_in(p, &["stash", "push", "-q", "--include-untracked"]);
+        git_in(p, &["checkout", "-q", "--detach"]);
+        git_in(p, &["commit", "-q", "--allow-empty", "-m", "on a detached head"]);
+
+        let subjects: Vec<String> = commits_in(p, None, None).unwrap()["commits"].as_array().unwrap().iter().map(|c| c["subject"].as_str().unwrap().to_string()).collect();
+        assert_eq!(subjects, ["on a detached head", "one"]);
+
+        // The same refs feed the chart: no stash commit, so no false merge.
+        let mut a = vec!["log"];
+        a.extend(EVERY_REF);
+        a.push("--format=%cI %P");
+        let text = git::git(p, &a, 15).unwrap();
+        let by_day = git::commits_by_day(&text, Local::now().date_naive(), ACTIVITY_DAYS);
+        assert_eq!(by_day.iter().map(|d| d.commits).sum::<u32>(), 2);
+        assert_eq!(by_day.iter().map(|d| d.merges).sum::<u32>(), 0);
+    }
+
+    #[test]
+    fn a_linked_worktree_points_its_remote_row_at_the_real_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("shop");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git_in(&main, &["remote", "add", "origin", "https://github.com/t/shop.git"]);
+        let linked = dir.path().join("shop-review");
+        git_in(&main, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+        assert!(linked.join(".git").is_file(), "a linked worktree has a .git file");
+
+        let remote = git::parse_remote("https://github.com/t/shop.git");
+        let core = Core { path: linked.clone(), status: None, last: None, remote, unpushed: None, scripts: vec![], package_manager: None, worktree: true };
+        let rows = connected(&linked, &core);
+        let github = rows.iter().find(|r| r["service"] == "GitHub").unwrap();
+        let source = github["source"].as_str().unwrap();
+        let full = source.strip_prefix("~/").map(|rest| util::home().join(rest)).unwrap_or_else(|| PathBuf::from(source));
+        assert!(full.is_file(), "{source} should be the main checkout's git config");
+    }
+
+    #[test]
+    fn connected_rows_lead_to_the_record_screens_they_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join(".vercel")).unwrap();
+        std::fs::create_dir_all(p.join("supabase/.temp")).unwrap();
+        std::fs::create_dir_all(p.join(".github/workflows")).unwrap();
+        std::fs::write(p.join(".vercel/project.json"), r#"{"projectId":"prj_1","projectName":"shop-site"}"#).unwrap();
+        std::fs::write(p.join("supabase/config.toml"), "project_id = \"shop-local\"\n").unwrap();
+        std::fs::write(p.join("supabase/.temp/project-ref"), "abcdefghijklmnopqrst\n").unwrap();
+        std::fs::write(p.join("package.json"), r#"{"dependencies":{"@klappe/design-system":"^0.1.12"}}"#).unwrap();
+        std::fs::write(p.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        let core = Core { path: p.to_path_buf(), status: None, last: None, remote: None, unpushed: None, scripts: vec![], package_manager: None, worktree: false };
+        let rows = connected(p, &core);
+        let to = |service: &str| rows.iter().find(|r| r["service"] == service).map(|r| r["to"].clone()).unwrap_or(Value::Null);
+        assert_eq!(to("Vercel"), "/vercel/prj_1");
+        assert_eq!(to("Supabase"), "/supabase/abcdefghijklmnopqrst");
+        assert_eq!(to("Design system"), format!("/components/projects/{}", enc(&p.to_string_lossy())));
+        assert!(to("GitHub Actions").is_null(), "no screen for workflows: the source opens the folder");
+        let supabase = rows.iter().find(|r| r["service"] == "Supabase").unwrap();
+        assert_eq!(supabase["value"], "shop-local");
+        assert_eq!(supabase["detail"], "linked to abcdefghijklmnopqrst");
+
+        // Without a ref or a project id the list screen is the nearest record, and a bad ref is not a ref.
+        std::fs::write(p.join("supabase/.temp/project-ref"), "Not-A-Ref\n").unwrap();
+        std::fs::write(p.join(".vercel/project.json"), r#"{"projectName":"shop-site"}"#).unwrap();
+        let rows = connected(p, &core);
+        let to = |service: &str| rows.iter().find(|r| r["service"] == service).map(|r| r["to"].clone()).unwrap_or(Value::Null);
+        assert_eq!(to("Vercel"), "/vercel");
+        assert_eq!(to("Supabase"), "/supabase");
     }
 
     #[test]

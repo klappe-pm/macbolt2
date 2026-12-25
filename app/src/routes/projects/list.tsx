@@ -6,7 +6,6 @@ import {
   Empty,
   Go,
   Loading,
-  Mono,
   Page,
   Problem,
   Section,
@@ -18,18 +17,32 @@ import {
   type Column,
   type TabDef,
 } from "@/components/bolt";
+import { useRowContextAction } from "@/app/context-action";
 import { filled } from "../filled";
-import { STATE_TONE, projectPath, rowTone, stateLabel, suggested } from "./suggest";
+import { SourceLink } from "./source";
+import { STATE_TONE, projectPath, repoPath, rowTone, stateLabel, suggested, timeOf } from "./suggest";
 import type { NotHere, Project, ProjectList } from "./types";
 
 type Filter = "all" | "active" | "inactive" | "archived" | "none" | "worktrees" | "away";
+/** A second cut across any tab: only what needs a push, only what is running, only what has changes. */
+type Show = "push" | "running" | "changed";
 
+const STATE_TABS: Filter[] = ["active", "inactive", "archived"];
+const SHOW: Record<Show, { label: string; matches: (p: Project) => boolean }> = {
+  push: { label: "to push", matches: (p) => (p.unpushed ?? 0) > 0 },
+  running: { label: "running", matches: (p) => p.isRunning },
+  changed: { label: "with changes", matches: (p) => (p.dirty ?? 0) > 0 },
+};
+
+const dash = <span className="text-mute/60">–</span>;
 const blank = (text: string | null | undefined) => (text && text !== "-" ? text : null);
 const folder = (path: string) => path.split("/").pop() || path;
+/** A count that leads to the rows behind it on the repository screen. */
+const countTo = (n: number | null | undefined, to: string) => (n ? <Go to={to}>{n}</Go> : dash);
 
 const allColumns: Column<Project>[] = [
   { key: "name", header: "Project", value: (p) => p.name, cell: (p) => <Go to={projectPath(p.id)}>{p.name}</Go> },
-  { key: "suggested", header: "Suggested", plain: true, cell: (p) => <ActionButton action={suggested(p)} /> },
+  { key: "suggested", header: "Suggested", plain: true, cell: (p) => <ActionButton action={{ ...suggested(p), subject: p.name }} /> },
   {
     key: "worktreeOf",
     header: "Worktree of",
@@ -43,27 +56,38 @@ const allColumns: Column<Project>[] = [
     cell: (p) => (p.state ? <Tag tone={STATE_TONE[p.state]}>{stateLabel(p.state)}</Tag> : <span className="text-mute">Not in registry</span>),
   },
   { key: "branch", header: "Branch", value: (p) => p.branch ?? (p.detached ? "detached" : ""), mono: true },
-  { key: "dirty", header: "Changed", value: (p) => p.dirty || null, align: "right" },
-  {
-    key: "unpushed",
-    header: "Unpushed",
-    value: (p) => p.unpushed || null,
-    align: "right",
-  },
-  { key: "behind", header: "Behind", value: (p) => p.behind || null, align: "right" },
+  // Each count opens the files or commits behind it, on the repository screen.
+  { key: "dirty", header: "Changed", value: (p) => p.dirty || null, align: "right", cell: (p) => countTo(p.dirty, repoPath(p.id)) },
+  { key: "unpushed", header: "Unpushed", value: (p) => p.unpushed || null, align: "right", cell: (p) => countTo(p.unpushed, repoPath(p.id)) },
+  { key: "behind", header: "Behind", value: (p) => p.behind || null, align: "right", cell: (p) => countTo(p.behind, repoPath(p.id)) },
   {
     key: "running",
     header: "Running",
     value: (p) => p.running.map((l) => `:${l.port}`).join(" "),
-    cell: (p) =>
-      p.isRunning ? <Status tone={p.running.some((l) => l.exposed) ? "warn" : "go"}>{p.running.map((l) => `:${l.port}`).join(" ")}</Status> : <span className="text-mute/60">–</span>,
+    // One port per cell: the first, which opens its process; the rest wait on the project's record.
+    cell: (p) => {
+      const [first, ...rest] = p.running;
+      if (!first) return dash;
+      return (
+        <Status tone={p.running.some((l) => l.exposed) ? "warn" : "go"}>
+          <Go to={`/running/${fmt.enc(String(first.pid))}`}>:{first.port}</Go>
+          {rest.length ? (
+            <Go to={`${projectPath(p.id)}#running`} className="font-normal text-mute">
+              +{rest.length}
+            </Go>
+          ) : null}
+        </Status>
+      );
+    },
   },
   { key: "last", header: "Last commit", value: (p) => p.lastCommit?.subject ?? "" },
-  { key: "when", header: "When", value: (p) => p.lastCommitAt ?? "", cell: (p) => fmt.ago(p.lastCommitAt) || <span className="text-mute/60">–</span> },
-  { key: "canRun", header: "Can run", value: (p) => p.canRun || null, align: "right" },
+  { key: "when", header: "When", value: (p) => timeOf(p.lastCommitAt), cell: (p) => fmt.ago(p.lastCommitAt) || dash },
+  { key: "canRun", header: "Can run", value: (p) => p.canRun || null, align: "right", cell: (p) => countTo(p.canRun, `${projectPath(p.id)}#can-run`) },
   { key: "dev", header: "Dev script", value: (p) => p.devScript?.command ?? "", mono: true },
   { key: "tier", header: "Tier", value: (p) => blank(p.tier) },
-  { key: "sandbox", header: "Sandbox", value: (p) => p.sandboxEffective ?? "", cell: (p) => (p.sandboxEffective ? (p.sandbox === "inherit" ? `${p.sandboxEffective} (inherited)` : p.sandboxEffective) : <span className="text-mute/60">–</span>) },
+  { key: "sandbox", header: "Sandbox", value: (p) => p.sandboxEffective ?? "" },
+  // The origin of the sandbox value is a fact of its own, not a note inside the value.
+  { key: "sandboxSetBy", header: "Sandbox set by", value: (p) => (p.sandboxEffective ? (p.sandbox === "on" || p.sandbox === "off" ? "this project" : "inherited") : "") },
   { key: "runtimes", header: "Runtimes", value: (p) => (p.runtimes ?? []).join(", ") },
   // Only a priority somebody chose. Every other registered project carries the registry's default.
   { key: "priority", header: "Priority", value: (p) => (p.priority && p.priorityExplicit ? p.priority.toUpperCase() : null) },
@@ -73,6 +97,13 @@ const allColumns: Column<Project>[] = [
   { key: "author", header: "By", value: (p) => p.lastCommit?.author ?? "" },
   { key: "path", header: "Folder", value: (p) => p.path, mono: true },
 ];
+
+/** One click from the row to the header's context: "Set as context", or "Clear context" when it already is. Third, after Suggested. */
+function withContextColumn(columns: Column<Project>[], contextAction: ReturnType<typeof useRowContextAction>): Column<Project>[] {
+  const column: Column<Project> = { key: "context", header: "Context", plain: true, cell: (p) => <ActionButton action={contextAction({ kind: "project", id: p.id }, p.name)} /> };
+  const at = columns.findIndex((c) => c.key === "suggested") + 1;
+  return [...columns.slice(0, at), column, ...columns.slice(at)];
+}
 
 const awayColumns: Column<NotHere>[] = [
   { key: "name", header: "Project", value: (p) => p.name },
@@ -88,6 +119,7 @@ const awayColumns: Column<NotHere>[] = [
         args: { registryId: p.registryId, target: "github" },
         disabled: !p.repository,
         reason: "No repository is registered for this project.",
+        subject: p.name,
       };
       return <ActionButton action={action} />;
     },
@@ -97,8 +129,20 @@ const awayColumns: Column<NotHere>[] = [
   { key: "tier", header: "Tier", value: (p) => blank(p.tier) },
   { key: "path", header: "Expected folder", value: (p) => p.path ?? "", mono: true },
   { key: "id", header: "Workbench id", value: (p) => p.registryId, mono: true },
-  { key: "source", header: "Listed in", value: (p) => p.source ?? "", mono: true },
+  // The registry file is the record of a project that has no folder here: it opens in the editor.
+  { key: "source", header: "Listed in", value: (p) => p.source ?? "", mono: true, cell: (p) => (p.source ? <SourceLink source={p.source} /> : dash) },
 ];
+
+/** True when the project's folder is the code folder or inside it, and not inside one of the deeper folders in `not`. */
+export function underRoot(p: Project, root: string | null, not: string[] = []) {
+  if (!root) return true;
+  const inside = (folder: string) => {
+    const r = folder.length > 1 ? folder.replace(/\/+$/, "") : folder;
+    return [p.id, p.path].some((x) => x === r || x.startsWith(r.endsWith("/") ? r : `${r}/`));
+  };
+  // Settings counts each project under its deepest listed folder, and sends the deeper ones as ?not=.
+  return inside(root) && !not.some(inside);
+}
 
 function matches(p: Project, filter: Filter) {
   // A linked worktree is a second checkout of a project that is already listed: it has its own view.
@@ -109,16 +153,40 @@ function matches(p: Project, filter: Filter) {
   return p.state === filter;
 }
 
+/** The list's address for a tab, with the second cut and the code folder kept or dropped. */
+function addressOf(filter: Filter, show: Show | null, root: string | null = null, not: string[] = []) {
+  const q = new URLSearchParams();
+  if (filter !== "all") q.set("state", filter);
+  if (show) q.set("show", show);
+  if (root) q.set("root", root);
+  if (root) for (const n of not) q.append("not", n);
+  const s = q.toString();
+  return s ? `/projects?${s}` : "/projects";
+}
+
 export function ProjectsList() {
   const q = useCall<ProjectList>("projects.list");
+  const contextAction = useRowContextAction();
   const [params] = useSearchParams();
   const data = q.data;
   const registered = !!data?.registry.available;
   // Start on every project, newest work first: some of the busiest ones are not in the registry.
   const filter = (params.get("state") as Filter | null) ?? "all";
+  const asked = params.get("show");
+  const show: Show | null = asked && asked in SHOW ? (asked as Show) : null;
 
-  const rows = useMemo(() => (data?.projects ?? []).filter((p) => matches(p, filter)), [data, filter]);
-  const count = (f: Filter) => (data?.projects ?? []).filter((p) => matches(p, f)).length;
+  // Settings links each code folder here with ?root=<full path>. The id is the full path; the shown
+  // path starts with ~/, so either form of the folder matches. A prefix match: with nested folders it
+  // can list more than that folder's count.
+  const root = params.get("root") || null;
+  const notKey = params.getAll("not").join("\n");
+  // A row of the projects.notOnThisMac dataset sends ?state=away&registryId=<id>: that one registered project.
+  const registryId = params.get("registryId");
+  const not = useMemo(() => (notKey ? notKey.split("\n") : []), [notKey]);
+  const scoped = useMemo(() => (data?.projects ?? []).filter((p) => underRoot(p, root, not)), [data, root, not]);
+  const inTab = useMemo(() => scoped.filter((p) => matches(p, filter)), [scoped, filter]);
+  const rows = useMemo(() => (show ? inTab.filter(SHOW[show].matches) : inTab), [inTab, show]);
+  const count = (f: Filter) => scoped.filter((p) => matches(p, f)).length;
   const views: { id: Filter; label: string; count: number }[] = data
     ? [
         { id: "all", label: "All", count: count("all") },
@@ -134,23 +202,44 @@ export function ProjectsList() {
         ...(data.notOnThisMac.length ? [{ id: "away" as Filter, label: "Not on this Mac", count: data.notOnThisMac.length }] : []),
       ]
     : [];
-  const tabs: TabDef[] = views.map((v) => ({ to: v.id === "all" ? "/projects" : `/projects?state=${v.id}`, label: v.label, count: v.count }));
-  // The same rows the table shows, so the sentence and the table never disagree.
-  const needPush = rows.filter((p) => (p.unpushed ?? 0) > 0).length;
-  const runningNow = rows.filter((p) => p.isRunning).length;
+  // The registered projects that are not on this Mac have no folder, so that tab drops the code folder too.
+  const tabs: TabDef[] = views.map((v) => ({ to: v.id === "away" ? addressOf(v.id, null) : addressOf(v.id, show, root, not), label: v.label, count: v.count }));
+  // The counts in the sentence are over the tab's rows, and each opens those rows.
+  const needPush = inTab.filter(SHOW.push.matches).length;
+  const runningNow = inTab.filter(SHOW.running.matches).length;
   // A column that says the same on every row of a view is left out: the state on a state's own tab.
-  const columns = useMemo(() => filled(rows, filter === "all" ? allColumns : allColumns.filter((c) => c.key !== "state")), [rows, filter]);
+  const columns = withContextColumn(useMemo(() => filled(rows, STATE_TABS.includes(filter) ? allColumns.filter((c) => c.key !== "state") : allColumns), [rows, filter]), contextAction);
+  const sectionTitle = filter === "all" ? "All projects" : filter === "none" ? "Not in the registry" : filter === "worktrees" ? "Linked worktrees" : `${stateLabel(filter)} projects`;
+  const emptyTitle = show
+    ? `No projects ${SHOW[show].label} here`
+    : filter === "none"
+      ? "Every project here is in the registry"
+      : filter === "all"
+        ? "No projects here"
+        : filter === "worktrees"
+          ? "No linked worktrees"
+          : `No ${filter} projects`;
 
   return (
     <Page
       title="Projects"
-      sub={data && filter !== "away" ? `${needPush} to push, ${runningNow} running.` : "Every git project in your code folders."}
+      sub={
+        data && filter !== "away" ? (
+          <span>
+            <Go to={addressOf(filter, "push", root, not)}>{needPush} to push</Go>, <Go to={addressOf(filter, "running", root, not)}>{runningNow} running</Go>.
+          </span>
+        ) : (
+          "Every git project in your code folders."
+        )
+      }
       tabs={tabs}
     >
       {q.isLoading ? (
         <Loading what="Reading your projects" />
       ) : q.error || !data ? (
         <Problem error={q.error} retry={() => q.refetch()} />
+      ) : data.available === false ? (
+        <Empty title={data.reason ?? "No code folder is set"} body={data.fix ?? "Add the folder that holds your projects in Settings."} action={{ label: "Choose code folders", kind: "nav", to: "/settings" }} />
       ) : data.projects.length === 0 && data.notOnThisMac.length === 0 ? (
         <Empty
           title="No git projects were found"
@@ -169,23 +258,57 @@ export function ProjectsList() {
             </div>
           ) : null}
           {filter === "away" ? (
-            <Section title="In the registry, not on this Mac" note={`${data.notOnThisMac.length} registered projects have no folder here`}>
-              <DataTable rows={data.notOnThisMac} columns={filled(data.notOnThisMac, awayColumns)} rowKey={(p) => p.registryId} empty={{ title: "Every registered project has a folder on this Mac" }} />
-            </Section>
-          ) : (
             <Section
-              title={filter === "all" ? "All projects" : filter === "none" ? "Not in the registry" : filter === "worktrees" ? "Linked worktrees" : `${stateLabel(filter)} projects`}
+              title="In the registry, not on this Mac"
               note={
-                registered ? (
+                registryId ? (
                   <span>
-                    {rows.length} {filter === "worktrees" ? "second checkouts" : `of ${count("all")}`} · registry <Mono>{data.registry.root}</Mono>
+                    Only {registryId} · <Go to={addressOf("away", null)}>show all {data.notOnThisMac.length}</Go>
                   </span>
                 ) : (
-                  `${rows.length} found`
+                  `${data.notOnThisMac.length} registered projects have no folder here`
                 )
               }
             >
               <DataTable
+                id="projects.away"
+                rows={registryId ? data.notOnThisMac.filter((p) => p.registryId === registryId) : data.notOnThisMac}
+                columns={filled(data.notOnThisMac, awayColumns)}
+                rowKey={(p) => p.registryId}
+                empty={registryId ? { title: `No registered project ${registryId} is missing from this Mac` } : { title: "Every registered project has a folder on this Mac" }}
+              />
+            </Section>
+          ) : (
+            <Section
+              title={sectionTitle}
+              note={
+                <span className="flex flex-wrap items-center gap-x-2">
+                  {root ? (
+                    <span>
+                      <Tag>in {root}</Tag> <Go to={addressOf(filter, show)}>All folders</Go> ·
+                    </span>
+                  ) : null}
+                  {show ? (
+                    <span>
+                      <Tag>{SHOW[show].label}</Tag> {rows.length} of {inTab.length} · <Go to={addressOf(filter, null, root, not)}>Show all</Go>
+                    </span>
+                  ) : registered ? (
+                    <span>
+                      {rows.length} {filter === "worktrees" ? "second checkouts" : `of ${count("all")}`}
+                    </span>
+                  ) : (
+                    <span>{rows.length} found</span>
+                  )}
+                  {registered && data.registry.root ? (
+                    <span>
+                      · registry <SourceLink source={`${data.registry.root}/projects/registry.json`} />
+                    </span>
+                  ) : null}
+                </span>
+              }
+            >
+              <DataTable
+                id="projects"
                 rows={rows}
                 columns={columns}
                 rowKey={(p) => p.id}
@@ -194,9 +317,9 @@ export function ProjectsList() {
                 tone={rowTone}
                 initialSort={{ key: "when", desc: true }}
                 empty={{
-                  title: filter === "none" ? "Every project here is in the registry" : `No ${filter} projects`,
-                  body: "Pick another state above to see the rest.",
-                  action: { label: "Show all projects", kind: "nav", to: "/projects?state=all" },
+                  title: emptyTitle,
+                  body: show ? "Drop the filter to see the rest of this view." : "Pick another state above to see the rest.",
+                  action: show ? { label: "Show all", kind: "nav", to: addressOf(filter, null, root, not) } : { label: "Show all projects", kind: "nav", to: "/projects" },
                 }}
               />
             </Section>

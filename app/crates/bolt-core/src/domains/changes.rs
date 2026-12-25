@@ -15,11 +15,19 @@ mod pulls;
 
 pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
     let answer = run(cmd, args);
-    // A change that ran on GitHub makes the kept lists of pull requests old.
-    if matches!(cmd, "pulls.merge" | "pulls.ready" | "repos.openPr" | "repos.push") && matches!(&answer, Some(Ok(v)) if v["done"] == true) {
+    if makes_lists_old(cmd) && matches!(&answer, Some(Ok(v)) if v["done"] == true) {
         pulls::forget_lists();
     }
     answer
+}
+
+/// A change that ran on GitHub makes the kept lists of pull requests old. So does one that moves which
+/// branch is checked out where: the kept rows carry `checkedOut`, `project` and `headFile`.
+fn makes_lists_old(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "pulls.merge" | "pulls.ready" | "repos.openPr" | "repos.push" | "pulls.checkout" | "repos.checkout" | "repos.commit" | "repos.worktreeRemove" | "repos.branchDelete"
+    )
 }
 
 fn run(cmd: &str, args: &Value) -> Option<Result<Value>> {
@@ -36,9 +44,14 @@ fn run(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "repos.openPr" => Some(git::open_pr(args)),
         "repos.syncMain" => Some(git::sync_main(args)),
         "repos.stash" => Some(git::stash(args)),
+        "repos.stashPop" => Some(git::stash_pop(args)),
+        "repos.stashDrop" => Some(git::stash_drop(args)),
+        "repos.branchDelete" => Some(git::branch_delete(args)),
+        "repos.worktreeRemove" => Some(git::worktree_remove(args)),
         "repos.discard" => Some(git::discard(args)),
         "repos.openRemote" => Some(git::open_remote(args)),
         "pulls.list" => Some(pulls::list(args)),
+        "pulls.refresh" => Some(pulls::refresh(args)),
         "pulls.get" => Some(pulls::get(args)),
         "pulls.merge" => Some(pulls::merge(args)),
         "pulls.ready" => Some(pulls::ready(args)),
@@ -46,6 +59,11 @@ fn run(cmd: &str, args: &Value) -> Option<Result<Value>> {
         "pulls.open" => Some(pulls::open(args)),
         "pulls.openCheck" => Some(pulls::open_check(args)),
         "pulls.setup" => Some(pulls::setup(args)),
+        "pulls.diff" => Some(pulls::diff(args)),
+        "pulls.openSearch" => Some(pulls::open_search(args)),
+        "repos.commits" => Some(git::commits(args)),
+        "repos.show" => Some(git::show(args)),
+        "repos.checkout" => Some(git::checkout(args)),
         _ => None,
     }
 }
@@ -152,6 +170,16 @@ pub(crate) mod testenv {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changes_that_move_a_checkout_forget_the_kept_pull_lists() {
+        for cmd in ["pulls.merge", "pulls.ready", "repos.openPr", "repos.push", "pulls.checkout", "repos.checkout", "repos.commit", "repos.worktreeRemove", "repos.branchDelete"] {
+            assert!(makes_lists_old(cmd), "{cmd} should forget the kept lists");
+        }
+        for cmd in ["repos.list", "pulls.list", "repos.fetch", "pulls.open"] {
+            assert!(!makes_lists_old(cmd), "{cmd} should keep them");
+        }
+    }
 
     #[test]
     fn preview_is_rendered_from_the_steps_that_run() {

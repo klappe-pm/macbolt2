@@ -11,7 +11,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { ProjectCell, TABS, dash, setupPath, useSettled } from "./shared";
+import type { ActionResult } from "@/components/bolt";
+import { ProjectCell, TABS, dash, openInEditor, setupPath, useSettled } from "./shared";
 import { filled } from "../filled";
 import type { SessionList, SessionRow, SetupFields, SetupGet, SetupList, SetupOptions, SetupPreview, SetupRow } from "./types";
 
@@ -43,7 +44,17 @@ const columns: Column<SetupRow>[] = [
   { key: "prompt", header: "First prompt", value: (s) => s.prompt },
   { key: "used", header: "Used", value: (s) => s.used, align: "right" },
   { key: "lastUsed", header: "Last used", value: (s) => s.lastUsed, cell: (s) => fmt.ago(s.lastUsed) },
-  { key: "problems", header: "Problems", value: (s) => s.problems.length || null, cell: (s) => (s.problems.length ? <Tag tone="warn">{s.problems[0]}</Tag> : null) },
+  {
+    key: "problems",
+    header: "Problems",
+    value: (s) => s.problems.length || null,
+    cell: (s) =>
+      s.problems.length ? (
+        <span title={s.problems.join("\n")} className="cursor-help">
+          <Tag tone="warn">{s.problems.length === 1 ? s.problems[0] : `${s.problems.length} problems`}</Tag>
+        </span>
+      ) : null,
+  },
   { key: "command", header: "Runs", value: (s) => s.command, mono: true },
 ];
 
@@ -94,7 +105,7 @@ function FromYourSessions({ saved }: { saved: SetupRow[] }) {
   if (!rows.length) return null;
   return (
     <Section title="How you usually start" note="Repeated in the last 30 days and not saved yet">
-      <DataTable rows={rows} columns={filled(rows, habitColumns)} rowKey={(h) => h.key} rowTo={habitTo} projectOf={(h) => h.project} searchable={false} />
+      <DataTable id="setups.habits" rows={rows} columns={filled(rows, habitColumns)} rowKey={(h) => h.key} rowTo={habitTo} projectOf={(h) => h.project} searchable={false} />
     </Section>
   );
 }
@@ -111,7 +122,7 @@ export function SetupsScreen() {
         ) : q.error ? (
           <Problem error={q.error} retry={() => q.refetch()} />
         ) : (
-          <DataTable
+          <DataTable id="setups"
             rows={data?.setups ?? []}
             columns={columns}
             rowKey={(s) => s.id}
@@ -137,6 +148,20 @@ function pick(s: SetupRow): SetupFields {
   return {
     id: s.id, name: s.name, runtime: s.runtime, model: s.model, effort: s.effort, permissionMode: s.permissionMode,
     project: s.project, addDirs: s.addDirs, prompt: s.prompt, notes: s.notes,
+  };
+}
+
+/**
+ * The form as the core stores it: `validate` in setups.rs trims the name, model and folder, and drops
+ * blank and repeated extra folders. Compared and sent in this shape, a saved form reads as saved.
+ */
+export function tidy(f: SetupFields): SetupFields {
+  return {
+    ...f,
+    name: f.name.trim(),
+    model: f.model.trim(),
+    project: f.project.trim(),
+    addDirs: [...new Set(f.addDirs.map((d) => d.trim()).filter((d) => d !== ""))],
   };
 }
 
@@ -176,15 +201,48 @@ function Choice({ id, value, onChange, options, none }: { id: string; value: str
   );
 }
 
-function WhatWillRun({ preview, loading }: { preview?: SetupPreview; loading: boolean }) {
+/** The setup key each flag of the preview is read from. */
+const FLAG_KEY: Record<string, string> = {
+  "--model": "model",
+  "--effort": "effort",
+  "--permission-mode": "permissionMode",
+  "--ask-for-approval": "permissionMode",
+  "--add-dir": "addDirs",
+  "first prompt": "prompt",
+};
+
+/** The source of a value worked out from a form that is not saved: the command that worked it out. */
+export const FROM_FORM = "setups.preview, from the form as it stands";
+
+/** The setups file, and the line of each key of this setup in it. */
+export interface SavedAt {
+  file: string;
+  lines?: Record<string, number>;
+}
+
+/**
+ * Where a value about a setup comes from: the setups file at the key's line when the form is what is saved,
+ * the file alone when its line is not known, and the preview command when the form has unsaved changes.
+ */
+export function setupSource(key: string, saved: SavedAt | null): string {
+  if (!saved) return FROM_FORM;
+  const line = saved.lines?.[key];
+  return line ? `${saved.file}:${line}` : saved.file;
+}
+
+function WhatWillRun({ preview, loading, from }: { preview?: SetupPreview; loading: boolean; from: SavedAt | null }) {
   if (!preview) return loading ? <Loading what="Working out the command" /> : <Empty title="Nothing to show yet" />;
   return (
     <>
-      {preview.problems.map((p) => (
-        <div key={p} className="border-b border-hair bg-warn-soft/70 px-4 py-1.5 text-warn-soft-on" role="alert">
-          {p}
+      {preview.problems.length ? (
+        <div role="status" aria-label={preview.problems.length === 1 ? "1 problem" : `${preview.problems.length} problems`}>
+          {preview.problems.map((p) => (
+            <div key={p} className="border-b border-hair bg-warn-soft/70 px-4 py-1.5 text-warn-soft-on">
+              {p}
+            </div>
+          ))}
         </div>
-      ))}
+      ) : null}
       {preview.notes?.map((n) => (
         <div key={n} className="border-b border-hair px-4 py-1.5 text-mute">
           {n}
@@ -197,11 +255,12 @@ function WhatWillRun({ preview, loading }: { preview?: SetupPreview; loading: bo
           </pre>
           <FieldTable
             rows={[
-              { field: "Opens in", value: preview.terminal ?? dash },
-              { field: "Folder", value: preview.cwd ? <Mono>{preview.cwd}</Mono> : "The project set in the header" },
+              { field: "Opens in", value: preview.terminal ?? dash, source: preview.terminalFrom ?? "setups.preview" },
+              { field: "Folder", value: preview.cwd ? <Mono>{preview.cwd}</Mono> : "The project set in the header", source: setupSource("project", from) },
               ...preview.flags.map((f, i) => ({
                 key: `${f.flag} ${i}`,
                 field: f.flag,
+                source: setupSource(FLAG_KEY[f.flag] ?? f.flag, from),
                 value: (
                   <>
                     {f.set ? <Mono>{f.value}</Mono> : <span className="font-normal text-mute">Not set</span>}
@@ -217,8 +276,16 @@ function WhatWillRun({ preview, loading }: { preview?: SetupPreview; loading: bo
   );
 }
 
+/**
+ * Keyed on the address, so a new id (after saving a new setup, or after Duplicate) gets a fresh editor
+ * filled from that setup, not the form of the one before.
+ */
 export function SetupScreen() {
   const id = fmt.dec(useParams().id);
+  return <SetupEditor key={id} id={id} />;
+}
+
+function SetupEditor({ id }: { id: string }) {
   const isNew = id === "new";
   const [params] = useSearchParams();
   const navigate = useNavigate();
@@ -228,29 +295,48 @@ export function SetupScreen() {
   const saved = q.data?.found ? q.data.setup : undefined;
 
   const [form, setForm] = useState<SetupFields | null>(null);
+  // The switch's own state: on with an empty folder means "pick one", and is not saved as a fixed folder.
+  const [fixed, setFixed] = useState<boolean | null>(null);
   // Fill the form once what is saved (or the address, for a new setup) is known.
   useEffect(() => {
     if (form || !q.data) return;
-    if (saved) setForm(pick(saved));
-    else if (isNew)
+    if (saved) {
+      setForm(pick(saved));
+      setFixed(saved.project !== "");
+    } else if (isNew) {
+      const project = params.get("project") ?? "";
       setForm({
         ...BLANK,
         name: params.get("name") ?? "",
         runtime: params.get("runtime") === "codex" ? "codex" : "claude",
         model: params.get("model") ?? "",
         permissionMode: params.get("permissionMode") ?? "",
-        project: params.get("project") ?? "",
+        project,
       });
+      setFixed(project !== "");
+    }
   }, [form, q.data, saved, isNew, params]);
 
   const settled = useSettled(form, 250);
   const preview = useCall<SetupPreview>("setups.preview", { setup: settled ?? BLANK }, { enabled: !!settled, placeholderData: keepPreviousData });
   const options: SetupOptions | undefined = q.data?.options;
-  const dirty = useMemo(() => !!form && (isNew || !saved || JSON.stringify(form) !== JSON.stringify(pick(saved))), [form, saved, isNew]);
+  const dirty = useMemo(() => !!form && (isNew || !saved || JSON.stringify(tidy(form)) !== JSON.stringify(pick(saved))), [form, saved, isNew]);
   const crumbs = [{ to: "/setups", label: "Session setups" }];
 
   if (q.isLoading) return <Page title="Setup" crumbs={crumbs}><Loading what="Reading your setups" /></Page>;
   if (q.error) return <Page title="Setup" crumbs={crumbs}><Problem error={q.error} retry={() => q.refetch()} /></Page>;
+  if (q.data?.storeError) {
+    // The file is there but cannot be read: not a missing setup, and saving would fail too.
+    return (
+      <Page title="Setups file not readable" crumbs={crumbs}>
+        <Empty
+          title="Your setups file could not be read"
+          body={`${q.data.reason ?? ""} Fix it in the editor, or move it aside to start with no setups.`}
+          action={openInEditor(q.data.file, undefined, "Open file")}
+        />
+      </Page>
+    );
+  }
   if (!isNew && !saved) {
     return (
       <Page title="Setup not found" crumbs={crumbs}>
@@ -264,22 +350,23 @@ export function SetupScreen() {
   const runtime = options.runtimes.find((r) => r.id === form.runtime);
   const codex = form.runtime === "codex";
   const projectChoices = (projects.data?.projects ?? []).map((p) => p.id);
-  const fixedFolder = form.project !== "";
+  const fixedFolder = fixed ?? form.project !== "";
 
   const save = async () => {
-    const result = await run({ label: "Save setup", kind: "change", cmd: "setups.save", args: { setup: form }, refresh: ["setups"] });
+    const sent = tidy(form);
+    const result = await run({ label: "Save setup", kind: "change", cmd: "setups.save", args: { setup: sent }, refresh: ["setups"] });
     const newId = typeof result?.id === "string" ? result.id : "";
     if (result?.done && newId && isNew) navigate(setupPath(newId), { replace: true });
+    // Show what was stored: a blank line in "More folders" or a trailing space is gone once saved.
+    else if (result?.done) setForm(sent);
   };
-  const duplicate = async () => {
-    const result = await run({ label: "Duplicate", kind: "change", cmd: "setups.duplicate", args: { id }, refresh: ["setups"] });
-    if (result?.done && typeof result.id === "string") navigate(setupPath(result.id));
-  };
-  const remove = async () => {
-    const result = await run({ label: "Delete setup", kind: "change", cmd: "setups.delete", args: { id }, tone: "stop", refresh: ["setups"] });
-    if (result?.done && result.ok !== false) navigate("/setups");
+  const duplicate: ActionDef = { label: "Duplicate", kind: "change", cmd: "setups.duplicate", args: { id }, refresh: ["setups"] };
+  const remove: ActionDef = { label: "Delete setup", kind: "change", cmd: "setups.delete", args: { id }, tone: "stop", refresh: ["setups"] };
+  const duplicated = (result: ActionResult) => {
+    if (typeof result.id === "string") navigate(setupPath(result.id));
   };
   const blocked = dirty ? "Save the setup first." : preview.data?.problems[0];
+  const savedAt: SavedAt | null = q.data?.file ? { file: q.data.file, lines: q.data.lines } : null;
 
   const main = (
     <Section
@@ -331,13 +418,28 @@ export function SetupScreen() {
         <Switch
           id="setup-fixed"
           checked={fixedFolder}
-          onCheckedChange={(on) => set("project", on ? (projectChoices[0] ?? "~") : "")}
+          onCheckedChange={(on) => {
+            setFixed(on);
+            if (!on) set("project", "");
+          }}
         />
       </Field>
       {fixedFolder ? (
-        <Field label="Folder" htmlFor="setup-project" hint="Pick a project, or type any folder below.">
-          <Choice id="setup-project" value={form.project} onChange={(v) => set("project", v)} options={projectChoices} none="No folder" />
-          <Input aria-label="Folder path" className="mt-1 max-w-xl font-mono text-xs" value={form.project} onChange={(e) => set("project", e.target.value)} />
+        <Field
+          label="Folder"
+          htmlFor="setup-project"
+          hint={form.project ? "Pick a project, or type any folder below." : "Pick a project, or type a folder below. Until you do, it starts in the project set in the header."}
+        >
+          <Choice id="setup-project" value={form.project} onChange={(v) => set("project", v)} options={projectChoices} none="Pick a project" />
+          {projects.error ? (
+            <p className="mt-1 text-xs text-mute">
+              Your projects could not be listed, so only a typed folder works here.{" "}
+              <button type="button" className="underline" onClick={() => void projects.refetch()}>
+                Try again
+              </button>
+            </p>
+          ) : null}
+          <Input aria-label="Folder path" className="mt-1 max-w-xl font-mono text-xs" value={form.project} onChange={(e) => set("project", e.target.value)} placeholder="~/projects/your-project" />
         </Field>
       ) : null}
       <Field label="More folders" htmlFor="setup-dirs" hint="One folder per line. The session may read and change these too.">
@@ -371,14 +473,23 @@ export function SetupScreen() {
           )
         }
       >
-        <WhatWillRun preview={preview.data} loading={preview.isLoading} />
+        <WhatWillRun preview={preview.data} loading={preview.isLoading} from={saved && !dirty ? savedAt : null} />
       </Section>
       {preview.data?.valid ? (
-        <Section title="What the session will load" note="Read by the runtime when it starts">
-          <DataTable
+        <Section title="What the session will load" note="Read by the runtime when it starts · click a file to open it">
+          <DataTable id="setup.loads"
             rows={preview.data.loads}
+            onRowClick={(l) => {
+              if (l.exists) void run(openInEditor(l.path));
+            }}
             columns={[
               { key: "what", header: "What", value: (l) => l.what },
+              {
+                key: "suggested",
+                header: "Suggested",
+                plain: true,
+                cell: (l) => <ActionButton action={{ ...openInEditor(l.path, undefined, "Open"), subject: l.path, disabled: !l.exists, reason: l.exists ? undefined : "This file is not there." }} />,
+              },
               { key: "state", header: "State", value: (l) => (l.exists ? "Loads" : "Not there"), cell: (l) => (l.exists ? <Tag tone="go">Loads</Tag> : <span className="text-mute">Not there</span>) },
               { key: "scope", header: "Scope", value: (l) => l.scope },
               { key: "path", header: "File", value: (l) => l.path, mono: true },
@@ -394,20 +505,23 @@ export function SetupScreen() {
         <Section title="About this setup">
           <FieldTable
             rows={[
-              { field: "Saved in", value: <Mono>{q.data?.file}</Mono>, source: `id ${saved.id}` },
-              { field: "Created", value: fmt.dateTime(saved.created) || dash },
-              { field: "Last changed", value: saved.updated ? `${fmt.dateTime(saved.updated)} (${fmt.ago(saved.updated)})` : dash },
-              { field: "Sessions started", value: String(saved.used) },
-              { field: "Last used", value: saved.lastUsed ? fmt.ago(saved.lastUsed) : "Never" },
+              { field: "Saved in", value: <Mono className="break-all">{q.data?.file}</Mono>, source: setupSource("id", savedAt), action: q.data?.file ? openInEditor(q.data.file, undefined, "Open file") : undefined },
+              { field: "Created", value: fmt.dateTime(saved.created) || dash, source: setupSource("created", savedAt) },
+              { field: "Last changed", value: saved.updated ? <span title={fmt.ago(saved.updated)}>{fmt.dateTime(saved.updated)}</span> : dash, source: setupSource("updated", savedAt) },
+              {
+                field: "Sessions started",
+                value: saved.used ? String(saved.used) : "None yet",
+                // Counted each time MacBolt started it, and kept in the setups file.
+                source: setupSource("used", savedAt),
+                // Only sessions started since MacBolt began tracing launches are found, so the link promises no number.
+                action: saved.used ? { label: "Show sessions", kind: "nav", to: `/sessions?setup=${fmt.enc(saved.id)}&days=0` } : undefined,
+              },
+              { field: "Last used", value: saved.lastUsed ? <span title={fmt.dateTime(saved.lastUsed)}>{fmt.ago(saved.lastUsed)}</span> : "Never", source: setupSource("lastUsed", savedAt) },
             ]}
           />
           <div className="flex items-center gap-1.5 px-4 py-2">
-            <Button size="xs" variant="outline" onClick={() => void duplicate()}>
-              Duplicate
-            </Button>
-            <Button size="xs" variant="outline" className="border-stop text-stop hover:bg-stop-soft" onClick={() => void remove()}>
-              Delete setup
-            </Button>
+            <ActionButton action={duplicate} onDone={duplicated} />
+            <ActionButton action={remove} onDone={() => navigate("/setups")} />
           </div>
         </Section>
       ) : null}

@@ -25,6 +25,8 @@ export interface RepoRow {
   detached?: boolean;
   head?: string | null;
   upstream?: string | null;
+  /** The upstream is set but no longer exists on the remote; `ahead` and `behind` then say nothing. */
+  upstreamGone?: boolean;
   ahead?: number;
   behind?: number;
   staged?: number;
@@ -69,6 +71,8 @@ export interface BranchRow {
   current: boolean;
   upstream: string | null;
   upstreamGone: boolean;
+  /** Every commit on it is in the default branch (the remote's copy when fetched). */
+  merged?: boolean;
   ahead: number;
   behind: number;
   lastCommitAt: string | null;
@@ -100,6 +104,8 @@ export interface WorktreeRow {
   locked: boolean;
   prunable: boolean;
   main: boolean;
+  /** Changed files in that checkout; null when they were not read (bare, missing or beyond the cap). */
+  changed?: number | null;
 }
 
 export interface RemoteRow {
@@ -116,7 +122,13 @@ export interface RepoDetail extends RepoRow {
   commits: CommitRow[];
   commitDays: { day: string; commits: number }[];
   remotes: RemoteRow[];
+  /** `<common git dir>/config`, tilde form: the source of the remotes. */
   configFile: string | null;
+  /** This checkout's own git folder and its HEAD file, tilde form: the source of the branch. */
+  gitDir?: string | null;
+  headFile?: string | null;
+  /** The shared git folder (refs/remotes, packed-refs, config), tilde form. The same as `gitDir` unless this is a linked worktree. */
+  commonDir?: string | null;
 }
 
 export interface RepoPulls {
@@ -124,6 +136,8 @@ export interface RepoPulls {
   reason?: string;
   fix?: string | null;
   repo?: string;
+  /** Who `gh` is signed in as; null when GitHub could not say. Every open pull request is listed, whoever wrote it. */
+  login?: string | null;
   error?: string;
   pulls: PullRow[];
 }
@@ -171,6 +185,10 @@ export interface PullRow {
   autoMerge: string | null;
   /** True when `project` is a checkout that has this pull request's branch out. */
   checkedOut: boolean;
+  /** The HEAD file of that checkout, tilde form: where `checkedOut` was read. */
+  headFile?: string | null;
+  /** `repos.pulls` only: the signed-in login is asked to review this pull request. */
+  reviewRequested?: boolean;
   updatedAt: string | null;
   createdAt: string | null;
   mergedAt: string | null;
@@ -204,7 +222,55 @@ export interface PullList {
   totals: Partial<Record<PullGroup, number>>;
   /** When GitHub was asked, for an answer MacBolt kept. */
   cachedAt?: string;
+  /** A kept list shown because GitHub could not be reached; `note` says how old it is and what went wrong. */
+  stale?: boolean;
+  note?: string;
   errors?: { group: PullGroup; message: string }[];
+}
+
+/** `pulls.diff`: what a pull request changes, as GitHub has it. One file when `path` is set. */
+export interface PullDiff {
+  available?: boolean;
+  reason?: string;
+  fix?: string;
+  path: string | null;
+  /** The exact gh command: the source. */
+  command: string;
+  patch?: string;
+  truncated?: boolean;
+  withheld?: boolean;
+  note?: string | null;
+  /** Whole diff only: how many files it covers. */
+  files?: number;
+}
+
+/** `repos.commits {id, day?, only?}`: commits beyond the last 50 on HEAD. */
+export interface CommitList {
+  commits: CommitRow[];
+  /** The exact git command: the source. */
+  command: string;
+  day?: string | null;
+  only?: "toPush" | "toPull" | null;
+  truncated: boolean;
+}
+
+/** `repos.show {id, hash}`: one commit, its files and its patch. */
+export interface CommitShow {
+  hash: string;
+  shortHash: string;
+  at: string | null;
+  author: string | null;
+  subject: string;
+  files: { path: string; additions: number | null; deletions: number | null }[];
+  patch: string;
+  truncated: boolean;
+  /** Files whose contents are never shown, left out of the patch. */
+  withheld: number;
+  /** A merge commit: files and patch are against its first parent. */
+  merge?: boolean;
+  /** Why the patch is empty, or how a merge is shown. */
+  note?: string | null;
+  command: string;
 }
 
 export interface CheckRow {
@@ -228,7 +294,10 @@ export interface PullDetail extends PullRow {
   head: string | null;
   fromFork: boolean;
   labels: string[];
+  /** People asked to review, by login. */
   reviewRequests: string[];
+  /** Teams asked to review, by name. */
+  reviewTeams?: string[];
   files: { path: string; additions: number; deletions: number; change: string | null }[];
   commits: { hash: string; subject: string; at: string | null; author: string | null }[];
   checkList: CheckRow[];

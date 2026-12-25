@@ -200,6 +200,61 @@ pub fn looks_secret(text: &str) -> bool {
     })
 }
 
+/// The version tag of a source file the editor opened: the SHA-256 of its bytes, in hex. A save sends it
+/// back so the core can tell when the file changed on disk in between. `None` when it cannot be read.
+pub fn etag_of(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > TEXT_LIMIT {
+        return None;
+    }
+    Some(sha256_hex(&std::fs::read(path).ok()?))
+}
+
+/// SHA-256 as lower-case hex. Written out here because no hashing crate is in the dependency tree, and
+/// `projects::registry` keeps its own copy private.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
 /// Text for the page: the content, or a note that it is withheld.
 pub fn shown_text(path: &Path) -> (Option<String>, Option<String>) {
     match read_text(path) {
@@ -229,8 +284,11 @@ const PROTECTED: &[&str] = &[
 ];
 const ROOT_FILES: &[&str] = &["AGENTS.md", "README.md", "permissions.json", "components.json", "stratarc.toml", "project.json"];
 const DIRECTORIES: &[&str] = &["agents", "hooks", "rules", "skills", "models", "projects", "templates", "scaffolding", "ci"];
+// A credential-shaped name: the word stands alone between dots or underscores (`credentials.json`,
+// `client_secret.json`, a folder named `secrets`). A dash joins words of a name, so `design-tokens.json` and a
+// skill about secret scanning are sources; what they hold is still checked by `looks_secret`.
 static CREDENTIAL_NAME: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[._-])(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)(?:[._-]|$)|^(?:auth|authentication|key|keys)\.(?:json|toml|ya?ml|pem|key)$").unwrap()
+    Regex::new(r"(?i)(?:^|[._])(?:credentials?|secrets?|tokens?|passwords?|private[-_]?key)(?:[._]|$)|^(?:auth|authentication|key|keys)\.(?:json|toml|ya?ml|pem|key)$").unwrap()
 });
 static LOCAL_FILE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(?:^|\.)local\.(?:json|toml|ya?ml)$").unwrap());
 static SOURCE_EXT: Lazy<Regex> = Lazy::new(|| Regex::new(r"\.(?:md|json|toml|sh|py|mjs|js|yaml|yml)$").unwrap());
@@ -373,11 +431,17 @@ pub fn parse_log(text: &str) -> Vec<Commit> {
         .collect()
 }
 
-/// History for the page: commits per day (oldest first) and the newest commits.
+/// The day of a commit on this Mac's calendar. A commit carries its author's offset (often `Z`), so its own
+/// date can be a different day from the one the page shows for it.
+pub fn local_day(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_else(|_| at.chars().take(10).collect())
+}
+
+/// History for the page: commits per local day (oldest first) and the newest commits.
 pub fn history_json(commits: &[Commit]) -> Value {
     let mut days: BTreeMap<String, u64> = BTreeMap::new();
     for c in commits {
-        *days.entry(c.at[..10].to_string()).or_default() += 1;
+        *days.entry(local_day(&c.at)).or_default() += 1;
     }
     json!({
         "total": commits.len(),
@@ -481,6 +545,35 @@ mod tests {
     }
 
     #[test]
+    fn history_counts_commits_by_local_day() {
+        let at = "2026-11-22T04:58:08Z";
+        let local = chrono::DateTime::parse_from_rfc3339(at).unwrap().with_timezone(&chrono::Local).format("%Y-%m-%d").to_string();
+        assert_eq!(local_day(at), local);
+        let h = history_json(&[Commit { hash: "abcdef1234".into(), at: at.into(), author: "a".into(), subject: "s".into() }]);
+        assert_eq!(h["byDay"][0]["day"], json!(local));
+        assert_eq!(local_day("not a date"), "not a date");
+    }
+
+    #[test]
+    fn a_word_inside_a_dashed_name_is_not_a_credential() {
+        // Sources whose names only mention the word.
+        assert!(approved("skills/implementing-secret-scanning-with-tools/SKILL.md"));
+        assert!(approved("hooks/private-repo-secret-pre-tool-use.sh"));
+        assert!(approved("projects/roots/example/design/design-tokens.json"));
+        assert!(approved("rules/secret-protection.md"));
+        assert!(approved("skills/token-budget/SKILL.md"));
+        // Credential-shaped names stay refused.
+        assert!(!approved("skills/x/credentials.json"));
+        assert!(!approved("skills/x/secrets.json"));
+        assert!(!approved("skills/x/token.json"));
+        assert!(!approved("skills/x/client_secret.json"));
+        assert!(!approved("skills/x/app.secrets.json"));
+        assert!(!approved("skills/secrets/SKILL.md"));
+        assert!(!approved("hooks/settings.local.json"));
+        assert!(!approved("hooks/auth.json"));
+    }
+
+    #[test]
     fn spots_credentials_and_lets_references_through() {
         assert!(looks_secret("token = \"abcdefghijklmnop1234\""));
         assert!(looks_secret("x\n-----BEGIN OPENSSH PRIVATE KEY-----\n"));
@@ -520,6 +613,18 @@ mod tests {
         assert_eq!(h["byDay"][1]["commits"], 2);
         assert_eq!(h["recent"][0]["hash"], "aaaaaaa");
         assert_eq!(line_delta("a\nb\nc\n", "a\nc\nd\ne\n"), (1, 2));
+    }
+
+    #[test]
+    fn etag_is_the_sha256_of_the_bytes() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(etag_of(&file).as_deref(), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert!(etag_of(&dir.path().join("missing.md")).is_none());
+        assert!(etag_of(dir.path()).is_none());
     }
 
     #[test]

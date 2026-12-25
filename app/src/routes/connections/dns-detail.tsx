@@ -1,12 +1,12 @@
 import { useMemo } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Actions, DataTable, Empty, FieldTable, Flow, Go, Loading, Mono, Page, Problem, Section, Status, fmt, useCall,
   type ActionDef, type Column, type FieldRow, type FlowEdge, type FlowNode,
 } from "@/components/bolt";
 import { filled } from "../filled";
 import { RecordDialog } from "./record-dialog";
-import { ProjectLink } from "./shared";
+import { Anchor, ProjectLink, ProviderLink, Source, providerAccountTo, useFilters, useScrollToHash } from "./shared";
 import type { DnsRecord, RecordList } from "./types";
 
 const crumbs = [{ to: "/dns", label: "Domains and DNS" }];
@@ -35,15 +35,17 @@ export function purpose(r: DnsRecord): string {
 
 export function DomainScreen() {
   const domain = fmt.dec(useParams().domain).toLowerCase();
-  const [search, setSearch] = useSearchParams();
+  const navigate = useNavigate();
+  const { get, set } = useFilters();
   const q = useCall<RecordList>("dns.records", { domain });
   const d = q.data;
   const row = d?.domain;
   const provider = d?.provider ?? null;
   const canEdit = !!d?.available && !!provider?.canEdit;
-  const opened = search.get("record");
+  const opened = get("record");
   const editing: DnsRecord | "new" | null = !canEdit || !opened ? null : opened === "new" ? "new" : (d?.records.find((r) => r.id === opened) ?? null);
   const here = `/dns/${fmt.enc(domain)}`;
+  useScrollToHash(!!row);
 
   const recordColumns = useMemo<Column<DnsRecord>[]>(
     () => [
@@ -123,24 +125,45 @@ export function DomainScreen() {
     );
   }
 
+  // Where each box of the chain leads: a provider to its account record, the Vercel project and the folder to theirs, the answer to the public records.
+  const pick = (node: string) => {
+    if (node === "registrar") navigate(row.registrarId ? providerAccountTo(row.registrarId) : "/dns");
+    else if (node === "dns") navigate(row.dnsHostId ? providerAccountTo(row.dnsHostId) : `${here}#public`);
+    else if (node === "answer") navigate(`${here}#public`);
+    else if (node === "vercel" && row.vercelProjectId) navigate(`/vercel/${fmt.enc(row.vercelProjectId)}`);
+    else if (node === "local" && row.project) navigate(`/projects/${fmt.enc(row.project)}`);
+  };
+
   const addKey: ActionDef | undefined = d.addKey && provider?.usesKey ? { label: `Add ${provider.name} API key`, kind: "nav", to: `/dns?key=${d.addKey}`, tone: "primary" } : undefined;
+  const registrarWith = d.registrarWith ? <Mono>{d.registrarWith}</Mono> : undefined;
+  const nsWith = row.nameserversWith ? <Mono>{row.nameserversWith}</Mono> : undefined;
+  const providersWith = <Mono>{d.projectsWith ?? "vercel api '/v9/projects?limit=100'"}</Mono>;
   const fields: FieldRow[] = [
-    { field: "Registrar", value: row.registrar ?? "Not read, so the renewal date is not known either", source: row.registrar ? `${row.registrar} API` : undefined },
-    ...(!row.registrar ? [] : [{
-      field: "Renews",
-      value: row.expires ? (
-        <span>
-          {fmt.day(row.expires)} {row.daysLeft != null ? <Status tone={row.renewSoon ? "warn" : "none"}>{row.daysLeft < 0 ? "expired" : `in ${row.daysLeft} days`}</Status> : null}
-        </span>
-      ) : (
-        "The registrar did not say"
-      ),
-      source: `${row.registrar} API`,
+    {
+      field: "Registrar",
+      value: row.registrar ? <ProviderLink id={row.registrarId} name={row.registrar} /> : "Not read, so the renewal date is not known either",
+      source: row.registrar ? registrarWith : <span>none of the stored keys is for its registrar</span>,
+      action: !row.registrar && addKey ? addKey : undefined,
     },
-    { field: "Auto-renew", value: row.autoRenew == null ? "Unknown" : row.autoRenew ? "On" : "Off", source: `${row.registrar} API` }]),
-    { field: "DNS at", value: row.dnsHost ?? "Unknown", source: "name servers" },
-    { field: "Name servers", value: row.nameservers.length ? <Mono>{row.nameservers.join(", ")}</Mono> : "None reported", source: row.sources.join(", ") },
-    { field: "Status", value: row.status ?? "", source: row.sources.join(", ") },
+    ...(!row.registrar
+      ? []
+      : [
+          {
+            field: "Renews",
+            value: row.expires ? (
+              <span>
+                {fmt.day(row.expires)} {row.daysLeft != null ? <Status tone={row.renewSoon ? "warn" : "none"}>{row.daysLeft < 0 ? "expired" : `in ${row.daysLeft} days`}</Status> : null}
+              </span>
+            ) : (
+              "The registrar did not say"
+            ),
+            source: registrarWith,
+          },
+          { field: "Auto-renew", value: row.autoRenew == null ? "Unknown" : row.autoRenew ? "On" : "Off", source: registrarWith },
+        ]),
+    { field: "DNS at", value: row.dnsHostId ? <ProviderLink id={row.dnsHostId} name={row.dnsHost} /> : (row.dnsHost ?? "Unknown"), source: nsWith },
+    { field: "Name servers", value: row.nameservers.length ? <Mono>{row.nameservers.join(", ")}</Mono> : "None reported", source: nsWith },
+    ...(row.status ? [{ field: "Status", value: row.status, source: registrarWith ?? <span className="flex flex-wrap gap-x-2">{row.sources.map((s) => <ProviderLink key={s} id={s} />)}</span> }] : []),
     {
       field: "Vercel project",
       value: row.vercelProjects.length ? (
@@ -151,13 +174,29 @@ export function DomainScreen() {
             </Go>
           ))}
         </span>
+      ) : row.projectsRead === false ? (
+        "Not known: the Vercel projects were not read"
       ) : (
-        row.projectsRead === false ? "Not known: the Vercel projects were not read" : "No Vercel project uses this domain"
+        "No Vercel project uses this domain"
       ),
-      source: "vercel api /v9/projects",
+      source: providersWith,
     },
-    { field: "Local project", value: row.project ? <ProjectLink project={row.project} name={row.projectName} /> : row.projectsRead === false ? "Not known" : "None linked", source: row.project ? ".vercel/project.json" : undefined },
-    { field: "Reported by", value: row.sources.join(", ") },
+    {
+      field: "Local project",
+      value: row.project ? <ProjectLink project={row.project} name={row.projectName} /> : row.projectsRead === false ? "Not known" : "None linked",
+      source: row.linkSource ? <Source of={row.linkSource} project={row.project} /> : row.project ? <Mono>.vercel/project.json</Mono> : undefined,
+    },
+    {
+      field: "Reported by",
+      value: (
+        <span className="flex flex-wrap gap-x-3">
+          {row.sources.map((s) => (
+            <ProviderLink key={s} id={s} />
+          ))}
+        </span>
+      ),
+      source: <Mono>dns.domains</Mono>,
+    },
   ];
   const pageActions: ActionDef[] = [
     ...(canEdit ? [{ label: "Add record", kind: "nav", to: `${here}?record=new`, tone: "primary" } as ActionDef] : addKey ? [addKey] : []),
@@ -174,44 +213,58 @@ export function DomainScreen() {
       <Section title="Domain" note={`Read ${fmt.ago(d.readAt)}`}>
         <FieldTable rows={fields} />
       </Section>
-      <Section title="From registrar to project">
-        <Flow nodes={flow.nodes} edges={flow.edges} height={160} />
+      <Section title="From registrar to project" note="Pick a box to go to it">
+        <Flow nodes={flow.nodes} edges={flow.edges} height={160} onPick={pick} />
       </Section>
-      <Section
-        title={provider ? `Records at ${provider.name}` : "Records"}
-        note={d.available ? `${d.records.length} records${canEdit ? " · changes are sent after you confirm" : provider?.whyNot ? " · read only" : ""}` : undefined}
-      >
-        {d.available ? (
-          <>
-            {provider && !provider.canEdit && provider.whyNot ? <div className="border-b border-hair px-4 py-1.5 text-xs text-mute">{provider.whyNot}</div> : null}
-            <DataTable
-              rows={d.records}
-              columns={filled(d.records, recordColumns)}
-              rowKey={(r) => r.id}
-              rowTo={canEdit ? (r) => (r.editable ? `${here}?record=${fmt.enc(r.id)}` : undefined) : undefined}
-              initialSort={{ key: "name" }}
-              empty={{
-                title: `${provider?.name ?? "The provider"} has no records for ${row.domain}`,
-                action: canEdit ? { label: "Add record", kind: "nav", to: `${here}?record=new`, tone: "primary" } : undefined,
-              }}
-            />
-          </>
-        ) : (
-          <Empty title={d.reason ?? "The records could not be read"} body={d.fix ?? undefined} action={addKey} />
-        )}
-      </Section>
-      <Section title="What the public DNS answers now" note={<Mono>dig +noall +answer {row.domain} …</Mono>}>
-        <DataTable
-          rows={d.public}
-          columns={filled(d.public, publicColumns)}
-          rowKey={(r) => r.id}
-          searchable={false}
-          empty={{ title: `${row.domain} has no public records`, body: "The domain does not resolve, or this Mac is offline." }}
-        />
-      </Section>
-      {provider && canEdit ? (
-        <RecordDialog domain={row.domain} provider={provider} record={editing} onClose={() => setSearch({}, { replace: true })} />
-      ) : null}
+      <Anchor id="records">
+        <Section
+          title={provider ? `Records at ${provider.name}` : "Records"}
+          note={
+            d.available ? (
+              <span>
+                {`${d.records.length} records${canEdit ? " · changes are sent after you confirm" : provider?.whyNot ? " · read only" : ""}`}
+                {d.recordsWith ? (
+                  <>
+                    {" · "}
+                    <Mono>{d.recordsWith}</Mono>
+                  </>
+                ) : null}
+              </span>
+            ) : undefined
+          }
+        >
+          {d.available ? (
+            <>
+              {provider && !provider.canEdit && provider.whyNot ? <div className="border-b border-hair px-4 py-1.5 text-xs text-mute">{provider.whyNot}</div> : null}
+              <DataTable id="dns.records"
+                rows={d.records}
+                columns={filled(d.records, recordColumns)}
+                rowKey={(r) => r.id}
+                rowTo={canEdit ? (r) => (r.editable ? `${here}?record=${fmt.enc(r.id)}` : undefined) : undefined}
+                initialSort={{ key: "name" }}
+                empty={{
+                  title: `${provider?.name ?? "The provider"} has no records for ${row.domain}`,
+                  action: canEdit ? { label: "Add record", kind: "nav", to: `${here}?record=new`, tone: "primary" } : undefined,
+                }}
+              />
+            </>
+          ) : (
+            <Empty title={d.reason ?? "The records could not be read"} body={d.fix ?? undefined} action={addKey} />
+          )}
+        </Section>
+      </Anchor>
+      <Anchor id="public">
+        <Section title="What the public DNS answers now" note={<Mono>{d.publicWith}</Mono>}>
+          <DataTable id="dns.public"
+            rows={d.public}
+            columns={filled(d.public, publicColumns)}
+            rowKey={(r) => r.id}
+            searchable={false}
+            empty={{ title: `${row.domain} has no public records`, body: "The domain does not resolve, or this Mac is offline." }}
+          />
+        </Section>
+      </Anchor>
+      {provider && canEdit ? <RecordDialog domain={row.domain} provider={provider} record={editing} onClose={() => set({ record: null }, true)} /> : null}
     </Page>
   );
 }

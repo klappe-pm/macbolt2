@@ -179,6 +179,8 @@ impl Prices {
             "reason": if self.available { Value::Null } else { json!(format!("No price files were found in {}", util::tilde(&self.dir))) },
             "fix": if self.available { Value::Null } else { json!("Add a <provider>.json file with a pricing block per model, then rebuild.") },
             "source": util::tilde(&self.dir),
+            // False until the operator makes the folder: the page then says so instead of offering to open it.
+            "dirExists": self.dir.is_dir(),
             "files": self.files,
             "cacheWriteRule": "Cache writes are costed at the plain input price, because the price files have no cache-write price. The real charge for them may be higher.",
             "basis": "API-equivalent estimate. Sessions on a subscription plan are not billed per token.",

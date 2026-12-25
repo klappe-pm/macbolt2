@@ -5,6 +5,8 @@ import { PartScreen } from "./part";
 import { ProjectComponents, ProjectLint, ProjectSummary, ProjectTokens } from "./project";
 import { ReleaseScreen, ReleasesScreen } from "./releases";
 
+export { datasets } from "./datasets";
+
 /** Design system screens: which projects use it, on which release, and what each one's tokens are. */
 export const routes: RouteObject[] = [
   { path: "/components", element: <Overview /> },

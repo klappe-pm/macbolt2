@@ -111,13 +111,34 @@ pub struct Port {
     pub port: u16,
     /// Every address it listens on, such as "127.0.0.1" or "*".
     pub addresses: Vec<String>,
-    /// Listening on all interfaces: other machines on the network can reach it.
+    /// Listening on any address that is not loopback (all interfaces, a LAN, VPN or Tailscale
+    /// address): other machines can reach it.
     pub exposed: bool,
     pub url: String,
 }
 
+fn is_loopback(a: &str) -> bool {
+    let a = a.trim_start_matches('[').trim_end_matches(']');
+    a == "localhost" || a == "::1" || a.starts_with("127.") || a.starts_with("::ffff:127.")
+}
+
+fn is_wildcard(a: &str) -> bool {
+    a == "*" || a == "0.0.0.0" || a == "[::]" || a == "::"
+}
+
 fn is_exposed(addresses: &[String]) -> bool {
-    addresses.iter().any(|a| a == "*" || a == "0.0.0.0" || a == "[::]" || a == "::")
+    addresses.iter().any(|a| !is_loopback(a))
+}
+
+/// localhost answers when it listens on loopback or everywhere; a bind to one address only answers there.
+fn url_of(port: u16, addresses: &[String]) -> String {
+    match addresses.iter().find(|a| !is_loopback(a) && !is_wildcard(a)) {
+        Some(host) if !addresses.iter().any(|a| is_loopback(a) || is_wildcard(a)) => {
+            let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+            format!("http://{host}:{port}")
+        }
+        _ => format!("http://localhost:{port}"),
+    }
 }
 
 /// Parses `lsof -nP -iTCP -sTCP:LISTEN -F pcn`: "p" starts a process, "c" names it, "n" gives "host:port".
@@ -150,6 +171,7 @@ pub fn parse_listeners(text: &str) -> HashMap<u32, Vec<Port>> {
         ports.sort_by_key(|p| p.port);
         for p in ports.iter_mut() {
             p.exposed = is_exposed(&p.addresses);
+            p.url = url_of(p.port, &p.addresses);
         }
     }
     map
@@ -302,6 +324,24 @@ pub struct Snapshot {
     pub sessions: HashMap<u32, AgentSession>,
     pub uid: u32,
     pub home: String,
+    /// False when the working-folder read failed: servers are then kept without a folder instead of dropped.
+    pub cwd_read: bool,
+    /// Reads that did not finish, in plain words. The page shows them beside the lists; an empty list is
+    /// not called empty while one of its sources is missing.
+    pub problems: Vec<String>,
+}
+
+/// Where each fact in a `running.*` answer comes from. The page shows these as the source of each field.
+pub fn sources() -> Value {
+    json!({
+        "ports": "lsof -nP -iTCP -sTCP:LISTEN",
+        "processes": "ps -axww",
+        "folders": "lsof -a -d cwd",
+        "sessions": "~/.claude/sessions/<pid>.json",
+        "projects": "the working folder, matched to your project folders",
+        "env": "ps -E (names only, values are never read into MacBolt)",
+        "files": "lsof -nP -p <pid>",
+    })
 }
 
 impl Snapshot {
@@ -319,17 +359,39 @@ impl Snapshot {
         );
         let ps: HashMap<u32, Ps> = parse_ps(&ps_out?.stdout).into_iter().map(|p| (p.pid, p)).collect();
         let args = parse_args(&args_out?.stdout);
-        // lsof exits 1 when nothing listens; that is an empty list, not a failure.
-        let listeners = lsof_out.map(|o| parse_listeners(&o.stdout)).unwrap_or_default();
+        let mut problems = Vec::new();
+        // lsof exits 1 when nothing listens; that is an empty list, not a failure. Not finishing is.
+        let listeners = match lsof_out {
+            Ok(o) => parse_listeners(&o.stdout),
+            Err(e) => {
+                problems.push(format!("Listening ports could not be read ({e}), so no server is shown. Try again in a moment."));
+                HashMap::new()
+            }
+        };
         let uid = common::my_uid();
-        let mut snap = Snapshot { ps, args, listeners, cwds: HashMap::new(), sessions: agent_sessions(&util::home().join(".claude")), uid, home: util::home().to_string_lossy().to_string() };
+        let mut snap = Snapshot {
+            ps,
+            args,
+            listeners,
+            cwds: HashMap::new(),
+            sessions: agent_sessions(&util::home().join(".claude")),
+            uid,
+            home: util::home().to_string_lossy().to_string(),
+            cwd_read: true,
+            problems,
+        };
         let mut wanted: BTreeSet<u32> = snap.listeners.keys().copied().filter(|pid| snap.mine(*pid)).collect();
         wanted.extend(snap.ps.values().filter(|p| p.uid == uid && snap.agent(p.pid).is_some()).map(|p| p.pid));
         wanted.extend(extra.iter().copied().filter(|pid| snap.mine(*pid)));
         if !wanted.is_empty() {
             let list = wanted.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-            if let Ok(out) = util::run(LSOF, &["-a", "-d", "cwd", "-p", &list, "-F", "pn"], None, 8) {
-                snap.cwds = parse_cwds(&out.stdout);
+            // lsof exits 1 when one of the pids has ended since `ps` ran; what it printed for the rest still counts.
+            match util::run(LSOF, &["-a", "-d", "cwd", "-p", &list, "-F", "pn"], None, 8) {
+                Ok(out) => snap.cwds = parse_cwds(&out.stdout),
+                Err(e) => {
+                    snap.cwd_read = false;
+                    snap.problems.push(format!("Working folders could not be read ({e}), so every listening program of yours is shown as a server, without its folder or project."));
+                }
             }
         }
         Ok(snap)
@@ -361,6 +423,8 @@ impl Snapshot {
             // A program started from the home folder or the root is usually an app, not a project's server.
             match self.cwds.get(&pid).map(|s| s.as_str()) {
                 Some(cwd) if cwd != "/" && cwd != self.home => return "server",
+                // The folders could not be read at all: better a server without a folder than no server.
+                None if !self.cwd_read => return "server",
                 _ => {}
             }
         }
@@ -462,12 +526,19 @@ pub fn list(_args: &Value) -> Result<Value> {
         "agents": agents,
         "counts": { "servers": servers.len(), "agents": agents.len(), "exposed": exposed },
         "readAt": common::started_iso(0),
-        "sources": {
-            "ports": "lsof -nP -iTCP -sTCP:LISTEN",
-            "processes": "ps -axww",
-            "folders": "lsof -a -d cwd",
-        },
+        "sources": sources(),
+        "problems": snap.problems,
     }))
+}
+
+/// The coding agents running now, as `running.list` lists them. For the agents domain, which joins them
+/// with hook events. Empty when `ps` could not be read: that domain says so from its own sources.
+pub fn agent_rows() -> Vec<Proc> {
+    let (snap, projects) = rayon::join(|| Snapshot::read(&[]), ProjectIndex::load);
+    match snap {
+        Ok(snap) => snap.rows(&projects).1,
+        Err(_) => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -668,7 +739,69 @@ pub fn get(args: &Value) -> Result<Value> {
         "envSource": "ps -E (names only, values are never read into MacBolt)",
         "logHints": log_hints,
         "readAt": common::started_iso(0),
+        "sources": sources(),
+        "problems": snap.problems,
     }))
+}
+
+/// Opens a terminal in the folder a process runs in. The folder comes from `lsof`, never from the page.
+/// Any process of yours that has a folder qualifies, a plain child or parent included: the detail screen offers it.
+fn open_folder_in(args: &Value, p: &Proc) -> Result<Value> {
+    let Some(cwd) = p.cwd.as_deref() else {
+        return Err(anyhow!("The folder {} runs in is not known, so there is nothing to open.", p.name));
+    };
+    let dir = std::path::Path::new(cwd);
+    let preview = util::terminal_preview(dir, None);
+    if let Some(v) = util::guard(args, &preview) {
+        return Ok(v);
+    }
+    let out = util::open_in_terminal(dir, None, "running")?;
+    Ok(util::done(&format!("Opened a terminal in {}", util::tilde(dir)), Some(&out)))
+}
+
+pub fn open_folder(args: &Value) -> Result<Value> {
+    let pid = pid_arg(args)?;
+    // `extra` makes sure this pid's folder is read even when it is neither a server nor an agent.
+    let (snap, projects) = rayon::join(|| Snapshot::read(&[pid]), ProjectIndex::load);
+    let snap = snap?;
+    let Some(p) = snap.row(pid, &projects) else {
+        return Err(anyhow!("Process {pid} is no longer running."));
+    };
+    if !snap.mine(pid) {
+        return Err(anyhow!("{} belongs to the system, so its folder is not opened.", p.name));
+    }
+    open_folder_in(args, &p)
+}
+
+/// Opens one of the files a process writes to, with the Mac's default app. Only a path `lsof` just listed
+/// for that process is accepted, and a terminal device is not a file to open.
+fn open_log_in(args: &Value, p: &Proc, hints: &[OpenFile]) -> Result<Value> {
+    let want: String = util::arg(args, "path")?;
+    let Some(hint) = hints.iter().find(|h| h.path == want && !h.path.starts_with("/dev/")) else {
+        return Err(anyhow!("{} is not writing to {want} any more, so it was not opened.", p.name));
+    };
+    util::check_open(&hint.path)?;
+    let preview = Preview { effect: format!("Opens {} of {}.", hint.label.to_lowercase(), p.name), command: util::shell_line("open", &[&hint.path]), cwd: None, destructive: false };
+    if let Some(v) = util::guard(args, &preview) {
+        return Ok(v);
+    }
+    let out = util::open_with(&hint.path, None)?;
+    Ok(util::done(&format!("Opened {}", hint.display), Some(&out)))
+}
+
+pub fn open_log(args: &Value) -> Result<Value> {
+    let pid = pid_arg(args)?;
+    let (snap, projects) = rayon::join(|| Snapshot::read(&[pid]), ProjectIndex::load);
+    let snap = snap?;
+    let Some(p) = snap.row(pid, &projects) else {
+        return Err(anyhow!("Process {pid} is no longer running."));
+    };
+    if !snap.mine(pid) {
+        return Err(anyhow!("{} belongs to the system, so its files cannot be read.", p.name));
+    }
+    let pid_text = pid.to_string();
+    let out = util::run(LSOF, &["-nP", "-p", &pid_text, "-F", "ftn"], None, 5)?;
+    open_log_in(args, &p, &parse_log_hints(&out.stdout))
 }
 
 fn stop_preview(p: &Proc) -> Preview {
@@ -721,8 +854,8 @@ fn open_in(args: &Value, rows: &[Proc]) -> Result<Value> {
         Some(want) => p.ports.iter().find(|x| x.port == want).ok_or_else(|| anyhow!("{} does not listen on port {want}.", p.name))?,
         None => p.ports.first().ok_or_else(|| anyhow!("{} does not listen on a port, so there is nothing to open.", p.name))?,
     };
-    // The address is built here from the port lsof reported, never taken from the page.
-    let url = format!("http://localhost:{}", port.port);
+    // The address is built here from what lsof reported, never taken from the page.
+    let url = port.url.clone();
     let preview = Preview { effect: format!("Opens {url} in your browser."), command: util::shell_line("open", &[&url]), cwd: None, destructive: false };
     if let Some(v) = util::guard(args, &preview) {
         return Ok(v);
@@ -781,6 +914,18 @@ garbage line
     }
 
     #[test]
+    fn a_bind_to_one_lan_address_is_reachable_and_opens_at_that_address() {
+        let map = parse_listeners("p500\ncnode\nn192.168.1.154:3000\np501\ncnode\nn[fd7a:115c::1]:4000\np502\ncnode\nn100.64.0.2:5000\nn127.0.0.1:5000\n");
+        assert!(map[&500][0].exposed);
+        assert_eq!(map[&500][0].url, "http://192.168.1.154:3000");
+        assert!(map[&501][0].exposed);
+        assert_eq!(map[&501][0].url, "http://[fd7a:115c::1]:4000");
+        // Also on loopback: localhost answers, and it is still reachable from the network.
+        assert!(map[&502][0].exposed);
+        assert_eq!(map[&502][0].url, "http://localhost:5000");
+    }
+
+    #[test]
     fn parses_working_folders() {
         let map = parse_cwds("p12\nfcwd\nn/Users/k/projects/a\np13\nfcwd\nn/\n");
         assert_eq!(map[&12], "/Users/k/projects/a");
@@ -825,7 +970,33 @@ garbage line
         let args = parse_args("  501 claude --resume\n  503 node /p/web/node_modules/vite/bin/vite.js\n  504 claude --print\n  601 node server.js\n  603 /p/web/node_modules/pg/bin/postgres -D /tmp/data\n");
         let listeners = parse_listeners("p501\ncclaude\nn127.0.0.1:50594\np503\ncnode\nn*:5173\np600\ncSpotify\nn*:57621\np601\ncnode\nn127.0.0.1:8080\np602\nchttpd\nn*:80\np603\ncpostgres\nn127.0.0.1:5744\np604\ncchrome-headless-shell\nn127.0.0.1:55372\n");
         let cwds = parse_cwds("p501\nn/p/web\np503\nn/p/web/apps/site\np504\nn/p/web\np600\nn/\np601\nn/Users/me\np603\nn/tmp/data\np604\nn/p/web\n");
-        Snapshot { ps: ps.into_iter().map(|p| (p.pid, p)).collect(), args, listeners, cwds, sessions: HashMap::from([(501, AgentSession { id: "s-1".into(), name: Some("Fix the cart".into()), status: Some("busy".into()) }), (503, AgentSession { id: "stale".into(), name: None, status: None })]), uid: 501, home: "/Users/me".into() }
+        Snapshot {
+            ps: ps.into_iter().map(|p| (p.pid, p)).collect(),
+            args,
+            listeners,
+            cwds,
+            sessions: HashMap::from([(501, AgentSession { id: "s-1".into(), name: Some("Fix the cart".into()), status: Some("busy".into()) }), (503, AgentSession { id: "stale".into(), name: None, status: None })]),
+            uid: 501,
+            home: "/Users/me".into(),
+            cwd_read: true,
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn keeps_servers_when_the_folder_read_failed() {
+        let mut snap = snapshot();
+        snap.cwds.clear();
+        // Folders read fine but came back empty: a listener with no folder is an app, not a project's server.
+        assert_eq!(snap.rows(&ProjectIndex::from_paths(&["/p/web"])).0.len(), 0);
+        snap.cwd_read = false;
+        snap.problems.push("Working folders could not be read".into());
+        let (servers, _) = snap.rows(&ProjectIndex::from_paths(&["/p/web"]));
+        // The read failed: the servers stay, without a folder, and the database still finds its project from its program path.
+        // 601 (a listener started from the home folder) is shown too: without folders there is no telling it from a project's server.
+        assert_eq!(servers.iter().map(|s| s.pid).collect::<Vec<_>>(), vec![503, 603, 601]);
+        assert_eq!(servers[0].cwd, None);
+        assert_eq!(servers[1].project.as_deref(), Some("/p/web"));
     }
 
     #[test]
@@ -947,5 +1118,45 @@ garbage line
         assert_eq!(v["preview"]["destructive"], false);
         assert!(open_in(&json!({ "id": "9999999", "port": 22 }), &rows).is_err());
         assert!(open_in(&json!({ "id": "777" }), &rows).is_err());
+    }
+
+    #[test]
+    fn open_folder_uses_the_folder_lsof_saw() {
+        let rows = fake_rows();
+        let v = open_folder_in(&json!({ "pid": 9_999_999 }), &rows[0]).unwrap();
+        assert_eq!(v["preview"]["command"], "cd /p/web/apps/site");
+        assert_eq!(v["preview"]["destructive"], false);
+        // A plain process (a child reached from the detail screen) with a folder opens too: it need not be a server.
+        let mut child = rows[0].clone();
+        child.pid = 777;
+        child.kind = "process".into();
+        child.ports.clear();
+        child.port = None;
+        child.cwd = Some("/p/web".into());
+        let v = open_folder_in(&json!({ "pid": 777 }), &child).unwrap();
+        assert_eq!(v["preview"]["command"], "cd /p/web");
+        // No folder known: refused before any preview.
+        let mut no_cwd = rows[0].clone();
+        no_cwd.cwd = None;
+        assert!(open_folder_in(&json!({ "pid": 9_999_999 }), &no_cwd).is_err());
+    }
+
+    #[test]
+    fn open_log_accepts_only_files_the_process_has_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dev.log");
+        std::fs::write(&log, "hello\n").unwrap();
+        let log_text = log.to_string_lossy().to_string();
+        let rows = fake_rows();
+        let hints = parse_log_hints(&format!("p77\nf1\ntREG\nn{log_text}\nf2\ntCHR\nn/dev/ttys003\nf9\ntREG\nn/p/web/server.log\n"));
+        assert_eq!(hints.len(), 3);
+        let v = open_log_in(&json!({ "id": "9999999", "path": log_text }), &rows[0], &hints).unwrap();
+        assert_eq!(v["preview"]["command"], format!("open {}", util::shell_quote(&log_text)));
+        assert_eq!(v["preview"]["destructive"], false);
+        // A terminal device, a file the process does not have open, and a log that no longer exists are all refused.
+        assert!(open_log_in(&json!({ "path": "/dev/ttys003" }), &rows[0], &hints).is_err());
+        assert!(open_log_in(&json!({ "path": "/etc/passwd" }), &rows[0], &hints).is_err());
+        assert!(open_log_in(&json!({ "path": "/p/web/server.log" }), &rows[0], &hints).is_err());
+        assert!(open_log_in(&json!({}), &rows[0], &hints).is_err());
     }
 }

@@ -1,24 +1,38 @@
 import type { RouteObject } from "react-router-dom";
 import { Page, Empty } from "@/components/bolt";
 import { ALL_ITEMS } from "@/app/nav";
-import { routes as projects } from "./projects";
-import { routes as running } from "./running";
-import { routes as changes } from "./changes";
-import { routes as sessions } from "./sessions";
-import { routes as config } from "./config";
-import { routes as usage } from "./usage";
-import { routes as spaces } from "./spaces";
-import { routes as connections } from "./connections";
-import { routes as planning } from "./planning";
-import { routes as designsystem } from "./designsystem";
-import { routes as library } from "./library";
-import { routes as overview } from "./overview";
+import type { Dataset } from "@/lib/datasets";
+import * as projects from "./projects";
+import * as running from "./running";
+import * as changes from "./changes";
+import * as sessions from "./sessions";
+import * as config from "./config";
+import * as usage from "./usage";
+import * as spaces from "./spaces";
+import * as connections from "./connections";
+import * as planning from "./planning";
+import * as designsystem from "./designsystem";
+import * as library from "./library";
+import * as overview from "./overview";
+import * as views from "./views";
+import * as agents from "./agents";
+import * as deps from "./deps";
+import * as reports from "./reports";
 
-/** Every screen, gathered from the domains. Owned by the foundation. */
-export const built: RouteObject[] = [
-  ...overview, ...planning, ...spaces, ...projects, ...sessions, ...running, ...changes,
-  ...config, ...usage, ...designsystem, ...connections, ...library,
+/** Every domain. Owned by the foundation. Each exports `routes` and may export `datasets`. */
+const DOMAINS: { routes: RouteObject[]; datasets?: Dataset[] }[] = [
+  overview, planning, views, spaces, projects, sessions, agents, running, changes,
+  config, usage, designsystem, deps, connections, library, reports,
 ];
+
+/** Every screen, gathered from the domains. */
+export const built: RouteObject[] = DOMAINS.flatMap((d) => d.routes);
+
+/** Every dataset, gathered from the domains. A view's panels pick from this list. */
+export const DATASETS: Dataset[] = DOMAINS.flatMap((d) => d.datasets ?? []);
+
+/** A dataset by id, or undefined. */
+export const datasetById = (id: string): Dataset | undefined => DATASETS.find((d) => d.id === id);
 
 function NotBuilt({ label }: { label: string }) {
   return (

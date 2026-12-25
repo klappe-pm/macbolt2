@@ -9,7 +9,7 @@ MacBolt is a Tauri 2 app: a Rust core that reads this Mac and runs confirmed act
 | `crates/bolt-core/` | All logic. No UI code. One module per domain in `src/domains/`. |
 | `crates/bolt-core/src/util.rs` | Shared helpers: `run`, `run_with_input`, `guard`, `Preview`, `find_repos`, `data_dir`, `arg`, `open_in_terminal`, `open_in_editor`, `write_private`, `write_keeping_mode`, `secret_set`, `app_version`. |
 | `crates/bolt-core/src/bin/boltctl.rs` | Runs any command from the terminal and prints JSON. `-` as the arguments reads them from standard input. |
-| `src-tauri/` | The window. Exposes one command, `call`, to the page. |
+| `src-tauri/` | The window. Exposes two commands to the page: `call` (any core command) and `notify` (a macOS notification). Closing the window hides it; only Quit ends the process. Registers the `shortcut` setting (a combination such as `option+space`) with the system through the global-shortcut plugin, from Rust only, so the page gets no shortcut permission; it re-reads the setting every five seconds. |
 | `src/components/bolt/` | Shared parts: `Page`, `Section`, `DataTable`, `FieldTable`, `ActionButton`, `Bars`, `Lines`, `Donut`, `Flow`, `CodeEditor`, `DiffView`, `Empty`, `Problem`, `Loading`. |
 | `src/components/ui/` | shadcn/ui parts. |
 | `src/lib/` | `api.ts` (`call`, `useCall`), `actions.tsx` (launch guard, confirm), `store.ts` (context, sidebar, theme), `format.ts`. |
@@ -71,7 +71,7 @@ A link the core sends (`to`) is a path from the routes below, with ids encoded t
 
 ## Find
 
-The palette (Command-K) lists screens, projects and contexts itself, and asks `overview.search {q}` for the rest from two characters on: sessions, pull requests, plan items, to-dos, commands, spaces, setups and prompts, each with the screen it opens. While an overview answer has a note with the problem "still reading", the page asks again after 2.5 seconds.
+The palette (Command-K) lists screens, projects and contexts itself, and asks `overview.search {q}` for the rest from two characters on: sessions, pull requests, plan items, to-dos, commands, spaces, setups, prompts, repositories and branches, running servers and their ports, containers, background jobs, skills, rules, hooks, agent files, accounts and domains, each with the screen it opens. While an overview answer has a note with the problem "still reading", the page asks again after 2.5 seconds.
 
 ## Sidebar paths
 
@@ -106,3 +106,288 @@ These only show in the packaged app, never in tests or the browser preview:
 ## Component control
 
 `designsystem/control.rs` runs `component-control/src/cli.mjs` from the shared-components checkout and accepts only answers marked `component-control/1`. A change is made in a temporary worktree of `origin/main`, compared with the diff the person reviewed, and sent as a pull request. If main has moved, nothing is sent and the new diff is shown.
+
+## Round two: views, workspaces, provenance, agents, reports, dependencies
+
+Added on 2026-12-24 and brought in line with what was built on 2026-12-25. These are the contracts the new screens and domains follow. The shared files (`nav.ts`, `registry.tsx`, `store.ts`, `api.ts`, `datasets.ts`, `domains/mod.rs`) are owned by the foundation; a domain adds to its own folder only. The audit of the whole app after this round is in `docs/audit-2026-12-24.md`.
+
+### Datasets
+
+Every core command whose answer holds rows is described once as a `Dataset` (`src/lib/datasets.ts`). A dataset has:
+
+- `id`, `domain`, `title` and `about` (one line about a row)
+- the command and its arguments, and `needs`: the arguments it cannot run without that `args` does not hold, such as a record's `id`. A dataset with `needs` belongs to one record's screen (a session's tools, for example), so the Views "Add panel" list leaves it out.
+- `rows` (how to pull the rows out) and `rowKey`
+- the fields, with their kinds
+- `nameField`, and optionally `projectField` and `dateField` (for grouping by day)
+- a `tone`, `detailTo` (the row's record) and `listTo` (the list screen)
+- `slow` and `refreshMs`
+
+A domain lists its datasets in `src/routes/<domain>/datasets.ts` and exports them from its `index.tsx` as `datasets`. `src/routes/registry.tsx` gathers them into `DATASETS`. Every domain has one, so any list in the app can be a panel, apart from a dataset with `needs`. A dataset is the unit a panel shows and a view saves.
+
+A date field holding a bare local day (`2026-03-01`) is grouped by that string, not by `new Date()`. Parsing it would put it at midnight UTC, a day early west of Greenwich.
+
+### Views (`/views`, `/views/:id`, `views.*`)
+
+A view is a saved page of panels. A panel is a dataset, a presentation, a filter and a place:
+
+| Presentation | What it draws | Drill |
+|---|---|---|
+| `table` | `DataTable` of the chosen fields (id `view:<view>:<panel>`, so its columns are saved) | row → record |
+| `count` | a one-row ruled table: title, the number, the time read | An Open link named after the list screen, as the sidebar names it ("Open Running"). When a filter narrows the count, "Show these rows" comes first: it draws the panel as a table of exactly the rows counted (`filter.rows`), with "Back to the count" |
+| `byDay` | `Bars` over the date field, last 30 days | bar → that day's rows in the panel |
+| `share` | `Donut` (top five and "All others") beside a table, grouped by a field | slice or row → those rows; "All others" too (`filter.others`) |
+| `list` | the first N rows, name and an Open button | row → record; "See them all" → the list screen |
+
+A chart adds up an amount where the dataset has one, and counts rows only when it has none. The amount is the panel's first chosen number field, else the dataset's first money field that is not a rate. One row filter (`panelRows`) feeds every presentation, the row count and the export, so they always agree.
+
+**Layout and editing:**
+
+- The rows are a vertical list. Each row is a horizontal `ResizableGroup` with id `view:<view>:<row>` from 1024px wide; below that its panels stack.
+- A panel's grip drags it to another place (`@dnd-kit`). Its menu does the same from the keyboard (Move left, right, up a row, down a row, to a new row), and changes Show as, Fields, Group by, Limit and Filter. The filter has a "This context only" switch.
+- A drag of a row's handle is written back to the row's `layout` and saved.
+- No tiles, hero numbers or sparklines: a panel is a `Section`.
+- The panel menu also has "Inspect this panel" (see the Inspector below).
+
+**Saving:**
+
+- Saved in `data_dir()/ui/views.json`: `{version, views: [{id, name, about, context?, rows: [{id, layout, panels: [{id, dataset, show, fields?, filter?, groupBy?, limit?, layoutId?}]}], created, updated}]}`.
+- The page saves half a second after a change, before an export or duplicate, and when leaving.
+- A panel whose dataset the registry no longer has says so and offers Remove.
+
+**Commands:**
+
+- `views.list`, `views.get {id}`, `views.save {view}`.
+- `views.delete {id}`: destructive.
+- `views.duplicate {id}`.
+- `views.export {id, project, markdown}`: writes `<day>-<project>-<slug>.md` in the project's reports folder (the `reportsFolder` setting, `docs/reports` by default). It is previewed, refused for a project that is not known or a folder that leaves it, and destructive only when it would replace a file.
+
+**Starter views.** Four starters ship from Rust: "Agents at a glance", "Costs", "Drift and health" and "Running". `views.list` returns them only while the file holds no view; the page reads them with `views.get` after that. The first change to a starter saves a copy and moves to it. A views file that cannot be read is a state with its path; the page then offers no starter.
+
+### Workspaces (`workspaces.*`, header switcher)
+
+A workspace is a saved arrangement of the MacBolt window. It is the `Layout` in `src/lib/store.ts`:
+
+- the context and "filter to context"
+- sidebar fold and width, open groups and sub-items
+- split and panel sizes by group id
+- table settings (order, hidden, widths) by table id
+- the screen that was open, with its query
+
+It is not a Space, and not the SwiftUI app's `workspaces.json`, which the module never touches. The theme is not part of it.
+
+**Unsaved changes.** Every setter in the store that changes the layout marks it `dirty`. The exception is the sizes a group computes for itself on mount or on a window resize, so visiting a screen changes nothing.
+
+**The header switcher.** It shows the workspace name, an amber dot and "unsaved" when dirty, or "No workspace". Its menu has:
+
+- Save
+- every saved workspace, to switch to
+- per workspace: Rename, Duplicate, Delete
+- "Save as new workspace" with a name
+
+A switch with unsaved changes asks first: save and switch, switch without saving, or cancel. A saved layout is cleaned key by key (`cleanLayout`) before it is applied, because the file can be edited by hand. The palette lists workspaces under "Switch workspace". Its Actions group has Save workspace, Save as new workspace, and Rename, Duplicate and Delete of the current one (`WorkspacePaletteActions`). They run the header's own actions, so Delete asks first. Rename and Save as new need a name, so they open the header menu with the name field focused.
+
+**Saved file and commands.** Saved in `data_dir()/ui/workspaces.json`: `{version, workspaces: [{id, name, layout, created, updated}], last}`. The layout is opaque JSON to the core. The commands are `workspaces.list`, `workspaces.get {id}`, `workspaces.save {id?, name, layout}`, `workspaces.delete {id}` (destructive), `workspaces.rename {id, name}` and `workspaces.duplicate {id}`.
+
+### The context: Set as context and This context only
+
+The header picker stays the one place that holds the context. Two more ways reach it:
+
+- **Set as context.** A project screen and a space screen have this page action (`useSetAsContext`, `src/app/context-action.ts`). It is a `nav` to the same screen with `?context=set`. The screen sets the same object the picker would set, taken from `useContextList`, then drops the parameter. When this is already the context, the action reads "Clear context" (`?context=clear`). It is disabled, with the reason, until the context list has answered, or when the list does not hold this project or space. A space of kind `project` sets its project.
+- **This context only.** While a context is set, a switch with this name sits beside the picker (`ContextOnlyToggle`). It flips `filterToContext`, the same setting each table's own line flips, and has `aria-pressed`. Below md only its icon shows. With no context it is not shown.
+
+The palette's "Set the context" group lists every project and space. Projects that share a name show their parent folder there and in the picker.
+
+### Resizing and arranging
+
+- `Split` is a horizontal `ResizableGroup` with a `ResizableHandle`. Its `id` defaults to the screen path, and its sizes are saved with `setSplit`. Under 1280px it stacks as before.
+- The sidebar's right edge drags between 140 and 420px (`setSidebarWidth`). The arrow keys move it 8px, Home and End go to the ends, and a double-click puts it back to 200.
+- `DataTable` takes an `id`. With one:
+  - a header's right edge drags the column's width (Left and Right arrows move it 8px; Escape during a drag puts it back);
+  - the "Columns" menu hides, shows and reorders columns (drag a handle, or the Up and Down arrows; Space picks a row up);
+  - Reset clears it all;
+  - the first column, the name, always stays first and shown;
+  - the result is saved in the store (`setTable`).
+
+  Without an id nothing is saved and nothing is offered. Every `DataTable` in `src/routes` has an id, so every table offers Columns. `src/routes/table-ids.test.ts` checks this, and that no two different tables share an id. The same table drawn in two states of one screen may share one.
+- Sizes and orders live in the store, so saving the workspace saves them.
+
+### Provenance and the Inspector
+
+`call` records every command (`CallRecord` in `api.ts`): command, arguments, when, time taken, and the answer or the error. The log keeps the last 300 calls. The newest 40 keep their whole answer; older ones keep it only when it is small.
+
+The Inspector is a sheet. It opens with ⌘I or the header button. It lists the calls made for the current screen, newest first, with "Show all" for the rest. A call belongs to a screen when:
+
+- its domain is the screen's first path segment, or one the screen is known to read (Today reads `overview.*`, Agents also `hooks.*`, Dependencies `deps.*`); or
+- its arguments name the screen's id.
+
+Picking a call shows:
+
+- the `boltctl` line to copy
+- the arguments and the answer, in a read-only `CodeEditor`, clipped at 200 KB
+- "Run again". A call that was a confirmed change runs again as a change, so it is previewed and asks first again.
+
+**Inspect this panel.** A view panel's menu has "Inspect this panel". It puts an `InspectRequest {label, cmd, args}` in the store (`inspect`). The request is not part of a workspace and is not kept between launches. The shell opens the Inspector, which then lists only the calls with that command and the same arguments (`inspectMatches`). It names the panel ("Only the calls of the Local servers panel") and offers "Show the whole screen". The request is let go when the sheet closes. The palette's Actions group also has "Open the Inspector".
+
+**Sources that open.** `Source` (`source.tsx`) turns a source that is a path (`~/…` or `/…`, with an optional `:line`) into a link. A `FieldTable` source given as a string goes through it. The link runs `inspect.open {path, line?}`. `inspect.open` and `inspect.reveal` act only on a path under:
+
+- a known project
+- `data_dir()`
+- `~/.claude` or `~/.codex`
+- the agent-runtime-config tree
+- a launchd job's plist
+
+`inspect.describe {cmd}` says what the core knows about a command without running it.
+
+### Agents (`/agents`, `/agents/:id`, `agents.*`, `hooks.*`)
+
+**The list.** The agent manager lists every live Claude Code and Codex session and subagent across all projects:
+
+- project, state (`running`, `waiting` on you, `idle`, `finished`), since, last event and last tool
+- tool calls, failures, cost today and setup
+- the one next action: Answer, Show or Resume, plus Stop
+
+Subagents are listed while they run, indented under their session. The tabs are Agents, Timeline (`?view=timeline`: every agent's events by time, with the last 14 days as bars) and Hooks (`?view=hooks`).
+
+**Start an agent.** The page action "Start an agent" is a link to `/agents?start=1`, which opens a dialog (`start.tsx`). The empty list offers the same action. The dialog reads `setups.list` and orders the setups:
+
+1. those whose folder is one of the context's projects;
+2. those with no folder, which start in the context;
+3. the rest.
+
+Within each group the most used comes first. The first one that can start is picked. Start runs `sessions.new {setup}` as a `launch`, argument for argument the Start of the Session setups screen (a test keeps the two equal). It runs in the setup's own folder when it has one, else in the context, which is asked for when none is set or the space has several projects. A setup with a problem cannot be started, and the dialog shows why. With no setups the dialog offers New setup.
+
+**The detail.** It shows the event trail, the subagents it started (`Flow`, and the same boxes as a table), "Loaded configuration", "Runtime configuration on this Mac" and the session's fields. Each row of the trail opens that event's own screen.
+
+**Loaded configuration** (`agents/loaded.rs`, the `files` field of `agents.get`) lists the files the runtime looks for at start, and whether each one exists now:
+
+- the session's folder: for Claude Code `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/AGENTS.md`, `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json`; for Codex `AGENTS.md`;
+- the repository root, when the folder is below it. The root is the nearest folder above with a `.git`; git is not run. Each row says what the file means there. For example, the shared `.claude/settings.json` at a root above the folder is marked as not read;
+- yours: `~/.claude/CLAUDE.md` and `~/.claude/settings.json`, or `~/.codex/AGENTS.md` and `~/.codex/config.toml`;
+- for Claude Code, the files an administrator sets for this Mac in `/Library/Application Support/ClaudeCode`.
+
+Files are only checked for existence, never read. A path is a link only when `inspect.open` would open it. This is not what the session loaded: imports, settings that turn a file off, folders above the root and files changed since the session started are not seen, and the section's note says so. With no known folder the section says that instead. "Runtime configuration on this Mac" is a separate section: what every session on this Mac loads, from `config.summary`.
+
+**An event** (`/agents/:id/events/:seq`, `event.tsx`). `seq` is `<day>:<line>`: the day's file and the event's line in it, counted from 0. `agents.event {id, agent?}` returns:
+
+- the event's row;
+- the file, and the line counted from 1, or null when only the end of a very large file was read;
+- the line as the hook wrote it, scrubbed. `tool_response`, `last_assistant_message` and `attachments` are left out. A `prompt` is cut to one line. A value under a key that names a secret is hidden. Every other string is redacted and clipped at 2000 characters.
+
+With `agent`, the event must belong to that agent's session. A missing day file, a line that is gone or is not an event, and another session's event are each an answer with `available: false` and the reason, not an error. The screen shows the fields with their sources, the scrubbed JSON read-only, and "Back to the trail" and "Open on the timeline". An event does not change, so it is read once.
+
+**Status comes from hooks.** `hooks.install`:
+
+- writes `data_dir()/hooks/macbolt-hook.sh`, a POSIX sh script that appends the event JSON it reads on stdin, with `receivedAt`, as one line to `data_dir()/events/<local day>.jsonl`. It prints nothing and always exits 0. Claude Code waits at most 2 s for it.
+- registers it in `~/.claude/settings.json` as one command hook for each of 21 events (`hooks::EVENTS`): SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, PermissionDenied, Notification, SubagentStart, SubagentStop, Stop, StopFailure, Interrupt, TaskCreated, TaskCompleted, TeammateIdle, PreCompact, PostCompact, ConfigChange, CwdChanged and SessionEnd. WorktreeCreate and WorktreeRemove are left out, because a command hook on WorktreeCreate replaces Claude Code's own worktree creation.
+
+Hooks registered by others stay. Before the settings file is written, a copy is saved beside it as `settings.json.macbolt-backup-<date>-<time>`, with the file's own permissions. A missing settings file is created, with no copy. A settings file that is a link is refused. Install is previewed and destructive.
+
+`hooks.uninstall` takes MacBolt's entries out, after the same copy. The script and the recorded events stay. `hooks.status` says:
+
+- whether the script is in place and current
+- which events are registered and which are missing
+- which other forwarders it found
+- when the last event came and how many arrived today
+- that Codex sessions are read from their processes alone
+
+Nothing else in MacBolt writes `~/.claude/settings.json`.
+
+**State.** It is folded from the day's events and the process (`agents/state.rs`, whose header gives the precedence):
+
+- A session with no hook event is `hooked: false`. Its state is the process's own word, or the sessions screen's reading of the transcript, and the core says "Status is guessed from each process until MacBolt's hook is installed".
+- A row is red (`stop`) when its last tool failed or its last event is `StopFailure`, unless it is finished (`state::tone_of`). The state cell then says so in words, for example "Waiting on you, last tool failed", so red never stands for the state alone.
+
+**Commands.** `agents.list`, `agents.get {id}`, `agents.events {session? (or id), day?}`, `agents.timeline {day?}` and `agents.event {id, agent?}` read the event files joined with `sessions::live`, `sessions.list` and the running agents. `agents.stop {pid}` sends `kill -TERM` to a pid that belongs to a listed session; it is destructive.
+
+The event files hold each event as Claude Code sent it, tool input included. They are private to the user (mode 0600), and any `agents.*` call deletes day files older than 30 days (`events::KEEP_DAYS`). Nothing is deleted under `BOLT_DRY_RUN`.
+
+### Reports (`/reports`, `/reports/:id`, `reports.*`)
+
+`reports.list {kinds?, days?}` gathers every dated report on this Mac in twelve kinds:
+
+- Command report (each known project's reports folder)
+- Daily drift report and Drift ledger entry
+- Runtime drift record
+- Sandbox log and Session-save log
+- Docs reads
+- Product context receipt
+- Control plane state and Control plane receipt
+- GitHub settings report
+- Local document (the source tree's `local/`)
+
+A row has kind, title (from the front matter where there is one), project, when (the front-matter date, else the file's modification time), size, format, producer and path. Past 2000 files only the 2000 most recently changed are read, and a note says so.
+
+`sources` has one entry per kind, always present, with where it is read, its producer, its file count and a state:
+
+- `ok`
+- `not deployed`: no files, and the hook that writes them is declared in the source tree's `hooks/hooks.json` but not registered in `~/.claude/settings.json`
+- `empty`, with a note saying why
+
+Nothing follows a link out of a project or the source tree.
+
+The other commands:
+
+- `reports.get {path}` returns up to 512 KB of text, the front matter, and for JSONL the last 500 lines parsed.
+- `reports.open {path}` opens the file in the editor.
+- `reports.reveal {path}` shows it in Finder.
+- `get`, `open` and `reveal` all refuse a path `list` would not show.
+
+The page renders Markdown with `Prose` (never as HTML), pretty-prints JSON in a read-only `CodeEditor`, draws JSONL as a table with a "Show raw" switch, and removes terminal colour codes from text. Reports (`reports.files`, `reports.sources`) and hook events (`agents.events`) are datasets too.
+
+**Grouped by project.** The "Group by project" switch sets `?group=project`, so a grouped list is a link. The list then has one section per project, projects by name, newest first in each, and the reports of no project last. The header context is applied before grouping, so a project outside it gets no empty section, and the page says how many rows the context hides. Every section's table shares the id `reports:by-project`, so their columns are arranged once.
+
+### Configuration → Hooks (`config.inventory {kind: "hooks", project?}`, `config/hooks.rs`)
+
+The hooks screen joins three sources: the registry the source declares (`hooks/hooks.json`), what this Mac registers (`~/.claude/settings.json`) and what the current project adds (`.claude/settings.json` and `.claude/settings.local.json`). A hook's command line is never sent to the page; a hook is named by its script. Two facts come from reading the hook's own files:
+
+- **Worker sessions** (`worker_skip_line`). A script that checks for a linked worktree (`git-common-dir`) and has an `if` on `BEADS_WORKER` in code, not in a comment, is skipped in a beads worker session. The row says Skipped, and its record names the script and line. Any other script runs in every session, as the safety guards do. With no script in the source, it is not checked.
+- **Writes** (`writes_in`). The paths the hook's page under `docs/hooks` says it writes, from sentences with a writing word, else from the comment at the top of its script, capped at twelve. A lock the hook takes inside a folder is listed with that folder, for example `<git dir>/source-save-session-end.flock`, because the bare file name says nothing about where it is. No page and no readable script reads "Not documented". A page that names no written path reads "None found" in the list and "No write found on its page" on the record, which is not proof that it writes nothing.
+
+### Dependencies (`/dependencies`, `/dependencies/project|component|core/:id`, `deps.*`)
+
+**The graph.** `deps.graph {context?, kinds?}` returns nodes and edges for `Flow`:
+
+- the central cores: the agent-runtime-config source tree, the design-system package and the shared-components register
+- their components: skills, rules, hooks, MCP servers, agents, plugins, commands, the design-system version, design-system parts and shared components
+- the projects that take them
+
+Each edge from a component to a project carries what the project has adopted (`label`), a link to its drift record when there is one (`driftTo`), and a state:
+
+| State | Meaning | Tone |
+|---|---|---|
+| `current` | matches the centre | none |
+| `notChecked` | nothing could be compared | none |
+| `behind` | older than the centre | warn |
+| `drifted` | the loaded copy differs | warn |
+| `missing` | on at the centre, nothing in the project | warn for a source-tree delivery (a sync delivers it); stop for a shared component (nothing delivers it) |
+| `unresolved` | recorded by the project, not in the centre | stop |
+
+A component or project node takes the worst tone of its edges, and an unresolved component is stop. A core that is not on this Mac is amber (warn), not red: it is a state with its fix. Its node says where MacBolt looked, has no edges, and `cores` carries its `reason` and `fix`.
+
+Only three things count as a dependency: a matrix delivery that is on, a shared component switched on or recorded in a project's `shared-components.json`, and a design-system reference in a project's `package.json`. The facts come from the owning domains (`config.inventory`, `drift.list`, `ds.status`, `ds.componentControl`). Past 60 components the drawn set keeps the ones that are not current, and `hidden` counts the rest.
+
+**The screens.**
+
+- The overview draws cores → kinds → the worst projects by default. With a kind chip set, or "Show all", it draws the components themselves.
+- Picking a node opens that node's screen inside Dependencies: `/dependencies/project/:id`, `/dependencies/component/:id` or `/dependencies/core/:id`. A core's `to` is its own screen there.
+- The overview's Cores table lists each core as Found or Not found, with Open, or How to fix for a missing one.
+- A core's screen shows its folder, state, latest version, when the runtimes last synced, its components, and the reason and fix when it is missing. Its "Open its screen" goes to `manageTo`, the screen that manages the core: `/config` for the source tree, `/components` for the design system, `/components/control` for shared components.
+- A project's and a component's screen link on to the owning project or component screen.
+- `deps.project {project}` and `deps.component {id}` feed the two detail screens.
+
+**Pushing an update** is the owning domain's guarded command, sent as a `change`, previewed and confirmed:
+
+- "Sync project" (`config.syncProject`) for a source-tree component. It syncs the whole project.
+- "Upgrade to <version>" (`ds.upgrade`) for a design system that is behind.
+- Shared components and design-system parts have no push. Their `pushNote` says why, and what to do instead:
+  - a part moves with the project's design-system version;
+  - nothing updates a project's copy of a shared component yet, because Component control only changes which components the register switches on, as a pull request in shared-components;
+  - a missing shared component: copy it into the project and record it in `shared-components.json`, or switch it off for this project in Component control;
+  - an unresolved one: remove it from the project's `shared-components.json`, or add it to shared-components.
+
+  The project screen's "Push updates" section lists each distinct note under the buttons. When nothing can be pushed, it shows the first note, or says that everything is current.
+
+### Sidebar additions
+
+Views under Work, Agents and Dependencies under Agent runtime, and Reports under Library. The six groups are unchanged. `overview.counts` gains `views`, `agents` and `reports`. The palette also finds views and workspaces; picking a workspace switches to it. Its Actions group has the workspace actions, New view, Open the Inspector, Toggle theme, and Install the hook, which opens the Hooks tab on Agents. When the search found more than it sent, the palette says "Showing N of TOTAL".
