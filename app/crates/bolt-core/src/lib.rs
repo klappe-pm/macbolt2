@@ -8,6 +8,8 @@ use serde_json::Value;
 
 /// Runs one command and returns JSON. Unknown commands are an error, never a silent empty result.
 pub fn dispatch(cmd: &str, args: Value) -> anyhow::Result<Value> {
+    #[cfg(not(test))]
+    util::secure_data_dir();
     for handler in domains::HANDLERS {
         if let Some(result) = handler(cmd, &args) {
             return result;

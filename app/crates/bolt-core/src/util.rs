@@ -292,6 +292,31 @@ pub fn data_dir() -> PathBuf {
     home().join("Library/Application Support/MacBolt")
 }
 
+/// Makes MacBolt's own folder readable by its owner alone (0700), creating it when it is missing and correcting
+/// it once per run, as SECURITY.md promises. A folder named by `BOLT_DATA_DIR` keeps the mode it was given, and
+/// a dry run changes nothing.
+pub fn secure_data_dir() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dry = std::env::var("BOLT_DRY_RUN").map(|v| v == "1").unwrap_or(false);
+        if !dry && std::env::var_os("BOLT_DATA_DIR").is_none() {
+            let _ = make_private_dir(&data_dir());
+        }
+    });
+}
+
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// Turns `~/x` into a full path.
 pub fn expand(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -1140,6 +1165,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let state = run("/bin/ps", &["-o", "stat=", "-p", pid.trim()], None, 5).unwrap().stdout;
         assert!(state.trim().is_empty() || state.trim().starts_with('Z'), "still running: {state}");
+    }
+
+    #[test]
+    fn the_data_folder_is_made_and_kept_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("MacBolt");
+        let mode = || std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        make_private_dir(&dir).unwrap();
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&dir).unwrap();
+        assert_eq!(mode(), 0o700);
     }
 
     #[test]
