@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window may call MacBolt's own command and drag itself. Nothing else: no shell, no file system, no network from the page.",
+  "windows": ["main"],
+  "permissions": ["core:app:default", "core:event:default", "core:window:default", "core:window:allow-start-dragging"]
+}

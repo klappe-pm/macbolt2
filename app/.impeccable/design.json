@@ -1,0 +1,418 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-25T01:28:07Z",
+  "title": "Design System: MacBolt",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#0d1420",
+        "tonalRamp": [
+          "#192333",
+          "#263b5e",
+          "#38568a",
+          "#486fb2",
+          "#7290c6",
+          "#99b0d6",
+          "#c5d2e7",
+          "#eef1f7"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#262626",
+          "#424242",
+          "#616161",
+          "#7d7d7d",
+          "#9c9c9c",
+          "#b8b8b8",
+          "#d6d6d6",
+          "#f2f2f2"
+        ]
+      },
+      "tint": {
+        "role": "neutral",
+        "displayName": "Tint",
+        "canonical": "#f2f5f8",
+        "tonalRamp": [
+          "#1d262f",
+          "#2e4256",
+          "#44617e",
+          "#577da2",
+          "#7e9cb9",
+          "#a2b8cd",
+          "#cad6e2",
+          "#eff2f5"
+        ]
+      },
+      "hair": {
+        "role": "neutral",
+        "displayName": "Hair",
+        "canonical": "#d5dbe3",
+        "tonalRamp": [
+          "#20252c",
+          "#354050",
+          "#4e5e74",
+          "#647996",
+          "#8899af",
+          "#a9b6c6",
+          "#ced5de",
+          "#f0f2f4"
+        ]
+      },
+      "mute": {
+        "role": "neutral",
+        "displayName": "Mute",
+        "canonical": "#566273",
+        "tonalRamp": [
+          "#22252b",
+          "#39414c",
+          "#535e6f",
+          "#6b7a8f",
+          "#8d99aa",
+          "#adb6c2",
+          "#d0d5dc",
+          "#f1f2f4"
+        ]
+      },
+      "blue": {
+        "role": "primary",
+        "displayName": "Blue: do this next",
+        "canonical": "#1456f0",
+        "tonalRamp": [
+          "#0b1b41",
+          "#082b7d",
+          "#0c3fb6",
+          "#0f51eb",
+          "#4479f3",
+          "#799ef6",
+          "#b2c8fa",
+          "#e9effb"
+        ]
+      },
+      "blue-soft": {
+        "role": "primary",
+        "displayName": "Soft blue",
+        "canonical": "#e3ecff",
+        "tonalRamp": [
+          "#081b45",
+          "#002b85",
+          "#003ec2",
+          "#0050fa",
+          "#3878ff",
+          "#709eff",
+          "#adc8ff",
+          "#e8effc"
+        ]
+      },
+      "green": {
+        "role": "secondary",
+        "displayName": "Green: running",
+        "canonical": "#0b8a4b",
+        "tonalRamp": [
+          "#0c4026",
+          "#0a7b43",
+          "#0eb362",
+          "#12e77e",
+          "#47f09c",
+          "#7bf4b8",
+          "#b3f9d6",
+          "#eafbf2"
+        ]
+      },
+      "green-soft": {
+        "role": "secondary",
+        "displayName": "Soft green",
+        "canonical": "#dff5e8",
+        "tonalRamp": [
+          "#163623",
+          "#20653c",
+          "#2e9458",
+          "#3bbe71",
+          "#67d092",
+          "#92ddb1",
+          "#c1ecd2",
+          "#edf8f1"
+        ]
+      },
+      "amber": {
+        "role": "tertiary",
+        "displayName": "Amber: check this",
+        "canonical": "#8a5a00",
+        "tonalRamp": [
+          "#453008",
+          "#855600",
+          "#c27e00",
+          "#faa300",
+          "#ffba38",
+          "#ffcd70",
+          "#ffe3ad",
+          "#fcf5e8"
+        ]
+      },
+      "amber-soft": {
+        "role": "tertiary",
+        "displayName": "Soft amber",
+        "canonical": "#fff1cc",
+        "tonalRamp": [
+          "#453408",
+          "#856000",
+          "#c28d00",
+          "#fab500",
+          "#ffc838",
+          "#ffd870",
+          "#ffe9ad",
+          "#fcf7e8"
+        ]
+      },
+      "red": {
+        "role": "error",
+        "displayName": "Red: failing or stops",
+        "canonical": "#b3261e",
+        "tonalRamp": [
+          "#3c1310",
+          "#721813",
+          "#a6231c",
+          "#d62d24",
+          "#e25c55",
+          "#eb8a85",
+          "#f3bcb9",
+          "#faeceb"
+        ]
+      },
+      "red-soft": {
+        "role": "error",
+        "displayName": "Soft red",
+        "canonical": "#fde7e5",
+        "tonalRamp": [
+          "#40100c",
+          "#7b1309",
+          "#b41c0e",
+          "#e82412",
+          "#f15546",
+          "#f5857a",
+          "#f9b9b3",
+          "#fbebea"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "body-medium": {
+        "displayName": "Body",
+        "purpose": "Table cells and values. 13px on screen."
+      },
+      "label-small": {
+        "displayName": "Column header",
+        "purpose": "Table headers and sidebar groups. 10px on screen."
+      },
+      "title-medium": {
+        "displayName": "Screen title",
+        "purpose": "One per screen. 17px on screen."
+      },
+      "code": {
+        "displayName": "Mono",
+        "purpose": "Paths, branches, commands, ids. 9.75px on screen."
+      }
+    },
+    "chartColors": [
+      {
+        "name": "chart-1",
+        "light": "#1456f0",
+        "dark": "#5f8df5"
+      },
+      {
+        "name": "chart-2",
+        "light": "#e06bb0",
+        "dark": "#d6559f"
+      },
+      {
+        "name": "chart-3",
+        "light": "#6a4ce2",
+        "dark": "#9887ef"
+      },
+      {
+        "name": "chart-4",
+        "light": "#0fa3b8",
+        "dark": "#17a2b5"
+      },
+      {
+        "name": "chart-5",
+        "light": "#b0308a",
+        "dark": "#a848c0"
+      }
+    ],
+    "shadows": [
+      {
+        "name": "popover",
+        "value": "0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)",
+        "purpose": "Menus and popovers, with a 1px ring."
+      },
+      {
+        "name": "drawer",
+        "value": "0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)",
+        "purpose": "The phone sidebar drawer."
+      }
+    ],
+    "motion": [
+      {
+        "name": "sidebar-fold",
+        "value": "150ms ease-out",
+        "purpose": "Sidebar width."
+      },
+      {
+        "name": "overlay",
+        "value": "100ms",
+        "purpose": "Dialogs, menus and popovers fade in and out."
+      },
+      {
+        "name": "drawer",
+        "value": "200ms",
+        "purpose": "The phone drawer slides in."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Next step button",
+      "kind": "button",
+      "description": "Blue, filled. The one thing to do next.",
+      "html": "<button class=\"ds-btn-act\">Answer</button>",
+      "css": ".ds-btn-act{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid var(--ds-role-primary);border-radius:3.9px;background:var(--ds-role-primary);color:var(--ds-role-on-primary);cursor:pointer;transition:all .15s}.ds-btn-act:hover{background:color-mix(in oklab,var(--ds-role-primary) 85%,transparent)}.ds-btn-act:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-btn-act:active{transform:translateY(1px)}.ds-btn-act:disabled{opacity:.5;pointer-events:none}"
+    },
+    {
+      "name": "Running button",
+      "kind": "button",
+      "description": "Green, filled. Shows or opens something that is running.",
+      "html": "<button class=\"ds-btn-go\">Open :1420</button>",
+      "css": ".ds-btn-go{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid var(--ds-role-secondary);border-radius:3.9px;background:var(--ds-role-secondary);color:var(--ds-role-on-secondary);cursor:pointer;transition:all .15s}.ds-btn-go:hover{background:color-mix(in oklab,var(--ds-role-secondary) 85%,transparent)}.ds-btn-go:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-btn-go:active{transform:translateY(1px)}.ds-btn-go:disabled{opacity:.5;pointer-events:none}"
+    },
+    {
+      "name": "Stop button",
+      "kind": "button",
+      "description": "Red, outlined. Stops, removes or overwrites.",
+      "html": "<button class=\"ds-btn-stop\">Stop</button>",
+      "css": ".ds-btn-stop{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid var(--ds-role-error);border-radius:3.9px;background:var(--ds-role-surface);color:var(--ds-role-error);cursor:pointer;transition:all .15s}.ds-btn-stop:hover{background:var(--ds-role-error-container)}.ds-btn-stop:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-btn-stop:active{transform:translateY(1px)}.ds-btn-stop:disabled{opacity:.5;pointer-events:none}"
+    },
+    {
+      "name": "Optional button",
+      "kind": "button",
+      "description": "White, outlined. The default.",
+      "html": "<button class=\"ds-btn-plain\">Open terminal</button>",
+      "css": ".ds-btn-plain{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid color-mix(in oklab,var(--ds-role-outline) 40%,transparent);border-radius:3.9px;background:var(--ds-role-surface);color:var(--ds-role-on-surface);cursor:pointer;transition:all .15s}.ds-btn-plain:hover{background:var(--ds-role-surface-container-low)}.ds-btn-plain:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-btn-plain:active{transform:translateY(1px)}.ds-btn-plain:disabled{opacity:.5;pointer-events:none}"
+    },
+    {
+      "name": "State tag",
+      "kind": "chip",
+      "description": "A short state word on its soft colour.",
+      "html": "<span class=\"ds-tag\">No price</span>",
+      "css": ".ds-tag{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-block;padding:1px 4.9px;border-radius:2.9px;font-size:9.75px;font-weight:600;background:var(--ds-role-tertiary-container);color:var(--ds-role-on-tertiary-container)}"
+    },
+    {
+      "name": "Status",
+      "kind": "chip",
+      "description": "A dot and a word. The word carries the meaning.",
+      "html": "<span class=\"ds-status\"><span class=\"ds-status-dot\"></span>Running</span>",
+      "css": ".ds-status{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;gap:4.9px;font-size:13px;font-weight:600;color:var(--ds-role-secondary)}.ds-status-dot{width:6.5px;height:6.5px;border-radius:50%;background:var(--ds-role-secondary)}"
+    },
+    {
+      "name": "Page tabs",
+      "kind": "nav",
+      "description": "The active tab is solid ink.",
+      "html": "<nav class=\"ds-tabs\"><a class=\"ds-tab\" href=\"#\">Yesterday</a><a class=\"ds-tab ds-tab-on\" href=\"#\" aria-current=\"page\">Today</a></nav>",
+      "css": ".ds-tabs{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:flex;border-bottom:2px solid var(--ds-role-outline);font-size:13px}.ds-tab{padding:3.25px 9.75px;font-weight:600;color:var(--ds-role-on-surface-variant);text-decoration:none;border-radius:2.9px 2.9px 0 0}.ds-tab:hover{background:var(--ds-role-surface-container-low);color:var(--ds-role-on-surface)}.ds-tab:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-tab-on,.ds-tab-on:hover{background:var(--ds-role-outline);color:var(--ds-role-surface)}"
+    },
+    {
+      "name": "Sidebar item",
+      "kind": "nav",
+      "description": "The active item is solid blue, with its count at the right.",
+      "html": "<div class=\"ds-side\"><a class=\"ds-side-item ds-side-on\" href=\"#\">Sessions<span>17</span></a><a class=\"ds-side-item\" href=\"#\">Projects<span>55</span></a></div>",
+      "css": ".ds-side{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;width:200px;padding:6.5px;background:var(--ds-role-surface-container-low);font-size:13px;box-sizing:border-box}.ds-side-item{display:flex;justify-content:space-between;align-items:center;padding:3px 4.9px;border-radius:2.9px;color:var(--ds-role-on-surface);text-decoration:none}.ds-side-item span{font-size:9.75px;opacity:.7}.ds-side-item:hover{background:var(--ds-role-surface-container)}.ds-side-item:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-side-on,.ds-side-on:hover{background:var(--ds-role-primary);color:var(--ds-role-on-primary);font-weight:600}"
+    },
+    {
+      "name": "Ruled table",
+      "kind": "custom",
+      "description": "Name first and pinned, Suggested second, whole-row tint.",
+      "html": "<div class=\"ds-wrap\"><table class=\"ds-table\"><thead><tr><th>What</th><th>Suggested</th><th>Project</th><th>Since</th></tr></thead><tbody><tr class=\"ds-row-act\"><td>Local/remote sync</td><td><button class=\"ds-cell-btn\">Answer</button></td><td>shared-components</td><td>21m ago</td></tr><tr><td>bolt</td><td>–</td><td>bolt</td><td>1h ago</td></tr></tbody></table></div>",
+      "css": ".ds-wrap{overflow-x:auto;border-bottom:1px solid var(--ds-role-outline-variant)}.ds-table{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;border-collapse:collapse;width:max-content;min-width:100%;font-size:13px;color:var(--ds-role-on-surface)}.ds-table th{padding:3.25px 8px;text-align:left;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap;background:var(--ds-role-surface-container-low);border-bottom:1px solid var(--ds-role-outline)}.ds-table td{padding:3.25px 8px;white-space:nowrap;border-bottom:1px solid var(--ds-role-outline-variant)}.ds-table th:first-child,.ds-table td:first-child{position:sticky;left:0;padding-left:13px}.ds-table td:first-child{font-weight:700;background:var(--ds-role-surface)}.ds-table tbody tr:hover{background:var(--ds-role-primary-container)}.ds-row-act{background:color-mix(in oklab,var(--ds-role-primary-container) 60%,transparent)}.ds-table .ds-row-act td:first-child{background:color-mix(in oklab,var(--ds-role-primary-container) 60%,var(--ds-role-surface))}.ds-cell-btn{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid var(--ds-role-primary);border-radius:3.9px;background:var(--ds-role-primary);color:var(--ds-role-on-primary);cursor:pointer;transition:all .15s}.ds-cell-btn:hover{background:color-mix(in oklab,var(--ds-role-primary) 85%,transparent)}.ds-cell-btn:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-cell-btn:active{transform:translateY(1px)}.ds-cell-btn:disabled{opacity:.5;pointer-events:none}"
+    },
+    {
+      "name": "Field table",
+      "kind": "custom",
+      "description": "Field, value, source, action. The main part of a detail screen.",
+      "html": "<table class=\"ds-fields\"><tbody><tr><th scope=\"row\">Branch</th><td>main</td><td class=\"ds-src\">git status</td><td class=\"ds-act\"><button class=\"ds-field-btn\">Show folder</button></td></tr></tbody></table>",
+      "css": ".ds-fields{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;width:100%;border-collapse:collapse;font-size:13px;color:var(--ds-role-on-surface)}.ds-fields tr{border-bottom:1px solid var(--ds-role-outline-variant)}.ds-fields th{width:156px;padding:3.25px 13px;text-align:left;font-weight:400;color:var(--ds-role-on-surface-variant)}.ds-fields td{padding:3.25px 6.5px;font-weight:600}.ds-fields .ds-src{font-family:'Geist Mono Variable',ui-monospace,Menlo,monospace;font-size:9.75px;font-weight:400;color:var(--ds-role-on-surface-variant)}.ds-fields .ds-act{text-align:right;padding-right:13px}.ds-field-btn{font-family:'Geist Variable',-apple-system,system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center;height:19.5px;padding:0 6.5px;font-size:9.75px;font-weight:600;white-space:nowrap;border:1px solid color-mix(in oklab,var(--ds-role-outline) 40%,transparent);border-radius:3.9px;background:var(--ds-role-surface);color:var(--ds-role-on-surface);cursor:pointer;transition:all .15s}.ds-field-btn:hover{background:var(--ds-role-surface-container-low)}.ds-field-btn:focus-visible{outline:2px solid var(--ds-role-primary);outline-offset:1px}.ds-field-btn:active{transform:translateY(1px)}.ds-field-btn:disabled{opacity:.5;pointer-events:none}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Call sheet, recoloured for action",
+    "overview": "MacBolt looks like a printed call sheet. A near-black band sits on top. Below it are white, ruled tables. Heavy ink rules separate the regions and thin grey rules separate the rows. There are no cards.\n\nColour is saved for work. It says what to do next, what is running, what to check, and what is failing. Everything else is ink on paper.\n\nThe window is dense because one person uses it many times a day, in short visits. A row shows a name, the next step, and then the facts. A click on the row opens the full record.",
+    "keyCharacteristics": [
+      "Ruled tables, not cards or tiles.",
+      "One suggested action per row, right after the name.",
+      "Whole-row tints for state.",
+      "Small type, tight rows, little empty space.",
+      "Light and dark looks with the same meanings.",
+      "Plain words, with the exact command shown before anything destructive."
+    ],
+    "rules": [
+      {
+        "name": "The One Meaning Rule",
+        "body": "A colour that means a state is never used as decoration. If a colour does not say one of the four things above, use ink, grey or white.",
+        "section": "colors"
+      },
+      {
+        "name": "The Words First Rule",
+        "body": "Colour never stands alone. A button, tag or status always has a word.",
+        "section": "colors"
+      },
+      {
+        "name": "The Flat Page Rule",
+        "body": "If it scrolls with the page, it has no shadow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do put the name first and `Suggested` second where rows can be acted on.",
+      "Do use the tone names (`act`, `go`, `warn`, `stop`) for state and buttons.",
+      "Do give every row a place to go, and every shown fact its source where there is one.",
+      "Do show the exact command before anything destructive.",
+      "Do say what is missing and the one thing to do about it.",
+      "Do check each screen in light, in dark and at 390px wide."
+    ],
+    "donts": [
+      "Don't use cards, tile grids or hero numbers. Use a ruled table or a `FieldTable`.",
+      "Don't mark a row with a coloured side stripe. Tint the whole row.",
+      "Don't put two values in one cell.",
+      "Don't use green, amber or red for a chart series that is not a state.",
+      "Don't use Tailwind's `secondary` for green. Here `bg-secondary` is grey. Use `go`.",
+      "Don't write colour values in a screen. Use the names.",
+      "Don't call the core straight from a button. Go through `ActionButton` or `useRunAction`, or the guard and the confirm step are skipped.",
+      "Don't show an error for a tool that is only missing.",
+      "Don't hide a disabled action's reason.",
+      "Don't add a shadow to anything that scrolls with the page."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "eb2e1c930664141fca85152668d53af3ccfb23dd83de475f4640b8e6c6fe8caf"
+  }
+}

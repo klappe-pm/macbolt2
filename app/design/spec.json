@@ -1,0 +1,108 @@
+{
+  "$schema": "design-spec/1",
+  "name": "MacBolt",
+  "description": null,
+  "roles": {
+    "primary": "#1456f0",
+    "on-primary": "#ffffff",
+    "primary-container": "#e3ecff",
+    "on-primary-container": "#0b2f8a",
+    "secondary": "#0b8a4b",
+    "on-secondary": "#ffffff",
+    "secondary-container": "#dff5e8",
+    "on-secondary-container": "#064d2a",
+    "tertiary": "#8a5a00",
+    "on-tertiary": "#ffffff",
+    "tertiary-container": "#fff1cc",
+    "on-tertiary-container": "#5c3c00",
+    "error": "#b3261e",
+    "on-error": "#ffffff",
+    "error-container": "#fde7e5",
+    "on-error-container": "#7a1a14",
+    "background": "#ffffff",
+    "on-background": "#0d1420",
+    "surface": "#ffffff",
+    "on-surface": "#0d1420",
+    "surface-variant": "#f2f5f8",
+    "on-surface-variant": "#566273",
+    "surface-container-low": "#f2f5f8",
+    "surface-container": "#e9edf2",
+    "inverse-surface": "#0d1420",
+    "inverse-on-surface": "#ffffff",
+    "outline": "#0d1420",
+    "outline-variant": "#d5dbe3"
+  },
+  "rolesDark": {
+    "primary": "#6f9bff",
+    "on-primary": "#06122e",
+    "primary-container": "#14295c",
+    "on-primary-container": "#d5e2ff",
+    "secondary": "#3ecf82",
+    "on-secondary": "#03210f",
+    "secondary-container": "#0f3b24",
+    "on-secondary-container": "#c8f3da",
+    "tertiary": "#f0b93a",
+    "on-tertiary": "#2a1c00",
+    "tertiary-container": "#453100",
+    "on-tertiary-container": "#ffe7a8",
+    "error": "#ff8a80",
+    "on-error": "#2d0906",
+    "error-container": "#5a1712",
+    "on-error-container": "#ffdad6",
+    "background": "#0d1420",
+    "on-background": "#e8edf3",
+    "surface": "#0d1420",
+    "on-surface": "#e8edf3",
+    "surface-variant": "#161f2e",
+    "on-surface-variant": "#9aa7b8",
+    "surface-container-low": "#161f2e",
+    "surface-container": "#1d2838",
+    "inverse-surface": "#05090f",
+    "inverse-on-surface": "#e8edf3",
+    "outline": "#e8edf3",
+    "outline-variant": "#2b3748"
+  },
+  "colors": {
+    "ink": "#0d1420",
+    "paper": "#ffffff",
+    "tint": "#f2f5f8",
+    "hair": "#d5dbe3",
+    "mute": "#566273",
+    "blue": "#1456f0",
+    "blue-soft": "#e3ecff",
+    "green": "#0b8a4b",
+    "green-soft": "#dff5e8",
+    "amber": "#8a5a00",
+    "amber-soft": "#fff1cc",
+    "red": "#b3261e",
+    "red-soft": "#fde7e5"
+  },
+  "typography": {
+    "body-medium": {
+      "fontFamily": "'Geist Variable', -apple-system, system-ui, sans-serif",
+      "fontSize": "0.8125rem",
+      "fontWeight": 400,
+      "lineHeight": 1.4
+    },
+    "label-small": {
+      "fontSize": "0.625rem",
+      "fontWeight": 700,
+      "letterSpacing": "0.08em"
+    },
+    "title-medium": {
+      "fontSize": "1.0625rem",
+      "fontWeight": 800
+    },
+    "code": {
+      "fontFamily": "'Geist Mono Variable', ui-monospace, Menlo, monospace",
+      "fontSize": "0.75rem"
+    }
+  },
+  "spacing": {},
+  "spacingUnit": "4px",
+  "rounded": {
+    "small": "4px",
+    "medium": "6px"
+  },
+  "components": {}
+}

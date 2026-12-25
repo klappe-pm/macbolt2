@@ -1,0 +1,84 @@
+import type { LucideIcon } from "lucide-react";
+import {
+  Activity, AppWindow, Bell, Blocks, Boxes, CalendarDays, Clock, Cloud, Database, FolderGit2, GitBranch, GitPullRequest,
+  Globe, History, KeyRound, LayoutList, ListChecks, MessageSquareText, Play, Puzzle, Settings, SlidersHorizontal, Sun,
+  Target, TerminalSquare, TriangleAlert, Wallet, Wrench,
+} from "lucide-react";
+
+export interface NavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  /** Shown indented under the item before it, hidden until its parent is opened. */
+  sub?: boolean;
+  /** Key into the counts from `overview.counts`. */
+  count?: string;
+}
+export interface NavGroup {
+  name: string;
+  items: NavItem[];
+}
+
+/** The whole sidebar. Paths here are the contract: each domain's routes use these exact paths. */
+export const NAV: NavGroup[] = [
+  {
+    name: "Work",
+    items: [
+      { to: "/today", label: "Today", icon: Sun },
+      { to: "/yesterday", label: "Yesterday", icon: History, sub: true },
+      { to: "/plan", label: "Plan", icon: Target, sub: true },
+      { to: "/todos", label: "To-dos", icon: ListChecks, sub: true, count: "todos" },
+      { to: "/calendar", label: "Calendar", icon: CalendarDays, sub: true },
+      { to: "/inbox", label: "Needs you", icon: Bell, count: "inbox" },
+      { to: "/spaces", label: "Spaces", icon: AppWindow, count: "spaces" },
+      { to: "/projects", label: "Projects", icon: FolderGit2, count: "projects" },
+      { to: "/sessions", label: "Sessions", icon: MessageSquareText, count: "sessions" },
+      { to: "/prompts", label: "Prompt history", icon: Clock },
+    ],
+  },
+  {
+    name: "Live",
+    items: [
+      { to: "/running", label: "Running", icon: Play, count: "running" },
+      { to: "/containers", label: "Containers", icon: Boxes, count: "containers" },
+      { to: "/jobs", label: "Background jobs", icon: Wrench, count: "jobs" },
+    ],
+  },
+  {
+    name: "Changes",
+    items: [
+      { to: "/pulls", label: "Pull requests", icon: GitPullRequest, count: "pulls" },
+      { to: "/repos", label: "Repositories", icon: GitBranch, count: "repos" },
+      { to: "/drift", label: "Drift", icon: TriangleAlert, count: "drift" },
+    ],
+  },
+  {
+    name: "Agent runtime",
+    items: [
+      { to: "/config", label: "Configuration", icon: SlidersHorizontal },
+      { to: "/setups", label: "Session setups", icon: LayoutList, count: "setups" },
+      { to: "/usage", label: "Usage and costs", icon: Wallet },
+      { to: "/components", label: "Design system", icon: Puzzle },
+    ],
+  },
+  {
+    name: "Connections",
+    items: [
+      { to: "/accounts", label: "Accounts", icon: KeyRound },
+      { to: "/vercel", label: "Vercel", icon: Cloud },
+      { to: "/supabase", label: "Supabase", icon: Database },
+      { to: "/dns", label: "Domains and DNS", icon: Globe },
+    ],
+  },
+  {
+    name: "Library",
+    items: [
+      { to: "/commands", label: "Commands", icon: TerminalSquare },
+      { to: "/activity", label: "Activity", icon: Activity },
+      { to: "/settings", label: "Settings", icon: Settings },
+    ],
+  },
+];
+
+export const ALL_ITEMS = NAV.flatMap((g) => g.items);
+export { Blocks };
