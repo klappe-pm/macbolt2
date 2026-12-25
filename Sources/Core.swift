@@ -291,12 +291,31 @@ func placeholders(in command: String) -> [String] {
 }
 
 /// Why a template's blanks cannot be filled safely, or nil when they can. Inside a command
-/// substitution, backticks, $'...' quoting, a here-document or a comment, quoting a value
-/// does not keep it literal, so templates with blanks may not use them.
+/// substitution, backticks, $'...' quoting, arithmetic, a ${...} expansion, a subscript,
+/// a here-document or a comment, quoting a value does not keep it literal, so templates with blanks may not use
+/// them. A "$" directly before a blank is refused too: the quoted value would turn it into
+/// $'...' or, inside double quotes, let a value such as "(command)" complete "$(command)".
 func placeholderProblem(in template: String) -> String? {
     guard !placeholders(in: template).isEmpty else { return nil }
-    for marker in ["$(", "`", "$'", "<<", " #", "\t#"] where template.contains(marker) {
-        return "This command has blanks and also uses \(marker.trimmingCharacters(in: .whitespaces)), so MacBolt cannot fill them safely. Edit it in commands.json, or copy it and run it yourself."
+    func refusal(_ what: String) -> String {
+        return "This command has blanks and also uses \(what), so MacBolt cannot fill them safely. Edit it in commands.json, or copy it and run it yourself."
+    }
+    // "((" and "${" are refused whole: arithmetic and subscripts run a "$(...)" found in a
+    // value even when the value is quoted, and "${(e)...}" evaluates it.
+    for marker in ["$(", "`", "$'", "$[", "((", "${", "<<"] where template.contains(marker) {
+        return refusal(marker)
+    }
+    // A "#" that starts a word starts a comment: at the start, after a space or a new line,
+    // or after something that ends a command.
+    if template.range(of: "(^|[\\s;&|(){}])#", options: .regularExpression) != nil {
+        return refusal("#")
+    }
+    if template.range(of: "\\$" + placeholderPattern, options: .regularExpression) != nil {
+        return refusal("$ directly before a blank")
+    }
+    // "$list[<n>]": a subscript is arithmetic too.
+    if template.range(of: "[A-Za-z0-9_]\\[[^\\]\\s]*" + placeholderPattern, options: .regularExpression) != nil {
+        return refusal("a blank inside [ ]")
     }
     return nil
 }
@@ -386,9 +405,19 @@ func reportLines(command: String, directory: String, title: String, folder: Stri
     // itself, at ~/.zshrc and have the output written there.
     return [
         "report=\(shellQuote(file))",
-        "report_dir=\"$(mkdir -p -- \(shellQuote(folder)) 2>/dev/null && cd -P -- \(shellQuote(folder)) && pwd -P)\"",
         "project_dir=\"$(pwd -P)\"",
-        "if [[ -n $report_dir && $report_dir/ == $project_dir/* && ! -L $report && ( ! -e $report || -f $report ) ]]; then",
+        // Look before making anything: the part of the folder that already exists must be
+        // inside the project, or mkdir would follow a link and leave a folder outside it.
+        "report_base=\(shellQuote(folder))",
+        "while [[ -n $report_base && ! -d $report_base ]]; do report_base=${report_base:h}; done",
+        "report_base=\"$(cd -P -- \"$report_base\" 2>/dev/null && pwd -P)\"",
+        "report_dir=''",
+        // The project path is quoted so it is compared as text, whatever characters it holds
+        // and whatever options your own zsh files set.
+        "if [[ -n $report_base && $report_base/ == \"$project_dir\"/* ]]; then",
+        "report_dir=\"$(mkdir -p -- \(shellQuote(folder)) 2>/dev/null && cd -P -- \(shellQuote(folder)) && pwd -P)\"",
+        "fi",
+        "if [[ -n $report_dir && $report_dir/ == \"$project_dir\"/* && ! -L $report && ( ! -e $report || -f $report ) ]]; then",
         "{",
         "print -r -- '---'",
         "print -r -- \(shellQuote("title: " + day + " " + project + " " + slug(title)))",
@@ -466,7 +495,8 @@ func writeRunScript(command: String?, directory: String, label: String,
 // MARK: - Git metadata
 
 /// The web address of the "origin" remote in a git config file, for https and GitHub-style
-/// ssh remotes. Anything else, including addresses with a user name or password, gives nil.
+/// ssh remotes. Anything else, including addresses with a user name or password, gives nil,
+/// and a query or fragment is dropped.
 func webURL(fromGitConfig text: String) -> URL? {
     var inOrigin = false
     for raw in text.components(separatedBy: .newlines) {
@@ -484,8 +514,12 @@ func webURL(fromGitConfig text: String) -> URL? {
         }
         if u.hasSuffix(".git") { u = String(u.dropLast(4)) }
         guard let url = URL(string: u), url.scheme == "https" || url.scheme == "http",
-              url.host != nil, url.user == nil, url.password == nil else { return nil }
-        return url
+              url.host != nil, url.user == nil, url.password == nil,
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        // A token can also ride in the query ("?access_token=..."); the page needs neither part.
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
     }
     return nil
 }

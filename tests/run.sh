@@ -59,8 +59,12 @@ echo "== No personal paths or secrets in tracked files"
 # untracked file .private-patterns to check for them too.
 patterns='/Users/[a-z][a-z0-9_-]*/|/home/[a-z][a-z0-9_-]*/|ghp_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|sk-[A-Za-z0-9]{20}|xox[bpa]-[A-Za-z0-9-]{10}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY'
 if [ -f .private-patterns ]; then patterns="$patterns|$(grep -v '^#' .private-patterns | grep -v '^$' | paste -sd '|' -)"; fi
-if git ls-files -z --cached --others --exclude-standard | grep -zv '^tests/run.sh$' | xargs -0 grep -nIE "$patterns" -- 2>/dev/null | grep -vE '/(Users|home)/(you|x|me|name)/' | grep .; then
-  echo "FAIL personal or secret text found above"; exit 1
+# Collected first and tested after: with pipefail, a grep that finds nothing in one batch of
+# files makes the whole pipeline "fail", which used to read as "nothing found".
+hits="$(git ls-files -z --cached --others --exclude-standard | grep -zv '^tests/run.sh$' | xargs -0 grep -nIE "$patterns" -- 2>/dev/null | grep -vE '/(Users|home)/(you|x|me|name)/' || true)"
+if [ -n "$hits" ]; then
+  printf '%s\n' "$hits" | cut -c1-200 | sed -n '1,40p'
+  echo "FAIL personal or secret text found above ($(printf '%s\n' "$hits" | wc -l | tr -d ' ') lines)"; exit 1
 fi
 echo "clean"
 echo "All tests passed."

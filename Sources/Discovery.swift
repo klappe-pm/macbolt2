@@ -139,6 +139,8 @@ func discoverScripts(in directory: String) -> [ProjectScript] {
     // Shell scripts at the top and in the usual script folders.
     for folder in ["", "scripts", "bin"] {
         let dir = folder.isEmpty ? base : base.appendingPathComponent(folder)
+        // A linked "scripts" or "bin" folder could list, and then run, files from anywhere.
+        if !folder.isEmpty, (try? dir.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
         for name in names.sorted() where name.hasSuffix(".sh") && !name.hasPrefix(".") {
             let relative = folder.isEmpty ? name : folder + "/" + name

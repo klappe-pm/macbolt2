@@ -72,9 +72,22 @@ for template in templates {
     }
 }
 // Spots where quoting cannot keep a value literal are refused outright.
-for template in ["echo \"$(echo <v>)\"", "echo \"`echo <v>`\"", "echo $'<v>'", "cat <<EOF\n<v>\nEOF", "true # <v>"] {
+for template in ["echo \"$(echo <v>)\"", "echo \"`echo <v>`\"", "echo $'<v>'", "cat <<EOF\n<v>\nEOF", "true # <v>",
+                 "true\n# <v>", "#<v>", "true;# <v>", "true &&# <v>", "(# <v>\n)",
+                 "echo \"$<v>\"", "echo $<v>", "echo \"${<v>}\"", "echo $[<v>]",
+                 "(( <v> ))", "(( n = <v> ))", "echo ${list[<v>]}", "echo $list[<v>]", "echo ${(e):-<v>}"] {
     check(placeholderProblem(in: template) != nil, "refuses blanks in \(template.debugDescription)")
 }
+// What those refusals prevent, shown by filling the same templates anyway: the value runs.
+for (template, value) in [("print -r -- \"$<v>\"", "(touch RAN)"), ("print -r -- $<v>", "\\'; touch RAN; #"), ("true\n# <v>", "a\ntouch RAN #"),
+                          ("(( <v> ))", "$(touch RAN)"), ("typeset -a list; : $list[<v>]", "$(touch RAN)"), (": ${(e):-<v>}", "$(touch RAN)")] {
+    let dir = tmp.appendingPathComponent("refused-\(UUID().uuidString)")
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    zsh(fill(template, with: ["v": value]), in: dir)
+    check(fm.fileExists(atPath: dir.appendingPathComponent("RAN").path), "the refusal of \(template.debugDescription) is needed")
+}
+check(placeholderProblem(in: "git commit -m \"issue#<n> $USER\"") == nil, "a # inside a word and a $ elsewhere are fine")
+check(placeholderProblem(in: "[[ <v> -gt 0 ]] && [ <v> = x ]") == nil, "a test in brackets is not a subscript")
 check(placeholderProblem(in: "git push -u origin \"$(git branch --show-current)\"") == nil, "no blanks, nothing to refuse")
 do {
     let nodes = try JSONDecoder().decode([CommandNode].self, from: Data(contentsOf: URL(fileURLWithPath: "Resources/commands.json")))
@@ -147,6 +160,30 @@ do {
     try fm.createSymbolicLink(atPath: evil2.appendingPathComponent("docs/reports").path, withDestinationPath: home.path)
     _ = zsh(reportLines(command: "print hi", directory: evil2.path, title: "Log", folder: "docs/reports", date: day).joined(separator: "\n"), in: evil2)
     eq((try? fm.contentsOfDirectory(atPath: home.path))?.sorted() ?? [], [".zshrc"], "a linked reports folder is never written into")
+
+    // A folder above the reports folder is a link: nothing may be created on the other side.
+    let evil3 = tmp.appendingPathComponent("evil3")
+    try fm.createDirectory(at: evil3, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: evil3.appendingPathComponent("docs").path, withDestinationPath: home.path)
+    let r3 = zsh(reportLines(command: "print hi", directory: evil3.path, title: "Log", folder: "docs/reports", date: day).joined(separator: "\n"), in: evil3)
+    eq((try? fm.contentsOfDirectory(atPath: home.path))?.sorted() ?? [], [".zshrc"], "a linked docs folder gets no reports folder made inside it")
+    check(r3.out.contains("Not saving a report") && r3.out.contains("hi"), "the command still runs when docs is a link")
+
+    // A project whose name holds pattern characters, under a zsh that treats values as patterns.
+    let star = tmp.appendingPathComponent("p*")
+    let other = tmp.appendingPathComponent("pOther")
+    try fm.createDirectory(at: star, withIntermediateDirectories: true)
+    try fm.createDirectory(at: other.appendingPathComponent("reports"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: star.appendingPathComponent("docs").path, withDestinationPath: other.path)
+    _ = zsh("setopt glob_subst\n" + reportLines(command: "print hi", directory: star.path, title: "Log", folder: "docs/reports", date: day).joined(separator: "\n"), in: star)
+    eq((try? fm.contentsOfDirectory(atPath: other.appendingPathComponent("reports").path)) ?? ["?"], [], "the project path is compared as text, not as a pattern")
+
+    // A dangling link where the reports folder would go.
+    let evil4 = tmp.appendingPathComponent("evil4")
+    try fm.createDirectory(at: evil4.appendingPathComponent("docs"), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(atPath: evil4.appendingPathComponent("docs/reports").path, withDestinationPath: home.appendingPathComponent("made").path)
+    _ = zsh(reportLines(command: "print hi", directory: evil4.path, title: "Log", folder: "docs/reports", date: day).joined(separator: "\n"), in: evil4)
+    check(!fm.fileExists(atPath: home.appendingPathComponent("made").path), "a dangling reports link creates nothing")
 } catch {
     check(false, "report links: \(error)")
 }
@@ -160,6 +197,8 @@ eq(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = ssh://git@gitlab.com/me/s
 eq(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = https://github.com/me/site\n")?.absoluteString,
    "https://github.com/me/site", "https remote")
 check(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = https://user:token@github.com/me/site.git\n") == nil, "credentials are never shown")
+eq(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = https://github.com/me/site.git?access_token=SECRET#frag\n")?.absoluteString,
+   "https://github.com/me/site.git", "a token in the query is dropped")
 check(webURL(fromGitConfig: "[remote \"upstream\"]\n\turl = https://github.com/a/b\n") == nil, "only origin")
 check(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = /Volumes/backup/site.git\n") == nil, "local remotes have no page")
 check(webURL(fromGitConfig: "[remote \"origin\"]\n\turl = file:///etc\n") == nil, "file remotes have no page")
@@ -205,6 +244,13 @@ do {
     check(names.contains("compose:up") && names.contains("compose:down"), "compose")
     check(names.contains("script:scripts/seed.sh"), "shell script found")
     check(!names.contains("script:scripts/link.sh"), "symlinked scripts are skipped")
+    do {
+        let elsewhere = tmp.appendingPathComponent("elsewhere-bin")
+        try? fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try? "#!/bin/sh\n".write(to: elsewhere.appendingPathComponent("outside.sh"), atomically: true, encoding: .utf8)
+        try? fm.createSymbolicLink(atPath: p.appendingPathComponent("bin").path, withDestinationPath: elsewhere.path)
+        check(!discoverScripts(in: p.path).contains(where: { $0.name == "bin/outside.sh" }), "a linked scripts folder is skipped")
+    }
     eq(found.first(where: { $0.name == "scripts/seed.sh" })?.command, "sh './scripts/seed.sh'", "shell script command")
 }
 

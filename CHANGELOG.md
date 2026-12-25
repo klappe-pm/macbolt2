@@ -2,11 +2,22 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased: MacBolt 2
+## Unreleased
+
+Security fixes from a review of the app against SECURITY.md.
+
+- A command with blanks is now also refused when it uses arithmetic (`((`, `$[`), a `${...}` expansion, a subscript holding a blank, a `$` directly before a blank, or a comment that starts a line or follows `;`, `&`, `|` or a bracket. In each of these a typed value could run as a command. If one of your own commands is now refused, move the blank out of that spot.
+- A report is no longer started when a folder above the reports folder is a link that leaves the project. Before, no report was written, but an empty folder was made on the other side of the link.
+- The check that a report stays inside the project compares the project path as text, so a project name with `*` or `[` cannot widen it under zsh's `glob_subst` option.
+- A linked `scripts` or `bin` folder in a project is skipped, like linked script files already were.
+- "Open on the Web" drops the query and fragment of the remote address, where a token can sit.
+- Tests: the check for personal paths and secrets reported "clean" when it had found some, if there were enough files to scan. It now fails as intended.
+
+### MacBolt 2
 
 MacBolt 2 is a new app in `app/`, built with Tauri, with a Rust core and a command-line twin, `boltctl`. It installs beside MacBolt 1.x and shares its settings. `app/docs/guide.md` says how to use it.
 
-### Added
+#### Added
 
 - Screens for the day's work, projects and pull requests, sessions, running servers and jobs, agent configuration and drift, usage and costs, the design system, accounts and domains, planning, and spaces. Counts lead to their rows, rows to their record, and a record to the file it came from.
 - Views: pages you put together from panels. A panel shows any list MacBolt reads as a table, a count, bars by day, a share or a short list. Panels can be dragged, resized and filtered. A view can be exported as a dated Markdown report. Four starter views ship with it.
