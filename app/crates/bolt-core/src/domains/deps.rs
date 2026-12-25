@@ -60,7 +60,7 @@
 //!
 //! `deps.project {project}` → `{ project, projectName, known, to, scope, counts, rows: [{ id, component, kind,
 //! kindLabel, core, coreLabel, adopted, detail, latest, latestSource, changed, state, stateLabel, tone, since, source,
-//! to, driftTo, push, pushNote, suggested }], pushAll, notes }`. `latestSource` is where the centre's side was read
+//! to, driftTo, push, pushNote, suggested }], pushAll, pushShared, notes }`. `latestSource` is where the centre's side was read
 //! (the component's file or folder in its core: `<design system>/releases` for the design-system version), or null. `adopted` is short (a version, "3 of 9 files", a state word);
 //! `detail` is the owning domain's sentence about it. `project` is a full path (tilde allowed; a relative path is
 //! refused, a trailing slash or `..` is resolved), `global` for the runtimes on this Mac, or `scope:<id>`.
@@ -69,13 +69,17 @@
 //! matrix for a managed delivery, the runtime file it was loaded from for an unmanaged one.
 //! `push` is the owning domain's guarded command as an ActionDef: `config.syncProject {project: <scope id>}`
 //! for a source-tree component (it syncs the whole project, so the label says "Sync project"),
-//! `ds.upgrade {id, version}` for a design system that is behind, and null with a `pushNote` for shared
-//! components and design-system parts (they move with the version). Nothing delivers a shared component into a
-//! project yet: `ds.controlApply` only opens a pull request in shared-components that changes which components
-//! the register switches on (`registry/projects.json`), so it cannot move a project's copy to a newer version. A
-//! shared row's `pushNote` names the fix for its own case: copy the newer version in (behind), copy it in or switch
-//! it off in Component control (missing), the checkout to clone (not checked), the register entry to add (a
-//! project the register does not list), or the record to remove (unresolved).
+//! `ds.upgrade {id, version}` for a design system that is behind, null with a `pushNote` for design-system parts
+//! (they move with the version). A shared component that is behind in a project on this Mac is carried by Component
+//! updates (`updates.*`): its push is `updates.prepare {project, component}` (a tested branch in a worktree beside the
+//! project), `updates.publish {project, component}` once a prepared branch whose checks passed is on disk, or a link
+//! to the pull request (`/pulls/<slug#n>`) once one was opened. A major keeps a `pushNote` that its pull request
+//! waits for approval. When the component-updates command line is not on this Mac, or for any other shared case,
+//! the push is null and the `pushNote` names the fix: copy the newer version in (behind, no command line), copy it in
+//! or switch it off in Component control (missing), the checkout to clone (not checked), the register entry to add
+//! (a project the register does not list), or the record to remove (unresolved). `deps.project` also answers
+//! `pushShared`: `updates.prepare {project}` (every behind shared component at once) when any shared row can be
+//! prepared, else null.
 //!
 //! `deps.component {id}` → `{ id, component, kind, kindLabel, core, coreLabel, source, latest, changed,
 //! description, to, unresolved, usedBy: [{ project, projectName, known, adopted, detail, state, stateLabel, tone,
@@ -99,7 +103,8 @@ use std::path::{Path, PathBuf};
 const CAP: usize = 60;
 const CONFIG_KINDS: &[&str] = &["skills", "rules", "hooks", "mcp", "agents", "plugins", "commands"];
 const NO_EDGES: &str = "No dependencies are recorded. Only matrix deliveries, components.json entries and design-system references count.";
-const SHARED_PUSH_NOTE: &str = "Nothing updates a project's copy of a shared component yet. Component control only changes which components the register switches on, as a pull request in shared-components.";
+const SHARED_PUSH_NOTE: &str = "A shared component that is behind is updated by Component updates: Prepare makes and tests a branch in a worktree beside the project, and Publish opens its pull request. A missing or unknown one is fixed by hand.";
+const SHARED_MAJOR_NOTE: &str = "A major release: Prepare makes and tests the branch, and its pull request waits for your approval. It never merges on its own.";
 const SHARED_MISSING_NOTE: &str = "Nothing delivers a shared component into a project yet. Copy it into the project and record it in shared-components.json, or switch it off for this project in Component control.";
 const SHARED_UNRESOLVED_NOTE: &str = "The centre has no component by this name. Remove it from the project's shared-components.json, or add it to shared-components.";
 const PARTS_PUSH_NOTE: &str = "A part moves with the project's design-system version.";
@@ -247,6 +252,8 @@ struct Use {
     known: bool,
     /// Why there is no push and what to do instead, when the owning domain decides it per use (shared components).
     push_note: Option<String>,
+    /// The push for a shared component, decided per use from Component updates' run logs.
+    push: Option<Value>,
 }
 
 impl Use {
@@ -288,6 +295,10 @@ struct Inputs {
     /// Raw path → canonical path, for every project path the answers name that goes through a symlink.
     /// A path with no entry stands as it is.
     real: BTreeMap<String, String>,
+    /// The component-updates command line is on this Mac, so a shared component that is behind can be prepared.
+    updates_found: bool,
+    /// Component updates' run logs (`updates::run_rows`), newest first.
+    update_runs: Vec<Value>,
 }
 
 /// A project path as an answer names it → the spelling Projects lists it under, and whether it is one of
@@ -442,7 +453,11 @@ fn gather() -> Inputs {
             )
         },
     );
+    let update_runs = crate::domains::updates::run_rows(&repos);
+    let updates_found = crate::domains::updates::locate_with(&repos).is_ok();
     let mut inp = Inputs {
+        updates_found,
+        update_runs,
         last_sync: source_root.as_deref().and_then(last_sync_in),
         source_root: source_root.map(|p| util::tilde(&p)),
         inventories,
@@ -559,6 +574,7 @@ fn source_facts(inp: &Inputs, f: &mut Facts) {
                     drift_id: listed.map(|_| drift_id),
                     known,
                     push_note: None,
+                    push: None,
                 });
             }
         }
@@ -630,6 +646,7 @@ fn ds_facts(inp: &Inputs, f: &mut Facts) {
             drift_id: None,
             known,
             push_note: None,
+            push: None,
         });
         for u in r["partUsage"].as_array().into_iter().flatten() {
             let Some(part) = str_of(u, "part") else { continue };
@@ -668,6 +685,7 @@ fn ds_facts(inp: &Inputs, f: &mut Facts) {
                 drift_id: None,
                 known,
                 push_note: None,
+                push: None,
             });
         }
     }
@@ -772,15 +790,25 @@ fn shared_facts(inp: &Inputs, f: &mut Facts) {
             },
             (None, _) => (State::Missing, "not recorded".to_string(), "The register switches it on, but the project's shared-components.json does not record it.".to_string()),
         };
-        let push_note = shared_push_note(SharedCase {
-            state,
-            name: &name,
-            latest: centre.map(String::as_str),
-            folder: folders.get(&name).map(String::as_str),
-            fix: if found { None } else { str_of(c, "fix") },
-            listed: registered.contains(&project),
-            switched_on: in_register,
-        });
+        let known = known_of.get(&project).copied().unwrap_or(false);
+        let (push, push_note) = match (state, in_file, centre) {
+            (State::Behind, Some(from), Some(latest)) if known && inp.updates_found => {
+                let (push, note) = shared_push(inp, &project, &name, from, latest);
+                (Some(push), note)
+            }
+            _ => (
+                None,
+                Some(shared_push_note(SharedCase {
+                    state,
+                    name: &name,
+                    latest: centre.map(String::as_str),
+                    folder: folders.get(&name).map(String::as_str),
+                    fix: if found { None } else { str_of(c, "fix") },
+                    listed: registered.contains(&project),
+                    switched_on: in_register,
+                })),
+            ),
+        };
         f.uses.push(Use {
             component: id,
             project_name: name_of(&project),
@@ -791,11 +819,47 @@ fn shared_facts(inp: &Inputs, f: &mut Facts) {
             since: None,
             source: if in_file.is_some() { Some(format!("{}/{SHARED_FILE}", util::tilde(Path::new(&project)))) } else { register_file.clone() },
             drift_id: None,
-            known: known_of.get(&project).copied().unwrap_or(false),
-            push_note: Some(push_note),
+            known,
+            push_note,
+            push,
             project,
         });
     }
+}
+
+/// True when moving from `from` to `to` is breaking under the caret rule Component updates uses: a new major,
+/// a new minor in 0.x, any change in 0.0.x, and any prerelease.
+fn breaking(from: &str, to: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64, u64, bool)> {
+        let s = s.trim().trim_start_matches('v');
+        let (core, pre) = match s.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (s, false),
+        };
+        let mut p = core.split('.').map(|x| x.parse::<u64>().ok());
+        Some((p.next()??, p.next().unwrap_or(Some(0))?, p.next().unwrap_or(Some(0))?, pre))
+    };
+    match (parse(from), parse(to)) {
+        (Some(a), Some(b)) => b.3 || a.0 != b.0 || (a.0 == 0 && (a.1 != b.1 || (a.1 == 0 && a.2 != b.2))),
+        _ => true,
+    }
+}
+
+/// The push for a shared component that is behind in a project on this Mac, from Component updates' run logs:
+/// the pull request when one was opened, Publish when a prepared branch whose checks passed is on disk, else
+/// Prepare. A major also says that its pull request waits for approval.
+fn shared_push(inp: &Inputs, project: &str, name: &str, from: &str, latest: &str) -> (Value, Option<String>) {
+    let mine = |r: &&Value, command: &str| {
+        r["command"] == command && r["state"] != "exists" && r["component"] == name && r["to"] == latest && r["projectPath"].as_str().is_some_and(|p| resolve(inp, p).0 == project)
+    };
+    let subject = format!("{name} {latest}");
+    let major = breaking(from, latest).then(|| SHARED_MAJOR_NOTE.to_string());
+    if let Some(id) = inp.update_runs.iter().find(|r| mine(r, "publish") && r["state"] == "published").and_then(|r| str_of(r, "pullId")) {
+        return (json!({ "label": "Open the pull request", "kind": "nav", "to": format!("/pulls/{}", urlencode(&id)), "subject": subject }), Some("A pull request is open for this update.".into()));
+    }
+    let ready = inp.update_runs.iter().find(|r| mine(r, "prepare")).is_some_and(|r| r["state"] == "prepared" && r["passed"] == true && r["worktreeExists"] == true);
+    let (label, cmd) = if ready { (format!("Publish {latest}"), "updates.publish") } else { (format!("Prepare {latest}"), "updates.prepare") };
+    (json!({ "label": label, "kind": "change", "cmd": cmd, "args": { "project": project, "component": name }, "project": project, "tone": "primary", "subject": subject }), major)
 }
 
 /// What `shared_push_note` needs to know about one shared-component use.
@@ -834,7 +898,7 @@ fn shared_push_note(s: SharedCase) -> String {
         State::Behind => {
             let latest = s.latest.unwrap_or("the newer version");
             let from = s.folder.map(|f| format!(" from {f}")).unwrap_or_default();
-            format!("Nothing updates a project's copy of a shared component yet. Copy {} {latest}{from} into the project, then record {latest} in its {SHARED_FILE}.", s.name)
+            format!("Component updates is not on this Mac (merge sc-updates/work in shared-components), or the project is not. Until then, copy {} {latest}{from} into the project and record {latest} in its {SHARED_FILE}.", s.name)
         }
         _ => "Up to date.".to_string(),
     };
@@ -1146,8 +1210,11 @@ fn push_for(c: &Component, u: &Use) -> (Value, Option<String>) {
             _ => (Value::Null, Some("Up to date.".into())),
         },
         "dsParts" => (Value::Null, Some(PARTS_PUSH_NOTE.into())),
-        // ds.controlApply changes only the register, so there is no command that pushes a shared component.
-        "shared" => (Value::Null, Some(u.push_note.clone().unwrap_or_else(|| SHARED_PUSH_NOTE.into()))),
+        // Component updates carries a shared component that is behind; the push was decided per use.
+        "shared" => match &u.push {
+            Some(push) => (push.clone(), u.push_note.clone()),
+            None => (Value::Null, Some(u.push_note.clone().unwrap_or_else(|| SHARED_PUSH_NOTE.into()))),
+        },
         _ => {
             if c.unresolved {
                 return (Value::Null, Some("Not in the source tree. Adopt it from Drift first.".into()));
@@ -1232,6 +1299,12 @@ fn project_value(f: &Facts, project: &str) -> Value {
         Some(s) => json!({ "label": "Sync project", "kind": "change", "cmd": "config.syncProject", "args": { "project": s }, "project": project, "tone": "primary" }),
         None => Value::Null,
     };
+    // Every shared component that is behind, prepared at once: Component updates without --component.
+    let push_shared = if rows.iter().any(|(c, u)| c.kind == "shared" && u.push.as_ref().is_some_and(|p| p["cmd"] == "updates.prepare")) {
+        json!({ "label": "Update shared components", "kind": "change", "cmd": "updates.prepare", "args": { "project": project }, "project": project, "tone": "primary" })
+    } else {
+        Value::Null
+    };
     let mut by_state: BTreeMap<&str, usize> = BTreeMap::new();
     for (_, u) in &rows {
         *by_state.entry(u.state.word()).or_default() += 1;
@@ -1254,6 +1327,7 @@ fn project_value(f: &Facts, project: &str) -> Value {
         "counts": { "rows": rows.len(), "outOfDate": rows.iter().filter(|(_, u)| !u.state.is_current()).count(), "byState": by_state },
         "rows": rows.iter().map(|(c, u)| row_json(c, u)).collect::<Vec<_>>(),
         "pushAll": push_all,
+        "pushShared": push_shared,
         "notes": notes,
     })
 }
@@ -1461,6 +1535,7 @@ mod tests {
             ],
             known,
             real: BTreeMap::new(),
+            ..Default::default()
         }
     }
 
@@ -1744,7 +1819,7 @@ mod tests {
         // An unknown core on a component is handled: no edge, no panic.
         let mut f2 = f.clone();
         f2.components.push(Component { id: "x/y".into(), kind: "x".into(), name: "y".into(), core: "nowhere", source: None, latest: None, changed: None, description: String::new(), to: "/config".into(), unresolved: false });
-        f2.uses.push(Use { component: "x/y".into(), project: "/p/q".into(), project_name: "q".into(), scope: None, adopted: "1".into(), detail: String::new(), state: State::Current, since: None, source: None, drift_id: None, known: false, push_note: None });
+        f2.uses.push(Use { component: "x/y".into(), project: "/p/q".into(), project_name: "q".into(), scope: None, adopted: "1".into(), detail: String::new(), state: State::Current, since: None, source: None, drift_id: None, known: false, push_note: None, push: None });
         let g2 = graph_value(&f2, &[], &[]);
         assert_eq!(g2["edges"].as_array().unwrap().len(), 1);
         assert_eq!(node(&g2, "component:x/y")["kindLabel"], "Component");
@@ -1788,11 +1863,11 @@ mod tests {
         assert!(part["push"].is_null());
         assert_eq!(part["pushNote"], PARTS_PUSH_NOTE);
         let shared = row("shared/release-kit");
-        // ds.controlApply changes only the register, so a behind shared component has no push, and the note names the fix.
+        // Without the component-updates command line on this Mac, a behind shared component has no push, and the note names the fix.
         assert!(shared["push"].is_null());
         assert_eq!(
             shared["pushNote"],
-            "Nothing updates a project's copy of a shared component yet. Copy release-kit 0.2.0 from ~/projects/shared-components/release-kit into the project, then record 0.2.0 in its shared-components.json."
+            "Component updates is not on this Mac (merge sc-updates/work in shared-components), or the project is not. Until then, copy release-kit 0.2.0 from ~/projects/shared-components/release-kit into the project and record 0.2.0 in its shared-components.json."
         );
         assert!(shared["suggested"]["kind"] == "nav", "no change is suggested for a shared component: {}", shared["suggested"]);
         assert_eq!(shared["adopted"], "0.1.0");
@@ -1941,7 +2016,7 @@ mod tests {
         assert_eq!(note("shared/ghost", "/p/alpha"), SHARED_UNRESOLVED_NOTE);
         // Behind in a project the register does not list: the register fix comes after the copy fix.
         let beta = note("shared/guardline", "/p/beta");
-        assert!(beta.as_str().unwrap().starts_with("Nothing updates a project's copy of a shared component yet. Copy guardline 0.1.0 from ~/projects/shared-components/guardline"), "{beta}");
+        assert!(beta.as_str().unwrap().starts_with("Component updates is not on this Mac (merge sc-updates/work in shared-components), or the project is not. Until then, copy guardline 0.1.0 from ~/projects/shared-components/guardline"), "{beta}");
         assert!(beta.as_str().unwrap().ends_with("The register does not list this project: add it in Component control."), "{beta}");
         // Current, recorded by the project, but the register does not switch it on.
         assert_eq!(note("shared/release-kit", "/p/beta"), "Up to date. The register does not list this project: add it in Component control.");
@@ -1967,6 +2042,60 @@ mod tests {
     #[test]
     fn a_shared_component_the_register_leaves_off_says_to_switch_it_on() {
         let s = shared_push_note(SharedCase { state: State::Behind, name: "kit", latest: Some("2.0.0"), folder: None, fix: None, listed: true, switched_on: false });
-        assert_eq!(s, "Nothing updates a project's copy of a shared component yet. Copy kit 2.0.0 into the project, then record 2.0.0 in its shared-components.json. Switch it on for this project in Component control so the register records it.");
+        assert_eq!(s, "Component updates is not on this Mac (merge sc-updates/work in shared-components), or the project is not. Until then, copy kit 2.0.0 into the project and record 2.0.0 in its shared-components.json. Switch it on for this project in Component control so the register records it.");
+    }
+
+    #[test]
+    fn a_behind_shared_component_is_prepared_then_published_then_opened() {
+        let mut inp = inputs();
+        inp.updates_found = true;
+        // beta is behind on guardline, and beta is one of the projects on this Mac.
+        let push_of = |inp: &Inputs| -> (Value, Value) {
+            let f = facts_from(inp);
+            let c = component_value(&f, "shared/guardline").unwrap();
+            let u = c["usedBy"].as_array().unwrap().iter().find(|u| u["project"] == "/p/beta").cloned().unwrap();
+            (u["push"].clone(), u["pushNote"].clone())
+        };
+        let (push, note) = push_of(&inp);
+        assert_eq!(push["cmd"], "updates.prepare");
+        assert_eq!(push["args"], json!({ "project": "/p/beta", "component": "guardline" }));
+        // 0.0.9 to 0.1.0 is a new minor in 0.x: breaking, so it says the pull request waits.
+        assert_eq!(note, SHARED_MAJOR_NOTE);
+        let p = project_value(&facts_from(&inp), "/p/beta");
+        assert_eq!(p["pushShared"]["cmd"], "updates.prepare");
+        assert_eq!(p["pushShared"]["args"], json!({ "project": "/p/beta" }));
+        let row = p["rows"].as_array().unwrap().iter().find(|r| r["id"] == "shared/guardline").unwrap();
+        assert_eq!(row["suggested"]["cmd"], "updates.prepare");
+        // A prepared branch whose checks passed: Publish.
+        inp.update_runs = vec![json!({ "command": "prepare", "component": "guardline", "to": "0.1.0", "projectPath": "/p/beta", "state": "prepared", "passed": true, "worktreeExists": true })];
+        assert_eq!(push_of(&inp).0["cmd"], "updates.publish");
+        assert!(project_value(&facts_from(&inp), "/p/beta")["pushShared"].is_null());
+        // Checks that failed do not publish.
+        inp.update_runs[0]["passed"] = json!(false);
+        assert_eq!(push_of(&inp).0["cmd"], "updates.prepare");
+        // A pull request was opened: the push leads to it.
+        inp.update_runs.insert(0, json!({ "command": "publish", "component": "guardline", "to": "0.1.0", "projectPath": "/p/beta", "state": "published", "pullId": "o/beta#4" }));
+        let (push, _) = push_of(&inp);
+        assert_eq!(push["kind"], "nav");
+        assert_eq!(push["to"], "/pulls/o%2Fbeta%234");
+        // A later publish that failed (gh: the pull request is already open) does not hide it.
+        inp.update_runs.insert(0, json!({ "command": "publish", "component": "guardline", "to": "0.1.0", "projectPath": "/p/beta", "state": "publish-failed" }));
+        assert_eq!(push_of(&inp).0["to"], "/pulls/o%2Fbeta%234");
+        // Missing and unresolved rows keep their notes: Component updates does not deliver a new component.
+        let f = facts_from(&inp);
+        let delta = component_value(&f, "shared/guardline").unwrap()["usedBy"].as_array().unwrap().iter().find(|u| u["project"] == "/p/delta").cloned().unwrap();
+        assert!(delta["push"].is_null());
+        assert_eq!(delta["pushNote"], SHARED_MISSING_NOTE);
+    }
+
+    #[test]
+    fn majors_follow_the_caret_rule() {
+        assert!(!breaking("0.2.0", "0.2.1"));
+        assert!(breaking("0.2.0", "0.3.0"));
+        assert!(breaking("0.0.1", "0.0.2"));
+        assert!(breaking("1.4.0", "2.0.0"));
+        assert!(!breaking("1.4.0", "1.5.0"));
+        assert!(breaking("1.4.0", "1.4.1-rc.1"));
+        assert!(breaking("x", "1.0.0"));
     }
 }

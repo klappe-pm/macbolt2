@@ -231,7 +231,7 @@ describe("a project's dependencies", () => {
     await waitFor(() => expect(calls.some((c) => c.cmd === "config.syncProject" && c.args.confirm === true && c.args.project === "web")).toBe(true));
   });
 
-  const KERNEL_NOTE = "Nothing updates a project's copy of a shared component yet. Copy kernel 0.2.0 from ~/projects/shared-components/kernel into the project, then record 0.2.0 in its shared-components.json.";
+  const KERNEL_NOTE = "Component updates is not on this Mac (merge sc-updates/work in shared-components), or the project is not. Until then, copy kernel 0.2.0 from ~/projects/shared-components/kernel into the project and record 0.2.0 in its shared-components.json.";
 
   it("says why nothing can be pushed when there is no push", async () => {
     const shared: DepProject = {
@@ -255,6 +255,32 @@ describe("a project's dependencies", () => {
     expect(within(rows).getByText("Open")).toBeInTheDocument();
     expect(within(rows).queryByText(/Update shared components|Open pull request/)).not.toBeInTheDocument();
     expect(calls.some((c) => c.cmd === "ds.controlApply" || c.cmd === "ds.controlPlan")).toBe(false);
+  });
+
+  it("offers Component updates for behind shared components, and keeps a major's note beside its push", async () => {
+    const MAJOR = "A major release: Prepare makes and tests the branch, and its pull request waits for your approval. It never merges on its own.";
+    const prep = (component: string) => ({ label: "Prepare 0.2.0", kind: "change" as const, cmd: "updates.prepare", args: { project: WEB, component }, project: WEB, tone: "primary" as const });
+    const base = {
+      ...project.rows[0], kind: "shared" as const, kindLabel: "Shared component", core: "shared" as const, coreLabel: "Shared components",
+      state: "behind" as const, stateLabel: "behind", tone: "warn" as const, adopted: "0.1.0", latest: "0.2.0",
+    };
+    const shared: DepProject = {
+      ...project,
+      scope: null,
+      pushAll: null,
+      pushShared: { label: "Update shared components", kind: "change", cmd: "updates.prepare", args: { project: WEB }, project: WEB, tone: "primary" },
+      rows: [
+        { ...base, id: "shared/kernel", component: "kernel", push: prep("kernel"), pushNote: MAJOR, suggested: prep("kernel") },
+        { ...base, id: "shared/kit", component: "kit", push: prep("kit"), pushNote: null, suggested: prep("kit") },
+      ],
+    };
+    const { calls } = renderScreen(<Deps />, { path: `/dependencies/project/${fmt.enc(WEB)}`, mock: { "deps.project": shared } });
+    const push = await waitFor(() => table("Push updates"));
+    expect(within(push).getByText(MAJOR)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Update shared components/ }));
+    await waitFor(() => expect(calls.some((c) => c.cmd === "updates.prepare" && (c.args as { project?: string }).project === WEB && !("component" in c.args))).toBe(true));
+    const rows = table("Components");
+    expect(within(rows).getAllByRole("button", { name: /Prepare 0.2.0/ })).toHaveLength(2);
   });
 
   it("says everything is current rather than quoting a current row's note", async () => {

@@ -25,7 +25,8 @@ const columns: Column<ComponentUse>[] = [
   { key: "state", header: "State", value: (u) => u.stateLabel, cell: (u) => <StateCell state={u.state} label={u.stateLabel} tone={u.tone} /> },
   { key: "since", header: "Since", value: (u) => u.since, cell: (u) => (u.since ? <span title={fmt.dateTime(u.since)}>{fmt.ago(u.since)}</span> : null), hideBlank: true },
   { key: "drift", header: "Drift record", value: (u) => (u.driftTo ? "Compare" : null), cell: (u) => (u.driftTo ? <Go to={u.driftTo}>Compare</Go> : null), hideBlank: true },
-  { key: "detail", header: "Why", value: (u) => u.detail || u.pushNote, hideBlank: true },
+  // A push can come with a note of its own (a major shared component waits for approval): both are shown.
+  { key: "detail", header: "Why", value: (u) => (u.push && u.pushNote ? [u.detail, u.pushNote].filter(Boolean).join(" ") : u.detail || u.pushNote), hideBlank: true },
   { key: "source", header: "Source", value: (u) => u.source, cell: (u) => (u.source ? <Source value={u.source} className="font-mono text-xs" /> : null), hideBlank: true },
 ];
 

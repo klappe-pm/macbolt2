@@ -139,6 +139,8 @@ export interface DepProject {
   counts: { rows: number; outOfDate: number; byState: Partial<Record<DepState, number>> };
   rows: ProjectRow[];
   pushAll: CoreAction | null;
+  /** `updates.prepare {project}`: every shared component that is behind, prepared at once. Null when none can be. */
+  pushShared?: CoreAction | null;
   notes: string[];
 }
 

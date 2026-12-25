@@ -6,6 +6,7 @@ import { HooksScreen } from "./hooks";
 import { MatrixScreen } from "./matrix";
 import { ModelsScreen } from "./models";
 import { PermissionsScreen } from "./permissions";
+import { StoreDiffScreen, StoreItemScreen, StoreScreen } from "./store";
 import { SyncScreen } from "./sync";
 
 export { datasets } from "./datasets";
@@ -22,6 +23,9 @@ export const routes: RouteObject[] = [
   { path: "/config/models", element: <ModelsScreen /> },
   { path: "/config/plugins", element: <MatrixScreen key="plugins" kind="plugins" /> },
   { path: "/config/sync", element: <SyncScreen /> },
+  { path: "/config/store", element: <StoreScreen /> },
+  { path: "/config/store/diff", element: <StoreDiffScreen /> },
+  { path: "/config/store/:kind/:id", element: <StoreItemScreen /> },
   { path: "/config/item/:kind/:id", element: <ItemScreen /> },
   { path: "/drift", element: <DriftScreen /> },
   { path: "/drift/:id", element: <DriftDetailScreen /> },

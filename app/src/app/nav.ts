@@ -2,7 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity, AppWindow, Bell, Blocks, Bot, Boxes, CalendarDays, Clock, Cloud, Database, FileText, FolderGit2, GitBranch,
   GitPullRequest, Globe, History, KeyRound, LayoutDashboard, LayoutList, ListChecks, MessageSquareText, Network, Play, Puzzle,
-  Settings, SlidersHorizontal, Sun, Target, TerminalSquare, TriangleAlert, Wallet, Wrench,
+  RefreshCw, Settings, SlidersHorizontal, Sun, Target, TerminalSquare, TriangleAlert, Wallet, Wrench,
 } from "lucide-react";
 
 export interface NavItem {
@@ -62,6 +62,7 @@ export const NAV: NavGroup[] = [
       { to: "/usage", label: "Usage and costs", icon: Wallet },
       { to: "/components", label: "Design system", icon: Puzzle },
       { to: "/dependencies", label: "Dependencies", icon: Network },
+      { to: "/updates", label: "Component updates", icon: RefreshCw },
     ],
   },
   {

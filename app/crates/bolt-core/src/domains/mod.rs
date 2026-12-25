@@ -19,6 +19,8 @@ pub mod agents;
 pub mod reports;
 pub mod deps;
 pub mod inspect;
+pub mod updates;
+pub mod configstore;
 
 use serde_json::Value;
 
@@ -53,4 +55,6 @@ pub const HANDLERS: &[Handler] = &[
     reports::dispatch,
     deps::dispatch,
     inspect::dispatch,
+    updates::dispatch,
+    configstore::dispatch,
 ];

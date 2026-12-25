@@ -8,7 +8,7 @@ Open **Today**. It shows, in this order: what is waiting for you, where you stop
 
 When a source is slow, the overview shows its last answer and says so at the top: "Reading repositories again. Shown as of 3 min ago." An answer more than a day old is called out plainly, so an old list is never taken for a fresh one.
 
-Press **⌘K** to find anything by name: screens, projects, sessions, prompts, commands, pull requests, plan items, to-dos, spaces, setups, repositories and their checked-out branches, running servers (by port too), containers, background jobs, skills, rules, hooks, agents, accounts, domains, views and workspaces. When there are more matches than it shows, it says so; type more to narrow them. **Actions** in the same list saves, renames, duplicates or deletes the current workspace, saves a new one, makes a new view, opens the Inspector, changes the look, and opens the **Hooks** tab on Agents to install the hook. Press **⌘\\** to fold the sidebar.
+Press **⌘K** to find anything by name: screens, projects, sessions, prompts, commands, pull requests, plan items, to-dos, spaces, setups, repositories and their checked-out branches, running servers (by port too), containers, background jobs, skills, rules, hooks, agents, accounts, domains, views and workspaces. When there are more matches than it shows, it says so; type more to narrow them. **Actions** in the same list saves, edits, opens, renames, duplicates or deletes the current workspace, saves a new one, makes a new view, opens the Inspector, changes the look, and opens the **Hooks** tab on Agents to install the hook. Press **⌘\\** to fold the sidebar.
 
 ## The window
 
@@ -91,14 +91,33 @@ A workspace is how this window is arranged:
 - the columns of each table
 - the screen you were on
 
-It is not a space: a space is what opens for a project, and a workspace is how MacBolt itself looks. The light or dark look is not part of it.
+It is not a space: a space is what opens for a project, and a workspace is how MacBolt itself looks. A workspace can also say what it is for and what to start, by naming spaces and session setups (see **What a workspace opens** below). The light or dark look is not part of it.
 
 The workspace button sits in the header, next to the context. It shows the workspace's name, or **No workspace**.
 
 - **Save a new one:** arrange the window, open the menu, type a name at the bottom and choose **Save as new workspace**.
 - **Save changes:** once you change the arrangement, a dot and the word **unsaved** appear on the button. **Save** writes the changes to the current workspace.
-- **Switch:** choose a workspace in the menu, or press **⌘K** and pick it under **Switch workspace**. With unsaved changes, MacBolt asks first: **Save and switch**, **Switch without saving**, or **Cancel**.
+- **Switch:** choose a workspace in the menu, or press **⌘K** and pick it under **Switch workspace**. If there are unsaved changes, MacBolt asks first. You can choose **Save and switch**, **Switch without saving** or **Cancel**.
 - **Manage:** the **…** beside a workspace holds **Rename**, **Duplicate** and **Delete**. Delete asks first.
+
+**What a workspace opens.** Choose **Edit workspace…** in the menu, or press **⌘K** and pick it under **Actions**. You can choose:
+
+- **Context:** the space or project the window switches to when the workspace opens. A session with no folder of its own starts in the context's first project.
+- **Spaces to open:** they open in the order you tick them.
+- **Sessions to start:** each one uses a saved setup from **Sessions → Setups**. It starts in the project you pick for it. With no project picked, it starts in the setup's own folder, or else in the context's project.
+- **Screen:** the screen to show afterwards. Leave it blank to use the screen saved with the arrangement.
+
+MacBolt checks these when you save. A space or setup that no longer exists is refused, and the message names it. In the sheet it shows in red, so you can untick it.
+
+**Open workspace…** in the menu or under **⌘K** first shows what will happen:
+
+- each space it opens, with the exact steps
+- each session it starts, with the folder and the command
+- anything that cannot start, and why
+
+Nothing starts until you choose **Open**. MacBolt then runs each part in order. Afterwards, it shows the result of each part, sets the context and goes to the screen (unless every part failed). If one part fails, the others still run, and the failure is named. If anything in the workspace changed after the preview was shown, nothing starts and the new preview is shown instead.
+
+Switching to a workspace only arranges the window and never starts anything. When the workspace names spaces or sessions, the switch asks first and offers **Switch** or **Switch and open**. **Switch and open** shows the same preview before anything starts. When you also have unsaved changes, the question has a **Switch and open** tick box.
 
 Workspaces are kept in `~/Library/Application Support/MacBolt/ui/workspaces.json`.
 
@@ -224,6 +243,18 @@ Codex sessions are always read from their processes, because MacBolt does not in
 
 **Writes** counts the paths the hook's documentation says it writes. They come from its page under `docs/hooks`, from sentences that say it writes, appends, saves or creates something, else from the comment at the top of its script. A lock file it takes is listed with the folder it sits in, such as `<git dir>/source-save-session-end.flock`. **Not documented** means there is no page and no readable script; **None found** means the page names no path that way, which is not proof the hook writes nothing. Click the count to see each path and the file that says so.
 
+## Configuration → Store
+
+**Configuration → Store** is MacBolt's own copy of your agent configuration: runtime options, hooks, permissions, components, models and delivery settings, imported from the source tree into a private database in MacBolt's data folder. The source tree still delivers. The store is imported and checked; switching delivery to it is a separate step, and the other Configuration tabs keep editing the tree.
+
+- **Import from the source tree** reads the tree and writes the store. The tree is not changed, and importing an unchanged tree again changes nothing. A value that looks like a credential is never stored: the store keeps the name of the environment variable or keychain item that holds it, and flags a literal it had to replace. A file that holds what looks like a secret is kept as a hash only.
+- **Check parity** renders the store back into files inside its own folder and compares each with the tree. The parity table lists every file that differs, by runtime, project and kind; a row opens the tree's file beside the store's render. **Text moved** means a rule or instruction changed where it lives since the import: import again.
+- **Status** names the store's file, the tree's branch, when it was last imported, and how many rows each kind holds. The kind chips above the items table pick the kind to list; a row opens its fields, the file and place it came from, and every change an import made to it.
+- **Rule text** comes from `shared-components/rules`: one folder per area, each with its own `RULES.md`, and an index, `rules.json`. Import reads it too and keeps each rule with its full text, so an edited rule shows as a change in its revisions. **Rules source** in Status says where the rules were found: the Shared components setting, `~/projects/shared-components`, or, until `sc-rules/work` is merged, its worktree. When none has them, it says to merge `sc-rules/work`, and Import leaves the rules already in the store alone.
+- **Rules** lists the store's rules with a chip per area, each with its tier, the projects it reaches and its place in its `RULES.md`. A rule opens its text, the older copies it was merged from, and its revisions.
+- **Check parity** also compares each rule with the tree's rule file. **Merged** means the text was changed in the merge and the tree's file is still the one the merge read, which is expected. **Changed in the tree** means the tree's file was edited after the merge. **New in rules** and **Only in the tree** are rules one side has and the other does not. A rule's tag opens the two texts side by side.
+- **Rule text** in Status can be switched back to the tree's rule files (the old behaviour, kept while the switch is checked) and forward again. Each switch asks first and is recorded. No runtime receives anything different either way until delivery reads the store.
+
 ## Reports
 
 **Reports**, under Library, lists every dated report on this Mac in one place:
@@ -250,7 +281,7 @@ The **Sources** tab lists every kind, even those with no files, and where each o
 2. **What each one provides:** skills, rules, hooks, MCP servers, agents, plugins, commands, the design-system version and its parts, and shared components.
 3. **The projects that take them.**
 
-An amber line is behind, has drifted, or is switched on in the source but not delivered to the project yet; **Sync project** fixes that. A red one is a shared component the project should have and does not, which nothing here can deliver, or something the project uses that is not in the source. By default the graph groups by kind and shows the projects that most need work. Pick a kind, or **Show all**, to see each component. Click any box to open its screen. The tables under the graph list the same things.
+An amber line is behind, has drifted, or is switched on in the source but not delivered to the project yet; **Sync project** fixes that, or **Prepare** for a shared component (see **Component updates** below). A red one is a shared component the project should have and does not, which nothing here can deliver, or something the project uses that is not in the source. By default the graph groups by kind and shows the projects that most need work. Pick a kind, or **Show all**, to see each component. Click any box to open its screen. The tables under the graph list the same things.
 
 **The cores.** The **Cores** table at the top says whether each core is on this Mac. Each core has its own page: where it lives, its latest version, when the runtimes last synced, and the components it provides. **Open its screen** goes to where you manage it: **Configuration** for the source tree, **Design system** for the design system, and **Component control** for shared components. A core that is not on this Mac is amber, not red: its page says where MacBolt looked and how to fix it.
 
@@ -258,13 +289,31 @@ An amber line is behind, has drifted, or is switched on in the source but not de
 
 - **Sync project** brings the project's skills, rules, hooks and other configuration up to the source. It syncs the whole project at once.
 - **Upgrade to** a version moves the project to the newest design system.
+- **Update shared components** prepares every shared component the project is behind on, and a row's own **Prepare**, **Publish** or **Open the pull request** does one. See **Component updates** below.
 
-MacBolt shows the exact command and asks before it runs. Shared components and design-system parts cannot be pushed from here yet. The screen says why, and what to do instead:
+MacBolt shows the exact command and asks before it runs. Some things cannot be pushed from here. The screen says why, and what to do instead:
 
 - A design-system part moves with the project's design-system version.
-- A shared component that is out of date has to be copied into the project by hand; **Component control** only changes which components are switched on.
+- A shared component that is out of date, when the component-updates command line is not on this Mac: merge it into shared-components, or copy the newer version into the project by hand.
 - A shared component that is missing: copy it into the project and record it in `shared-components.json`, or switch it off for this project in **Component control**.
 - A shared component the source does not have: remove it from the project's `shared-components.json`, or add it to shared components.
+
+## Component updates
+
+**Component updates**, under Agent runtime after Dependencies, carries a new version of a shared component to every project that uses it. It runs the `component-updates` command line in your shared-components checkout. Until that is merged, MacBolt uses the worktree it was built in, `~/projects/shared-components.worktrees/sc-updates`, and the screen says so. If neither is on this Mac, the screen says to merge `sc-updates/work` in shared-components.
+
+**Pending updates** lists each project that records an older version than shared-components has. Each row shows the kind of release (patch, minor or major; a new minor in 0.x counts as major), how the last checks went and how many files change. Its button is the next step:
+
+- **Prepare** makes a worktree beside the project, at `<project>.worktrees/sc-update-<component>-<version>`, on a branch `sc-update/<component>-<version>` taken from origin's default branch. It copies the new files in, updates `shared-components.json`, runs the install and the project's test, typecheck, lint, check and build scripts (each stopped after 10 minutes), and commits there. Nothing is pushed, and your own checkout is not touched. A project with hand edits in a component's files is refused.
+- **Publish** pushes that branch and opens a pull request. It is offered only when the checks passed; a project with no check scripts counts as passed and says **No checks ran**. MacBolt shows the command line's own dry run first and asks before it runs.
+- **See why** when a prepare did not pass and left its worktree: it opens the run with each check's output. Prepare again only after the worktree is cleaned up (`node component-updates/src/cli.mjs clean <project> --abandon --yes` in shared-components; MacBolt has no button for this yet).
+- **Open the pull request** once one is open.
+
+**Nothing merges on its own** unless all of these hold: the checks passed in the worktree, the release is a patch or minor, and the project's default branch has required status checks on GitHub. Otherwise the pull request stays open and its text says why. A major release always waits for your approval. A project with no check scripts says **No checks ran** and is still published: only its GitHub checks would stand between it and a merge.
+
+**Automatic runs.** **Turn on** in the Status table installs a background job (`~/Library/LaunchAgents/dev.macbolt.component-updates.plist`) that every 30 minutes fetches shared-components (new releases are read at its `origin/main`) and each project's origin, then prepares and checks any new update. A branch whose pull request is already open is never pushed again. It does not publish unless **Publish automatically** is on; that setting is off until you turn it on, and it is read at every run. Turn automatic runs off to remove the job. Worktrees already prepared stay. The job keeps the list of projects and the command line's place from when it was turned on: after you add a project or merge component-updates, turn it off and on again.
+
+**Runs** lists every prepare and publish. Open one to see the output of each check. The logs are kept in `~/Library/Application Support/MacBolt/component-updates/`.
 
 ## When something looks wrong
 

@@ -2,16 +2,23 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
-import { Check, Copy, Ellipsis, LayoutPanelLeft, Pencil, Save, Trash2 } from "lucide-react";
+import { Check, Copy, Ellipsis, LayoutPanelLeft, Pencil, Play, Save, SlidersHorizontal, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useCall, type ActionResult } from "@/lib/api";
-import { useRunAction, type ActionDef } from "@/lib/actions";
+import { call, useCall, type ActionResult, type Preview } from "@/lib/api";
+import { tildePath, useContextList, useRunAction, type ActionDef } from "@/lib/actions";
 import { DEFAULT_LAYOUT, layoutOf, useUi, type Layout, type TableSettings, type WorkContext } from "@/lib/store";
 import { ActionButton } from "@/components/bolt/primitives";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { CommandGroup, CommandItem } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { SIDEBAR_MAX, SIDEBAR_MIN } from "./sidebar-resize";
+
+/** One session a workspace starts: a saved setup, in a project when one is named (else the setup's folder, then the context's). */
+export interface SetupRef {
+  setup: string;
+  project?: string | null;
+}
 
 /** One saved arrangement of the window, as `workspaces.list` returns it. */
 export interface Workspace {
@@ -19,8 +26,32 @@ export interface Workspace {
   name: string;
   /** Whatever the file holds. It is user-editable JSON: `cleanLayout` makes a `Layout` of it before anything applies it. */
   layout: Partial<Layout>;
+  /** What the workspace is for and what opening it starts. Switching applies only the layout; opening is its own action. */
+  context?: WorkContext | null;
+  /** Space ids to open, in order (`spaces.launch`). */
+  spaces?: string[];
+  /** Sessions to start after the spaces (`sessions.new`). */
+  setups?: SetupRef[];
+  /** The screen to show once opened. */
+  screen?: string | null;
   created?: string;
   updated?: string;
+}
+
+/** True when opening the workspace would start something. */
+export function hasLaunch(ws: Pick<Workspace, "spaces" | "setups"> | null | undefined): boolean {
+  return !!ws && (ws.spaces?.length ?? 0) + (ws.setups?.length ?? 0) > 0;
+}
+
+/** "2 spaces and 1 session", as the core words it. */
+export function launchWords(ws: Pick<Workspace, "spaces" | "setups">): string {
+  const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
+  const s = ws.spaces?.length ?? 0;
+  const k = ws.setups?.length ?? 0;
+  if (!s && !k) return "nothing to open";
+  if (!k) return n(s, "space", "spaces");
+  if (!s) return n(k, "session", "sessions");
+  return `${n(s, "space", "spaces")} and ${n(k, "session", "sessions")}`;
 }
 
 interface WorkspacesAnswer {
@@ -30,7 +61,8 @@ interface WorkspacesAnswer {
   last?: string | null;
 }
 
-export const HELP = "A workspace is how this window is arranged: context, sidebar, panel sizes and columns.";
+export const HELP =
+  "A workspace is how this window is arranged: context, sidebar, panel sizes and columns. It can also name the spaces to open and the sessions to start, which Open workspace runs after a preview.";
 
 export function useWorkspaces() {
   return useCall<WorkspacesAnswer>("workspaces.list", {}, { retry: false, staleTime: 30_000 });
@@ -139,6 +171,27 @@ export const useWorkspaceMenu = create<{
   show: (focus) => set({ open: true, focus, shownAt: Date.now() }),
 }));
 
+/** The workspace whose Edit workspace sheet is open, if any. The header menu and the palette open it. */
+export const useWorkspaceEditor = create<{ id: string | null; show: (id: string) => void; close: () => void }>()((set) => ({
+  id: null,
+  show: (id) => set({ id }),
+  close: () => set({ id: null }),
+}));
+
+/** The workspace whose Open workspace preview is showing, if any. The header menu, the palette and the switch prompt open it. */
+export const useOpenWorkspace = create<{
+  target: { id: string; name: string } | null;
+  /** Bumped on each show, so asking for the same workspace again reads a fresh preview. */
+  at: number;
+  show: (ws: { id: string; name: string }) => void;
+  close: () => void;
+}>()((set) => ({
+  target: null,
+  at: 0,
+  show: (ws) => set({ target: { id: ws.id, name: ws.name }, at: Date.now() }),
+  close: () => set({ target: null }),
+}));
+
 /**
  * Switches to a saved workspace: applies its (cleaned) layout and goes to its screen, if it names one.
  * When the arrangement has unsaved changes the switch waits for the prompt the header draws, so nothing is lost without asking.
@@ -147,7 +200,7 @@ export const useWorkspaceMenu = create<{
 function useSwitch() {
   const applyWorkspace = useUi((s) => s.applyWorkspace);
   const setPending = usePendingSwitch((s) => s.setPending);
-  const { dirty } = useLoadedWorkspace();
+  const { dirty, workspaceId } = useLoadedWorkspace();
   const navigate = useNavigate();
   const apply = (ws: Workspace) => {
     const layout = cleanLayout(ws.layout);
@@ -155,9 +208,10 @@ function useSwitch() {
     if (layout.screen) navigate(layout.screen);
   };
   // Any changed arrangement is asked about: one with no workspace to save to (none loaded, or deleted elsewhere) can
-  // still be saved as a new one first.
+  // still be saved as a new one first. A workspace that opens things is asked about too, so "Switch and open" is
+  // offered; a switch on its own never launches anything.
   const guarded = (ws: Workspace) => {
-    if (dirty) setPending(ws);
+    if (dirty || (hasLaunch(ws) && ws.id !== workspaceId)) setPending(ws);
     else apply(ws);
   };
   return { apply, guarded };
@@ -203,18 +257,76 @@ function useSaves() {
 
 /**
  * The question before a switch that would lose unsaved changes: save them, drop them, or stay. With no workspace to
- * save to, saving first opens the menu's "Save as new workspace" field instead.
+ * save to, saving first opens the menu's "Save as new workspace" field instead. A workspace that names spaces or
+ * setups is asked about even with nothing unsaved, so "Switch and open" is offered (a button, or a tick box beside
+ * the unsaved-changes choices); opening then shows the core's preview, and switching alone never launches anything.
  */
 function SwitchPrompt() {
   const pending = usePendingSwitch((s) => s.pending);
   const setPending = usePendingSwitch((s) => s.setPending);
-  const { workspaceId, workspaceName, loaded } = useLoadedWorkspace();
+  const { workspaceId, workspaceName, loaded, dirty } = useLoadedWorkspace();
   const showMenu = useWorkspaceMenu((s) => s.show);
+  const showOpen = useOpenWorkspace((s) => s.show);
   const { apply } = useSwitch();
   const { save } = useSaves();
   const [saving, setSaving] = useState(false);
+  // "Switch and open" in a prompt about unsaved changes: whichever switch is chosen, the preview of opening follows.
+  const [andOpen, setAndOpen] = useState(false);
+  useEffect(() => setAndOpen(false), [pending]);
+  const launches = hasLaunch(pending);
+  const close = () => setPending(null);
+  /** Applies the pending workspace, then shows the preview of opening it when that was asked for. */
+  const switchTo = (ws: Workspace, open: boolean) => {
+    apply(ws);
+    if (open) showOpen(ws);
+  };
+  const button = "h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint";
+  const primary = "h-7 rounded-sm border border-act bg-act px-2 text-xs font-semibold text-act-on hover:bg-act/85 disabled:opacity-50";
+  const openChoice = launches && pending ? (
+    <label className="flex items-center gap-1.5 text-xs">
+      <input type="checkbox" checked={andOpen} onChange={(e) => setAndOpen(e.target.checked)} />
+      Switch and open: then preview its {launchWords(pending)}
+    </label>
+  ) : null;
+  if (!dirty) {
+    // Nothing to lose: the question is only whether to open what the workspace names as well.
+    return (
+      <Dialog open={!!pending} onOpenChange={(o) => (o ? undefined : close())}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{`Switch to ${pending?.name}?`}</DialogTitle>
+            <DialogDescription>
+              {pending ? `${pending.name} also opens ${launchWords(pending)}. Switching arranges the window only; opening starts them, after a preview.` : null}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <button className={button} onClick={close}>
+              Cancel
+            </button>
+            <button
+              className={button}
+              onClick={() => {
+                if (pending) switchTo(pending, false);
+                close();
+              }}
+            >
+              Switch
+            </button>
+            <button
+              className={primary}
+              onClick={() => {
+                if (pending) switchTo(pending, true);
+                close();
+              }}
+            >
+              Switch and open
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
   if (!loaded) {
-    const close = () => setPending(null);
     return (
       <Dialog open={!!pending} onOpenChange={(o) => (o ? undefined : close())}>
         <DialogContent>
@@ -224,21 +336,22 @@ function SwitchPrompt() {
               This window&apos;s arrangement has changed and is not saved as a workspace. Save it as a workspace first, or switch and lose it.
             </DialogDescription>
           </DialogHeader>
+          {openChoice}
           <DialogFooter>
-            <button className="h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint" onClick={close}>
+            <button className={button} onClick={close}>
               Cancel
             </button>
             <button
-              className="h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint"
+              className={button}
               onClick={() => {
-                if (pending) apply(pending);
+                if (pending) switchTo(pending, andOpen);
                 close();
               }}
             >
               Switch anyway
             </button>
             <button
-              className="h-7 rounded-sm border border-act bg-act px-2 text-xs font-semibold text-act-on hover:bg-act/85"
+              className={primary}
               onClick={() => {
                 close();
                 showMenu("saveAs");
@@ -254,13 +367,13 @@ function SwitchPrompt() {
   // Picking the loaded workspace again means "back to how it was saved": a save keeps the window as it is, and
   // applying the list's copy afterwards would undo that save.
   const same = !!pending && pending.id === workspaceId;
-  const close = () => setPending(null);
   const saveFirst = async () => {
     if (!pending || !workspaceId || !workspaceName) return;
     setSaving(true);
     try {
       if (await save(workspaceId, workspaceName)) {
         if (!same) apply(pending);
+        if (andOpen) showOpen(pending);
         close();
       }
     } finally {
@@ -278,21 +391,22 @@ function SwitchPrompt() {
               : `${workspaceName} has unsaved changes to its arrangement. Save them to ${workspaceName} first, or switch and lose them.`}
           </DialogDescription>
         </DialogHeader>
+        {openChoice}
         <DialogFooter>
-          <button className="h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint" onClick={close} disabled={saving}>
+          <button className={button} onClick={close} disabled={saving}>
             Cancel
           </button>
           <button
-            className="h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint"
+            className={button}
             onClick={() => {
-              if (pending) apply(pending);
+              if (pending) switchTo(pending, andOpen);
               close();
             }}
             disabled={saving}
           >
             {same ? "Discard changes" : "Switch without saving"}
           </button>
-          <button className="h-7 rounded-sm border border-act bg-act px-2 text-xs font-semibold text-act-on hover:bg-act/85 disabled:opacity-50" onClick={() => void saveFirst()} disabled={saving}>
+          <button className={primary} onClick={() => void saveFirst()} disabled={saving}>
             {saving ? "Saving…" : same ? "Save" : "Save and switch"}
           </button>
         </DialogFooter>
@@ -419,6 +533,373 @@ function CurrentWorkspaceStrip({ id, name, onDone, input }: { id: string; name: 
   );
 }
 
+// ---- Opening and editing what a workspace opens -------------------------------------------------
+
+/** One part of opening a workspace, as `workspaces.open` previews it and then reports it. */
+interface OpenItem {
+  n: number;
+  kind: "space" | "session";
+  id: string;
+  name: string;
+  cmd: string;
+  effect?: string | null;
+  command?: string | null;
+  cwd?: string | null;
+  destructive?: boolean;
+  /** Why this part cannot start: it is skipped, and the others still run. */
+  problem?: string | null;
+  /** After the run. */
+  ok?: boolean;
+  skipped?: boolean;
+  message?: string;
+}
+
+interface OpenAnswer extends ActionResult {
+  items?: OpenItem[];
+  context?: WorkContext | null;
+  screen?: string | null;
+}
+
+/**
+ * The preview of opening a workspace, and the result of each part once confirmed. The core composes it from each
+ * part's own preview (`spaces.launch`, `sessions.new`); confirming runs `workspaces.open` with `confirm`, which
+ * runs those same commands in order. Every open is confirmed here, destructive or not, because it starts things.
+ * Once it has run, the window takes the workspace's context and shows its screen.
+ */
+function OpenPrompt() {
+  const target = useOpenWorkspace((s) => s.target);
+  const at = useOpenWorkspace((s) => s.at);
+  const close = useOpenWorkspace((s) => s.close);
+  const run = useRunAction();
+  const navigate = useNavigate();
+  const [preview, setPreview] = useState<OpenAnswer | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<OpenAnswer | null>(null);
+  const [running, setRunning] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => {
+    setPreview(null);
+    setError(null);
+    setResult(null);
+    setNote(null);
+    if (!target) return;
+    let live = true;
+    call<OpenAnswer>("workspaces.open", { id: target.id })
+      .then((answer) => live && setPreview(answer))
+      .catch((e: unknown) => live && setError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      live = false;
+    };
+  }, [target, at]);
+  const p: Preview | undefined = preview?.preview;
+  const items = result?.items ?? preview?.items ?? [];
+  const runnable = (preview?.items ?? []).some((i) => !i.problem);
+  const confirm = async () => {
+    if (!target) return;
+    setRunning(true);
+    try {
+      const answer = (await run({
+        label: `Open ${target.name}`,
+        kind: "change",
+        cmd: "workspaces.open",
+        // The core refuses when what would run now differs from this preview (the workspace or a part changed).
+        args: { id: target.id, confirm: true, expect: p?.command ?? "" },
+        tone: p?.destructive ? "stop" : "primary",
+        refresh: ["spaces", "sessions", "running", "setups"],
+      })) as OpenAnswer | undefined;
+      if (!answer) {
+        // Refused or failed before anything ran (the runner has said why): read the preview again.
+        useOpenWorkspace.setState({ at: Date.now() });
+        return;
+      }
+      // A dry run (BOLT_DRY_RUN=1) answers with the preview again: nothing started, so there is no result to show.
+      if (answer.dryRun) {
+        setNote("Preview only: nothing was started (dry run).");
+        return;
+      }
+      if (!answer.done) return;
+      setResult(answer);
+      // Nothing opened: the window stays as it was rather than claiming the workspace's context.
+      if (answer.ok === false) return;
+      const ctx = answer.context;
+      const now = useUi.getState().context;
+      if (ctx && (now?.kind !== ctx.kind || now?.id !== ctx.id)) useUi.getState().setContext(ctx);
+      if (typeof answer.screen === "string" && answer.screen.startsWith("/") && !answer.screen.startsWith("//")) navigate(answer.screen);
+    } finally {
+      setRunning(false);
+    }
+  };
+  const button = "h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint disabled:opacity-50";
+  return (
+    <Dialog open={!!target} onOpenChange={(o) => (o || running ? undefined : close())}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{result ? `Opened ${target?.name}` : `Open ${target?.name}?`}</DialogTitle>
+          <DialogDescription>
+            {result
+              ? result.message
+              : note
+                ? note
+                : error
+                ? `It cannot be opened: ${error}`
+                : p
+                  ? p.effect
+                  : "Asking each space and session for its preview…"}
+          </DialogDescription>
+        </DialogHeader>
+        {items.length ? (
+          <ol className="max-h-72 overflow-auto rounded-md border border-hair text-xs" aria-label={result ? "What happened" : "What opening does"}>
+            {items.map((item) => {
+              const failed = result ? item.ok === false : !!item.problem;
+              return (
+                <li key={item.n} className="border-b border-hair px-2 py-1.5 last:border-0">
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-mute tabular-nums">{item.n}.</span>
+                    <span className="font-semibold">
+                      {item.kind === "space" ? "Space" : "Session"} {item.name}
+                    </span>
+                    {item.cwd ? <span className="truncate font-mono text-mute">{item.cwd}</span> : null}
+                    <span className={cn("ml-auto shrink-0", failed ? "text-stop" : result ? "text-go" : "text-mute")}>
+                      {result ? (item.ok === false ? (item.skipped ? "skipped" : "failed") : item.skipped ? "left as it is" : "done") : item.problem ? "cannot start" : item.destructive ? "asks first" : "ready"}
+                    </span>
+                  </div>
+                  <div className={cn("mt-0.5", failed ? "text-stop" : "text-mute")}>{result ? item.message : (item.problem ?? item.effect)}</div>
+                  {!result && !item.problem && item.command ? <pre className="mt-1 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{item.command}</pre> : null}
+                </li>
+              );
+            })}
+          </ol>
+        ) : null}
+        <DialogFooter>
+          {result ? (
+            <button className={button} onClick={close}>
+              Close
+            </button>
+          ) : (
+            <>
+              <button className={button} onClick={close} disabled={running}>
+                Cancel
+              </button>
+              <button
+                className={cn(
+                  "h-7 rounded-sm border px-2 text-xs font-semibold disabled:opacity-50",
+                  p?.destructive ? "border-stop bg-stop text-white hover:bg-stop/85" : "border-act bg-act text-act-on hover:bg-act/85",
+                )}
+                onClick={() => void confirm()}
+                disabled={!p || !runnable || running}
+                title={p && !runnable ? "Nothing in it can start now" : undefined}
+              >
+                {running ? "Opening…" : "Open"}
+              </button>
+            </>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+interface SpaceChoice {
+  id: string;
+  name: string;
+  kind?: string;
+  projectNames?: string[];
+}
+
+interface SetupChoice {
+  id: string;
+  name: string;
+  projectName?: string;
+  projectPath?: string | null;
+  problems?: string[];
+}
+
+/** The Edit workspace sheet: the context, the spaces to open, the sessions to start and the screen to show. */
+function WorkspaceEditor() {
+  const id = useWorkspaceEditor((s) => s.id);
+  const close = useWorkspaceEditor((s) => s.close);
+  const ws = useWorkspaces().data?.workspaces?.find((w) => w.id === id);
+  return (
+    <Sheet open={!!id} onOpenChange={(o) => (o ? undefined : close())}>
+      <SheetContent side="right" className="gap-0 overflow-y-auto p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <div className="border-b-2 border-rule px-4 pt-3 pb-2 pr-12">
+          <SheetTitle className="text-[17px] font-extrabold">Edit workspace{ws ? `: ${ws.name}` : ""}</SheetTitle>
+          <SheetDescription className="text-xs text-mute">
+            What this workspace is for and what Open workspace starts. Switching to it still only arranges the window.
+          </SheetDescription>
+        </div>
+        {ws ? <EditorBody key={ws.id} ws={ws} onDone={close} /> : id ? <p className="px-4 py-3 text-mute">This workspace is no longer saved.</p> : null}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+const ctxKey = (c: WorkContext | null | undefined) => (c ? `${c.kind}:${c.id}` : "");
+
+function EditorBody({ ws, onDone }: { ws: Workspace; onDone: () => void }) {
+  const { list: contexts, loading: contextsLoading } = useContextList();
+  const spacesQ = useCall<{ spaces: SpaceChoice[] }>("spaces.list", {}, { staleTime: 5 * 60_000, refetchOnWindowFocus: false, retry: false });
+  const setupsQ = useCall<{ setups: SetupChoice[] }>("setups.list", {}, { retry: false });
+  const { pathname, search } = useLocation();
+  const [context, setContext] = useState<WorkContext | null>(ws.context ?? null);
+  const [spaces, setSpaces] = useState<string[]>(ws.spaces ?? []);
+  const [setups, setSetups] = useState<SetupRef[]>(ws.setups ?? []);
+  const [screen, setScreen] = useState(ws.screen ?? "");
+  // Opening falls back to the context saved with the layout, so "none" says which one that is.
+  const layoutContext = cleanLayout(ws.layout).context;
+  const spaceRows = spacesQ.data?.spaces ?? [];
+  const setupRows = setupsQ.data?.setups ?? [];
+  const projects = contexts.filter((c) => c.kind === "project");
+  // A saved id the lists no longer have is shown, so it can be removed; the core refuses it on save, by name.
+  const lostSpaces = spacesQ.data ? spaces.filter((s) => !spaceRows.some((r) => r.id === s)) : [];
+  const lostSetups = setupsQ.data ? setups.filter((s) => !setupRows.some((r) => r.id === s.setup)) : [];
+  const toggleSpace = (sid: string) => setSpaces((now) => (now.includes(sid) ? now.filter((s) => s !== sid) : [...now, sid]));
+  const toggleSetup = (sid: string) => setSetups((now) => (now.some((s) => s.setup === sid) ? now.filter((s) => s.setup !== sid) : [...now, { setup: sid, project: null }]));
+  const setProject = (sid: string, project: string) => setSetups((now) => now.map((s) => (s.setup === sid ? { ...s, project: project || null } : s)));
+  const trimmed = screen.trim();
+  const badScreen = !!trimmed && (!trimmed.startsWith("/") || trimmed.startsWith("//"));
+  const save: ActionDef = {
+    label: "Save workspace",
+    kind: "change",
+    cmd: "workspaces.save",
+    args: { id: ws.id, name: ws.name, context, spaces, setups, screen: trimmed || null },
+    tone: "primary",
+    refresh: ["workspaces"],
+    disabled: badScreen,
+    reason: "The screen must be a path such as /running",
+  };
+  const label = "text-[11px] font-extrabold tracking-[0.1em] uppercase";
+  const pick = "flex items-center gap-2 border-b border-hair px-2 py-1 last:border-0";
+  return (
+    <div className="flex flex-col gap-4 px-4 py-3">
+      <section aria-labelledby="ws-edit-context">
+        <h3 id="ws-edit-context" className={label}>
+          Context
+        </h3>
+        <p className="text-xs text-mute">Set when the workspace opens. Sessions with no folder of their own start in its first project.</p>
+        <select
+          className="mt-1 h-7 w-full rounded-sm border border-hair bg-background px-1.5 text-xs"
+          aria-label="Context"
+          value={ctxKey(context)}
+          onChange={(e) => setContext(contexts.find((c) => ctxKey(c) === e.target.value) ?? null)}
+        >
+          <option value="">{layoutContext ? `None of its own (opening uses the layout's: ${layoutContext.name})` : "None"}</option>
+          {context && !contexts.some((c) => ctxKey(c) === ctxKey(context)) ? <option value={ctxKey(context)}>{context.name} (as saved)</option> : null}
+          {contexts.map((c) => (
+            <option key={ctxKey(c)} value={ctxKey(c)}>
+              {c.kind === "space" ? `Space: ${c.name}` : c.name}
+            </option>
+          ))}
+        </select>
+        {contextsLoading ? <p className="text-xs text-mute">Reading your spaces and projects…</p> : null}
+      </section>
+
+      <section aria-labelledby="ws-edit-spaces">
+        <h3 id="ws-edit-spaces" className={label}>
+          Spaces to open
+        </h3>
+        <p className="text-xs text-mute">Opened in the order you tick them{spaces.length ? `: ${spaces.map((s) => spaceRows.find((r) => r.id === s)?.name ?? s).join(", ")}` : ""}.</p>
+        <ul className="mt-1 max-h-56 overflow-auto rounded-md border border-hair text-xs" aria-label="Spaces">
+          {spacesQ.isLoading ? <li className="px-2 py-1 text-mute">Reading spaces…</li> : null}
+          {spacesQ.error ? <li className="px-2 py-1 text-stop">Spaces could not be read: {spacesQ.error.message}</li> : null}
+          {spaceRows.map((s) => (
+            <li key={s.id} className={pick}>
+              <input type="checkbox" id={`ws-space-${s.id}`} checked={spaces.includes(s.id)} onChange={() => toggleSpace(s.id)} />
+              <label htmlFor={`ws-space-${s.id}`} className="min-w-0 flex-1 truncate">
+                {s.name}
+                {s.kind === "project" ? <span className="text-mute"> · project default</span> : null}
+              </label>
+            </li>
+          ))}
+          {lostSpaces.map((s) => (
+            <li key={s} className={pick}>
+              <input type="checkbox" id={`ws-space-${s}`} checked onChange={() => toggleSpace(s)} />
+              <label htmlFor={`ws-space-${s}`} className="min-w-0 flex-1 truncate text-stop">
+                {s} · no longer a space; untick it to save
+              </label>
+            </li>
+          ))}
+          {spacesQ.data && !spaceRows.length && !lostSpaces.length ? <li className="px-2 py-1 text-mute">No spaces yet.</li> : null}
+        </ul>
+      </section>
+
+      <section aria-labelledby="ws-edit-setups">
+        <h3 id="ws-edit-setups" className={label}>
+          Sessions to start
+        </h3>
+        <p className="text-xs text-mute">Each from a saved setup, after the spaces. Without a project it starts in the setup&apos;s folder, else the context&apos;s first project.</p>
+        <ul className="mt-1 max-h-56 overflow-auto rounded-md border border-hair text-xs" aria-label="Setups">
+          {setupsQ.isLoading ? <li className="px-2 py-1 text-mute">Reading setups…</li> : null}
+          {setupsQ.error ? <li className="px-2 py-1 text-stop">Setups could not be read: {setupsQ.error.message}</li> : null}
+          {setupRows.map((s) => {
+            const chosen = setups.find((r) => r.setup === s.id);
+            return (
+              <li key={s.id} className={cn(pick, "flex-wrap")}>
+                <input type="checkbox" id={`ws-setup-${s.id}`} checked={!!chosen} onChange={() => toggleSetup(s.id)} />
+                <label htmlFor={`ws-setup-${s.id}`} className="min-w-0 flex-1 truncate">
+                  {s.name}
+                  <span className="text-mute"> · {s.projectName || "the context"}</span>
+                </label>
+                {chosen ? (
+                  <select
+                    className="h-6 max-w-[45%] rounded-sm border border-hair bg-background px-1 text-xs"
+                    aria-label={`Project for ${s.name}`}
+                    value={chosen.project ?? ""}
+                    onChange={(e) => setProject(s.id, e.target.value)}
+                  >
+                    <option value="">{s.projectName ? `Its own folder (${s.projectName})` : "The context's project"}</option>
+                    {chosen.project && !projects.some((p) => p.id === chosen.project) ? <option value={chosen.project}>{tildePath(chosen.project)}</option> : null}
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+              </li>
+            );
+          })}
+          {lostSetups.map((s) => (
+            <li key={s.setup} className={pick}>
+              <input type="checkbox" id={`ws-setup-${s.setup}`} checked onChange={() => toggleSetup(s.setup)} />
+              <label htmlFor={`ws-setup-${s.setup}`} className="min-w-0 flex-1 truncate text-stop">
+                {s.setup} · no longer a saved setup; untick it to save
+              </label>
+            </li>
+          ))}
+          {setupsQ.data && !setupRows.length && !lostSetups.length ? <li className="px-2 py-1 text-mute">No saved setups yet. Make one in Sessions → Setups.</li> : null}
+        </ul>
+      </section>
+
+      <section aria-labelledby="ws-edit-screen">
+        <h3 id="ws-edit-screen" className={label}>
+          Screen
+        </h3>
+        <p className="text-xs text-mute">Shown once the workspace has opened. Leave it blank to use the screen saved with the layout.</p>
+        <div className="mt-1 flex items-center gap-1">
+          <input
+            className={cn("h-7 min-w-0 flex-1 rounded-sm border bg-background px-1.5 font-mono text-xs outline-none focus:border-act", badScreen ? "border-stop" : "border-hair")}
+            aria-label="Screen to show"
+            placeholder={typeof ws.layout?.screen === "string" ? ws.layout.screen : "/running"}
+            value={screen}
+            onChange={(e) => setScreen(e.target.value)}
+          />
+          <button className="h-7 shrink-0 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint" onClick={() => setScreen(pathname + search)}>
+            Use this screen
+          </button>
+        </div>
+      </section>
+
+      <div className="flex items-center justify-end gap-1 border-t border-hair pt-2">
+        <button className="h-7 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint" onClick={onDone}>
+          Cancel
+        </button>
+        <ActionButton action={save} onDone={onDone} />
+      </div>
+    </div>
+  );
+}
+
 /** The header button: which workspace the window is arranged from, and the menu to save, switch and manage them. */
 export function WorkspaceSwitcher() {
   const open = useWorkspaceMenu((s) => s.open);
@@ -450,6 +931,9 @@ export function WorkspaceSwitcher() {
   const { isLoading, isError, error } = query;
   const { guarded } = useSwitch();
   const { save, saveAs } = useSaves();
+  const showEditor = useWorkspaceEditor((s) => s.show);
+  const showOpen = useOpenWorkspace((s) => s.show);
+  const current = list.find((ws) => ws.id === workspaceId);
   const unsaved = dirty && loaded;
   const label = loaded ? workspaceName : "No workspace";
   const goneNote = gone && workspaceName ? `${workspaceName} was deleted` : null;
@@ -508,6 +992,34 @@ export function WorkspaceSwitcher() {
           </div>
           {loaded && workspaceId && workspaceName ? (
             <CurrentWorkspaceStrip id={workspaceId} name={workspaceName} onDone={() => setOpen(false)} input={renameInput} />
+          ) : null}
+          {loaded && current ? (
+            <div className="flex flex-wrap items-center gap-1 border-b border-hair px-3 py-1.5" role="group" aria-label={`What ${current.name} opens`}>
+              <span className="min-w-0 flex-1 truncate text-xs text-mute">
+                {hasLaunch(current) ? `Opens ${launchWords(current)}` : "Opens nothing yet"}
+                {current.context ? ` · context ${current.context.name}` : ""}
+              </span>
+              <button
+                className="flex h-6 items-center gap-1 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint"
+                onClick={() => {
+                  setOpen(false);
+                  showEditor(current.id);
+                }}
+              >
+                <SlidersHorizontal className="size-3" aria-hidden /> Edit workspace…
+              </button>
+              <button
+                className="flex h-6 items-center gap-1 rounded-sm border border-rule/40 bg-background px-2 text-xs font-semibold hover:bg-tint disabled:opacity-50"
+                disabled={!hasLaunch(current)}
+                title={hasLaunch(current) ? undefined : "Choose its spaces or sessions in Edit workspace first"}
+                onClick={() => {
+                  setOpen(false);
+                  showOpen(current);
+                }}
+              >
+                <Play className="size-3" aria-hidden /> Open workspace…
+              </button>
+            </div>
           ) : null}
           <ul className="max-h-64 overflow-auto" aria-label="Saved workspaces">
             {list.map((ws) => (
@@ -571,6 +1083,8 @@ export function WorkspaceSwitcher() {
         </PopoverContent>
       </Popover>
       <SwitchPrompt />
+      <WorkspaceEditor />
+      <OpenPrompt />
     </>
   );
 }
@@ -634,10 +1148,38 @@ export function WorkspacePaletteActions({ onPicked }: { onPicked: () => void }) 
   const show = useWorkspaceMenu((s) => s.show);
   const { workspaceId, workspaceName, loaded } = useLoadedWorkspace();
   const { save } = useSaves();
+  const showEditor = useWorkspaceEditor((s) => s.show);
+  const showOpen = useOpenWorkspace((s) => s.show);
+  const list = useWorkspaces().data?.workspaces ?? [];
   const current = loaded && workspaceId && workspaceName ? { id: workspaceId, name: workspaceName } : null;
+  const saved = current ? list.find((ws) => ws.id === current.id) : undefined;
   const actions = current ? workspaceActions(current, "") : null;
   return (
     <>
+      {current ? (
+        <CommandItem
+          value={`Edit workspace ${current.name}\naction workspace edit context spaces setups`}
+          onSelect={() => {
+            onPicked();
+            showEditor(current.id);
+          }}
+        >
+          <SlidersHorizontal className="size-3.5" aria-hidden /> Edit workspace…
+          <span className="ml-auto truncate text-xs text-mute">{current.name}</span>
+        </CommandItem>
+      ) : null}
+      {current && hasLaunch(saved) ? (
+        <CommandItem
+          value={`Open workspace ${current.name}\naction workspace open launch`}
+          onSelect={() => {
+            onPicked();
+            showOpen(current);
+          }}
+        >
+          <Play className="size-3.5" aria-hidden /> Open workspace…
+          <span className="ml-auto truncate text-xs text-mute">{saved ? launchWords(saved) : current.name}</span>
+        </CommandItem>
+      ) : null}
       {current ? (
         <CommandItem
           value={`Save workspace ${current.name}\naction workspace save`}

@@ -185,9 +185,40 @@ It is not a Space, and not the SwiftUI app's `workspaces.json`, which the module
 - per workspace: Rename, Duplicate, Delete
 - "Save as new workspace" with a name
 
-A switch with unsaved changes asks first: save and switch, switch without saving, or cancel. A saved layout is cleaned key by key (`cleanLayout`) before it is applied, because the file can be edited by hand. The palette lists workspaces under "Switch workspace". Its Actions group has Save workspace, Save as new workspace, and Rename, Duplicate and Delete of the current one (`WorkspacePaletteActions`). They run the header's own actions, so Delete asks first. Rename and Save as new need a name, so they open the header menu with the name field focused.
+A switch with unsaved changes asks first: save and switch, switch without saving, or cancel. A saved layout is cleaned key by key (`cleanLayout`) before it is applied, because the file can be edited by hand. The palette lists workspaces under "Switch workspace". Its Actions group has Save workspace, Save as new workspace, Edit workspace and Open workspace (when it names something to open), and Rename, Duplicate and Delete of the current one (`WorkspacePaletteActions`). They run the header's own actions, so Delete asks first. Rename and Save as new need a name, so they open the header menu with the name field focused.
 
-**Saved file and commands.** Saved in `data_dir()/ui/workspaces.json`: `{version, workspaces: [{id, name, layout, created, updated}], last}`. The layout is opaque JSON to the core. The commands are `workspaces.list`, `workspaces.get {id}`, `workspaces.save {id?, name, layout}`, `workspaces.delete {id}` (destructive), `workspaces.rename {id, name}` and `workspaces.duplicate {id}`.
+**Saved file and commands.** Saved in `data_dir()/ui/workspaces.json`: `{version, workspaces: [{id, name, layout, context, spaces, setups, screen, created, updated}], last}`. The layout is opaque JSON to the core. The commands are `workspaces.list`, `workspaces.get {id}`, `workspaces.save {id?, name, layout?, context?, spaces?, setups?, screen?}`, `workspaces.delete {id}` (destructive), `workspaces.rename {id, name}`, `workspaces.duplicate {id}` (the copy opens the same things) and `workspaces.open {id, confirm?, expect?}`.
+
+**What a workspace opens.** Besides the layout, a workspace can name:
+
+- `context`: a `WorkContext` (`{kind: "space" | "project", id, name, projects}`) or null
+- `spaces`: space ids to open, in order
+- `setups`: `[{setup, project?}]`, the sessions to start after the spaces
+- `screen`: a path such as `/running`, or null
+
+Files saved before these keys existed read as empty. `workspaces.open` falls back to the layout's `context` and `screen` when the workspace has none of its own.
+
+How `workspaces.save` treats these keys:
+
+- A key left out keeps its stored value, and `null` clears it. The header's Save sends only the layout, and Edit workspace sends no layout, so neither undoes the other.
+- A new workspace still needs a layout.
+- Each id is checked: spaces with `spaces::space_names` (saved spaces and `project:<path>` of a known project, without reading processes), setups with `sessions::setup_names`. An unknown id is refused, and the message names it.
+- The `boltctl` line and the effect mention these keys only when they are sent.
+
+**Opening (`workspaces.open`).** The workspace composes other commands and does not launch anything itself:
+
+1. Each part is first asked for its own preview, without `confirm`: `spaces.launch {id}` for each space, then `sessions.new {setup, project?, context}` for each setup. The workspace's context is passed, so `sessions.new` chooses the folder as it always does: the given project, else the setup's folder, else the context's first project.
+2. The workspace's preview is one numbered line per part, with that part's effect and exact command. A part whose preview failed (a deleted space, no folder, a runtime that is not installed) is listed as skipped, with the reason.
+3. The preview is destructive only when a part's is. The answer carries `items`, `context` and `screen`.
+4. When confirmed, each previewed part runs through its own command with `confirm: true`, in order. A part that could not be previewed is reported and not tried. Confirming recomputes every preview; when the page sends `expect` (the preview's command list it showed) and it no longer matches, the open is refused before any part runs, so what runs is what was read.
+5. The answer reports `ok`, `skipped` and `message` for each item (and the steps of a space), with every failure in `stderr`. `ok` is false only when every part failed. `BOLT_DRY_RUN=1` stops at the workspace's own guard, so no part runs.
+
+The page (`src/app/workspaces.tsx`):
+
+- **Edit workspace** is a sheet. It picks the context from the context list, spaces from `spaces.list` and setups from `setups.list`, each setup with an optional project, plus the screen. Ids that the lists no longer have are shown, so they can be unticked.
+- **Open workspace** fetches the preview itself and shows it, item by item. Every open is confirmed there, because `useRunAction` confirms non-destructive changes without asking. The dialog then runs the `change` action with `confirm: true` and shows each part's result. It sends the command list it showed as `expect`; a refusal reads the preview again. After a run that was not a dry run and opened at least one part, it sets the context and goes to the screen. A dry run says that nothing started and shows no results.
+- Both are in the header menu for the current workspace, and in the palette's Actions group.
+- Switching still applies only the layout. A workspace that names spaces or setups asks before switching (unless it is the one already loaded with nothing unsaved), and offers **Switch** or **Switch and open**; when there are unsaved changes, **Switch and open** is a tick box. Choosing it applies the layout and then shows the open preview.
 
 ### The context: Set as context and This context only
 
@@ -337,6 +368,10 @@ The page renders Markdown with `Prose` (never as HTML), pretty-prints JSON in a 
 
 **Grouped by project.** The "Group by project" switch sets `?group=project`, so a grouped list is a link. The list then has one section per project, projects by name, newest first in each, and the reports of no project last. The header context is applied before grouping, so a project outside it gets no empty section, and the page says how many rows the context hides. Every section's table shares the id `reports:by-project`, so their columns are arranged once.
 
+### Configuration → Store (`/config/store`, `/config/store/:kind/:id`, `/config/store/diff`, `configstore.*`)
+
+MacBolt's own store of the agent runtime configuration, in `data_dir()/config-store/` (0700 folder, 0600 files), never in a repository. It is imported from the tree, rendered and compared; delivery still runs from the tree. The design, the schema, the commands and what stays out of this public repository are in [config-store.md](config-store.md). The screen reads `configstore.status`, `configstore.items`, `configstore.item`, `configstore.parityLast` (the newest check, kept beside its render) and `configstore.diff` (one file of a check as two texts, credentials as references); its two buttons run the guarded `configstore.import` and `configstore.parity`. The Rules section lists `configstore.items {kind: "rules"}` (shared-components/rules, found through the `sharedComponentsRoot` setting, the checkout or the sc-rules worktree) by area, with each rule's class from the parity answer's `rules` comparison; the Rule text row runs the guarded `configstore.ruleTextOwner`. Datasets: `config.store.parity` and `config.store.<kind>` for the kinds a person manages.
+
 ### Configuration → Hooks (`config.inventory {kind: "hooks", project?}`, `config/hooks.rs`)
 
 The hooks screen joins three sources: the registry the source declares (`hooks/hooks.json`), what this Mac registers (`~/.claude/settings.json`) and what the current project adds (`.claude/settings.json` and `.claude/settings.local.json`). A hook's command line is never sent to the page; a hook is named by its script. Two facts come from reading the hook's own files:
@@ -380,13 +415,29 @@ Only three things count as a dependency: a matrix delivery that is on, a shared 
 
 - "Sync project" (`config.syncProject`) for a source-tree component. It syncs the whole project.
 - "Upgrade to <version>" (`ds.upgrade`) for a design system that is behind.
-- Shared components and design-system parts have no push. Their `pushNote` says why, and what to do instead:
+- A shared component that is behind in a project on this Mac: `updates.prepare {project, component}`, then `updates.publish {project, component}` once a prepared branch whose checks passed is on disk, then a link to the pull request. A major keeps a `pushNote` that its pull request waits for approval. `deps.project` also answers `pushShared` ("Update shared components", `updates.prepare {project}`). The run logs and whether the command line is found are read in `gather()` (files only, no plan), so the graph stays as fast as before.
+- Other shared rows and design-system parts have no push. Their `pushNote` says why, and what to do instead:
   - a part moves with the project's design-system version;
-  - nothing updates a project's copy of a shared component yet, because Component control only changes which components the register switches on, as a pull request in shared-components;
+  - a shared component that is behind when the component-updates command line is not on this Mac: merge it, or copy the newer version in by hand;
   - a missing shared component: copy it into the project and record it in `shared-components.json`, or switch it off for this project in Component control;
   - an unresolved one: remove it from the project's `shared-components.json`, or add it to shared-components.
 
   The project screen's "Push updates" section lists each distinct note under the buttons. When nothing can be pushed, it shows the first note, or says that everything is current.
+
+### Component updates (`/updates`, `/updates/runs/:id`, `updates.*`)
+
+`domains/updates.rs` runs `component-updates/src/cli.mjs` (the `bin` of `component-updates/package.json`) and accepts only answers marked `component-updates/1`; run logs are `component-updates/run/1`. It looks in the `sharedComponentsRoot` setting, `~/projects/shared-components`, a `shared-components` checkout among the projects, and last the unmerged worktree `~/projects/shared-components.worktrees/sc-updates` (`via: "worktree"`, said on screen). Every call passes `--state <data dir>/component-updates`, `--roots` and `--depth` from MacBolt's settings, so the logs land where MacBolt reads them and `BOLT_DATA_DIR` holds. Exit 1 still prints a reply (checks failed, refused): stdout is read first.
+
+| Command | What it does |
+|---|---|
+| `updates.status` | where the command line is, gh installed and signed in, the launchd agent, the publish setting, the last automatic run |
+| `updates.plan` | `plan --json`, each update joined to its last prepare and publish log, with `suggested` (Prepare, Publish or Open the pull request) |
+| `updates.runs`, `updates.run {id}` | the run logs, from the state folder and each `sc-update-*` worktree's `.component-updates/`; `id` is a file name |
+| `updates.prepare {project, component?}` | guarded, asks first (it runs the project's scripts); the preview is built without running anything, since prepare has no dry run |
+| `updates.publish {project, component}` | guarded, destructive; the preview is the command line's own dry-run text; refused before any question when nothing is prepared; gh missing or signed out is a state with its fix |
+| `updates.auto {on}` | guarded, destructive; writes `~/Library/LaunchAgents/dev.macbolt.component-updates.plist` (every 1800 s, no RunAtLoad) and `<data dir>/component-updates/auto-run.sh`, then `launchctl bootstrap gui/<uid>`; off boots it out and removes both |
+
+The agent's script reads `componentUpdatesPublish` from settings.json at each run and adds `--publish --yes` only when it is true, so the setting needs no reinstall. `settings.save` accepts `componentUpdatesPublish` (stored only when on) and asks first when it turns it on. The script writes the reply to `last-run.json` and the exit code and time to `last-run.status`. Tests use a fixture command line, a launchctl recorder and a LaunchAgents folder in a temporary directory.
 
 ### Sidebar additions
 

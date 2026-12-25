@@ -8,10 +8,10 @@ mod agentfiles;
 mod create;
 mod detail;
 mod drift;
-mod files;
+pub(crate) mod files;
 mod hooks;
 mod inventory;
-mod matrix;
+pub(crate) mod matrix;
 mod sync;
 
 use crate::util::{self, Preview};

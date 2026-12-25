@@ -2,6 +2,7 @@ import { fmt } from "@/components/bolt";
 import { rowsAt, type Dataset, type Field } from "@/lib/datasets";
 import { hasFileRecord, rowTone } from "./shared";
 import type { AgentFile, DriftItem, DriftList, Model, Option, PermissionProject, PermissionRule, Permissions, Scope, Summary } from "./types";
+import type { ParityDifference, StoreRow } from "./store-types";
 
 /**
  * Every table the config and drift commands answer with, described once for views and panels.
@@ -72,6 +73,21 @@ function inventory(kind: string, title: string, about: string, listTo: string, e
     listTo,
   };
 }
+
+/** The store's kind tables offered as panels: the ones a person manages. The store screen shows every kind. */
+const STORE_ITEM_KINDS: [string, string, string][] = [
+  ["options", "Store: options", "An option of the delivery matrix (a skill, rule, server and so on) as the configuration store holds it."],
+  ["deliveries", "Store: deliveries", "Whether one option is delivered to one scope, as the configuration store holds it."],
+  ["permission_entries", "Store: permission entries", "One entry of an allow, ask or deny list, as the configuration store holds it."],
+  ["permission_settings", "Store: permission settings", "A permission setting other than the three lists, as the configuration store holds it."],
+  ["hooks", "Store: hooks", "A hook script and its test, as the configuration store holds them."],
+  ["hook_registrations", "Store: hook registrations", "Where a hook is registered: its event, matcher and command, as the configuration store holds it."],
+  ["components", "Store: components", "An MCP server or plugin a runtime wants, as the configuration store holds it."],
+  ["models", "Store: models", "A model in the catalog, as the configuration store holds it."],
+  ["runtimes", "Store: runtimes", "An agent program the configuration is rendered into, as the configuration store holds it."],
+  ["credentials", "Store: credential references", "A credential the import met: the name of the environment variable or keychain item that holds it, never its value, and whether it was flagged."],
+  ["rules", "Store: rules", "A rule as the configuration store holds it, from shared-components/rules: its area, tier, the projects it reaches and its text."],
+];
 
 export const datasets: Dataset[] = [
   def<Summary["kinds"][number]>({
@@ -410,7 +426,63 @@ export const datasets: Dataset[] = [
     detailTo: (e) => `/agents?view=timeline&event=${encodeURIComponent(e.event)}`,
     listTo: "/agents",
   }),
+  def<ParityDifference & { run: string }>({
+    id: "config.store.parity",
+    domain: "config",
+    title: "Store parity differences",
+    about: "A file the configuration store renders differently from the source tree, from the newest parity check.",
+    cmd: "configstore.parityLast",
+    rows: parityRows,
+    rowKey: (d) => `${d.mode}|${d.path}|${d.pointer ?? ""}`,
+    fields: [
+      { key: "path", label: "Path", kind: "path", mono: true },
+      { key: "class", label: "Difference", kind: "enum", groupable: true },
+      { key: "runtime", label: "Runtime", kind: "enum", groupable: true },
+      { key: "scope", label: "Project", kind: "text", groupable: true },
+      { key: "kind", label: "Kind", kind: "enum", groupable: true },
+      { key: "mode", label: "Rendered from", kind: "enum", groupable: true, secondary: true },
+      { key: "pointer", label: "At", kind: "text", mono: true, secondary: true },
+      { key: "detail", label: "Why", kind: "text", secondary: true },
+    ],
+    nameField: "path",
+    tone: (d) => (["changed", "missing", "extra", "text-moved"].includes(d.class) ? "warn" : undefined),
+    detailTo: (d) => `/config/store/diff?${new URLSearchParams({ run: d.run, mode: d.mode, path: d.path }).toString()}`,
+    listTo: "/config/store",
+  }),
+  ...STORE_ITEM_KINDS.map(([kind, title, about]) => def<StoreRow>(storeItems(kind, title, about))),
 ];
+
+/** The newest parity check's differences, each with the run it came from (the diff screen needs it). */
+export function parityRows(answer: unknown): (ParityDifference & { run: string })[] {
+  const a = answer as { run?: unknown; differences?: unknown } | null;
+  if (!a || typeof a.run !== "string" || !Array.isArray(a.differences)) return [];
+  const run = a.run;
+  return (a.differences as ParityDifference[]).map((d) => ({ ...d, run }));
+}
+
+function storeItems(kind: string, title: string, about: string): Dataset<StoreRow> {
+  return {
+    id: `config.store.${kind}`,
+    domain: "config",
+    title,
+    about,
+    cmd: "configstore.items",
+    args: { kind },
+    rows: rowsAt<StoreRow>("items"),
+    rowKey: (r) => String(r.id),
+    fields: [
+      { key: "key", label: "Key", kind: "text", mono: true },
+      { key: "scope", label: "Project", kind: "text", groupable: true },
+      { key: "source.path", label: "Source", kind: "path", mono: true, secondary: true },
+      { key: "pointer", label: "At", kind: "text", mono: true, secondary: true },
+      { key: "updated_at", label: "Changed", kind: "date" },
+    ],
+    nameField: "key",
+    dateField: "updated_at",
+    detailTo: (r) => `/config/store/${fmt.enc(kind)}/${fmt.enc(String(r.id))}`,
+    listTo: `/config/store?kind=${encodeURIComponent(kind)}`,
+  };
+}
 
 /**
  * One row per hook event, made here from `hooks.status`: the answer holds two lists of event names

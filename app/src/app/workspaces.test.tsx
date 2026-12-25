@@ -1,9 +1,11 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it } from "vitest";
 import { renderScreen } from "@/test/render";
 import { useUi, DEFAULT_LAYOUT, layoutOf } from "@/lib/store";
-import { WorkspaceSwitcher, cleanLayout, savedId } from "./workspaces";
+import { Command, CommandList } from "@/components/ui/command";
+import { WorkspacePaletteActions, WorkspaceSwitcher, cleanLayout, hasLaunch, launchWords, savedId, useOpenWorkspace, useWorkspaceEditor, type Workspace } from "./workspaces";
 
 const saved = {
   version: 1,
@@ -507,5 +509,283 @@ describe("the current workspace in the open menu", () => {
     await userEvent.click(screen.getByRole("button", { name: /Workspace: No workspace/ }));
     expect(await screen.findByText("Deploy day")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: /Manage/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("what a workspace opens", () => {
+  beforeEach(() => {
+    useOpenWorkspace.setState({ target: null });
+    useWorkspaceEditor.setState({ id: null });
+  });
+  const ctx = { kind: "space", id: "s-good", name: "Good", projects: ["/p/good"] };
+  const launching = {
+    version: 1,
+    workspaces: [
+      ...saved.workspaces,
+      { id: "w3", name: "Launch", layout: { sidebarWidth: 260 }, context: ctx, spaces: ["s-good"], setups: [{ setup: "review", project: null }], screen: "/running" },
+    ],
+  };
+  const openPreview = {
+    preview: { effect: "Opens the workspace “Launch”: 1 space, in this order. 1 cannot start and will be skipped.", command: "1. Space “Good”: …", destructive: false },
+    items: [
+      { n: 1, kind: "space", id: "s-good", name: "Good", cmd: "spaces.launch", effect: "Opens 2 things for Good in Ghostty.", command: "1. cd /p/good && npm run dev", cwd: null, destructive: false, problem: null },
+      { n: 2, kind: "session", id: "review", name: "Review", cmd: "sessions.new", effect: null, command: null, cwd: null, destructive: false, problem: "Claude Code is not installed" },
+    ],
+    context: ctx,
+    screen: "/running",
+  };
+  const opened = {
+    done: true,
+    ok: true,
+    message: "Opened 1 of 2 parts of Launch",
+    stderr: "Review: Claude Code is not installed",
+    items: [
+      { n: 1, kind: "space", id: "s-good", name: "Good", cmd: "spaces.launch", ok: true, skipped: false, message: "Opened Good: 2 things" },
+      { n: 2, kind: "session", id: "review", name: "Review", cmd: "sessions.new", ok: false, skipped: true, message: "Claude Code is not installed" },
+    ],
+    context: ctx,
+    screen: "/running",
+  };
+  const openMock = (args: Record<string, unknown>) => (args.confirm ? opened : openPreview);
+
+  it("words what a workspace opens as the core does", () => {
+    expect(hasLaunch(saved.workspaces[0] as Workspace)).toBe(false);
+    expect(hasLaunch(launching.workspaces[2] as Workspace)).toBe(true);
+    expect(launchWords({ spaces: ["a", "b"], setups: [{ setup: "x" }] })).toBe("2 spaces and 1 session");
+    expect(launchWords({ setups: [{ setup: "x" }, { setup: "y" }] })).toBe("2 sessions");
+  });
+
+  it("switching to it asks, and Switch only applies the layout: nothing is opened", async () => {
+    const { calls } = renderScreen(<WorkspaceSwitcher />, { mock: { "workspaces.list": launching }, path: "/today", route: "/today" });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace:/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to Launch" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Launch also opens 1 space and 1 session/)).toBeInTheDocument();
+    expect(useUi.getState().workspaceId).toBeNull();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Switch" }));
+    expect(useUi.getState().workspaceId).toBe("w3");
+    expect(useUi.getState().sidebarWidth).toBe(260);
+    expect(calls.some((c) => c.cmd === "workspaces.open")).toBe(false);
+  });
+
+  it("Switch and open shows the core's preview of every part and opens only once confirmed", async () => {
+    // The header stays on every screen, as in the shell, so the results can be read after the screen changes.
+    const Where = () => <span data-testid="where">{useLocation().pathname}</span>;
+    const { calls } = renderScreen(
+      <>
+        <WorkspaceSwitcher />
+        <Where />
+      </>,
+      { mock: { "workspaces.list": launching, "workspaces.open": openMock }, path: "/today" },
+    );
+    await userEvent.click(screen.getByRole("button", { name: /Workspace:/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to Launch" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Switch and open" }));
+    expect(useUi.getState().workspaceId).toBe("w3");
+    const prompt = await screen.findByRole("dialog", { name: "Open Launch?" });
+    expect(await within(prompt).findByText(/Opens the workspace “Launch”: 1 space/)).toBeInTheDocument();
+    const parts = within(prompt).getByRole("list", { name: "What opening does" });
+    expect(within(parts).getByText("1. cd /p/good && npm run dev")).toBeInTheDocument();
+    expect(within(parts).getByText("cannot start")).toBeInTheDocument();
+    expect(within(parts).getByText("Claude Code is not installed")).toBeInTheDocument();
+    // Only the preview was asked for so far.
+    expect(calls.filter((c) => c.cmd === "workspaces.open").map((c) => c.args)).toEqual([{ id: "w3" }]);
+
+    await userEvent.click(within(prompt).getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(calls.filter((c) => c.cmd === "workspaces.open")).toHaveLength(2));
+    // The command list it showed goes back, so the core refuses if what would run has changed since.
+    expect(calls.filter((c) => c.cmd === "workspaces.open")[1].args).toEqual({ id: "w3", confirm: true, expect: "1. Space “Good”: …" });
+    // Each part's result is shown, the failure included; then the window takes the context and the screen.
+    const done = await screen.findByRole("dialog", { name: "Opened Launch" });
+    const results = within(done).getByRole("list", { name: "What happened" });
+    expect(within(results).getByText("Opened Good: 2 things")).toBeInTheDocument();
+    expect(within(results).getByText("skipped")).toBeInTheDocument();
+    await waitFor(() => expect(useUi.getState().context?.id).toBe("s-good"));
+    expect(screen.getByTestId("where")).toHaveTextContent("/running");
+  });
+
+  it("when every part failed, the window keeps its context and screen", async () => {
+    const failed = { ...opened, ok: false, message: "Opened 0 of 2 parts of Launch", items: opened.items.map((i) => ({ ...i, ok: false })) };
+    const Where = () => <span data-testid="where">{useLocation().pathname}</span>;
+    renderScreen(
+      <>
+        <WorkspaceSwitcher />
+        <Where />
+      </>,
+      { mock: { "workspaces.list": launching, "workspaces.open": (args: Record<string, unknown>) => (args.confirm ? failed : openPreview) }, path: "/today" },
+    );
+    await userEvent.click(screen.getByRole("button", { name: /Workspace:/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to Launch" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Switch" }));
+    useUi.setState({ context: null });
+    useOpenWorkspace.getState().show({ id: "w3", name: "Launch" });
+    const prompt = await screen.findByRole("dialog", { name: "Open Launch?" });
+    await within(prompt).findByText(/Opens the workspace/);
+    await userEvent.click(within(prompt).getByRole("button", { name: "Open" }));
+    expect(await screen.findByRole("dialog", { name: "Opened Launch" })).toBeInTheDocument();
+    expect(useUi.getState().context).toBeNull();
+    expect(screen.getByTestId("where")).not.toHaveTextContent("/running");
+  });
+
+  it("when the core refuses because the preview changed, nothing is shown as opened and the preview is read again", async () => {
+    let confirms = 0;
+    const { calls } = renderScreen(<WorkspaceSwitcher />, {
+      mock: {
+        "workspaces.list": launching,
+        "workspaces.open": (args: Record<string, unknown>) => {
+          if (!args.confirm) return openPreview;
+          confirms += 1;
+          throw new Error("What opening “Launch” does has changed since its preview, so nothing was started.");
+        },
+      },
+    });
+    useOpenWorkspace.getState().show({ id: "w3", name: "Launch" });
+    const prompt = await screen.findByRole("dialog", { name: "Open Launch?" });
+    await within(prompt).findByText(/Opens the workspace/);
+    await userEvent.click(within(prompt).getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(calls.filter((c) => c.cmd === "workspaces.open" && !c.args.confirm)).toHaveLength(2));
+    expect(confirms).toBe(1);
+    expect(screen.queryByRole("dialog", { name: "Opened Launch" })).not.toBeInTheDocument();
+  });
+
+  it("with unsaved changes, the switch question has a Switch and open tick box", async () => {
+    useUi.setState({ workspaceId: "w1", workspaceName: "Morning review" });
+    useUi.getState().toggleGroup("Live"); // dirty now
+    const Where = () => <span data-testid="where">{useLocation().pathname}</span>;
+    const { calls } = renderScreen(
+      <>
+        <WorkspaceSwitcher />
+        <Where />
+      </>,
+      { mock: { "workspaces.list": launching, "workspaces.open": openMock } },
+    );
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Morning review/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to Launch" }));
+    const question = await screen.findByRole("dialog", { name: "Switch to Launch?" });
+    const tick = within(question).getByRole("checkbox", { name: /Switch and open/ });
+    expect(tick).not.toBeChecked();
+    await userEvent.click(tick);
+    await userEvent.click(within(question).getByRole("button", { name: "Switch without saving" }));
+    expect(useUi.getState().workspaceId).toBe("w3");
+    // The preview follows; nothing has started.
+    expect(await screen.findByRole("dialog", { name: "Open Launch?" })).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "workspaces.open").every((c) => !c.args.confirm)).toBe(true);
+  });
+
+  it("with unsaved changes and the box left alone, switching opens nothing", async () => {
+    useUi.setState({ workspaceId: "w1", workspaceName: "Morning review" });
+    useUi.getState().toggleGroup("Live");
+    const { calls } = renderScreen(<WorkspaceSwitcher />, { mock: { "workspaces.list": launching, "workspaces.open": openMock } });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Morning review/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to Launch" }));
+    const question = await screen.findByRole("dialog", { name: "Switch to Launch?" });
+    await userEvent.click(within(question).getByRole("button", { name: "Switch without saving" }));
+    expect(useUi.getState().workspaceId).toBe("w3");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(calls.some((c) => c.cmd === "workspaces.open")).toBe(false);
+  });
+
+  it("a dry run says nothing started and shows no results", async () => {
+    useUi.setState({ workspaceId: "w3", workspaceName: "Launch" });
+    renderScreen(<WorkspaceSwitcher />, {
+      mock: { "workspaces.list": launching, "workspaces.open": (args: Record<string, unknown>) => (args.confirm ? { dryRun: true, ...openPreview } : openPreview) },
+    });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Launch/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open workspace…" }));
+    const prompt = await screen.findByRole("dialog", { name: "Open Launch?" });
+    await within(prompt).findByText(/Opens the workspace/);
+    await userEvent.click(within(prompt).getByRole("button", { name: "Open" }));
+    expect(await within(prompt).findByText("Preview only: nothing was started (dry run).")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Opened Launch" })).not.toBeInTheDocument();
+    expect(useUi.getState().context).toBeNull();
+  });
+
+  it("Cancel on the preview opens nothing", async () => {
+    useUi.setState({ workspaceId: "w3", workspaceName: "Launch" });
+    const { calls } = renderScreen(<WorkspaceSwitcher />, { mock: { "workspaces.list": launching, "workspaces.open": openMock } });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Launch/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Open workspace…" }));
+    const prompt = await screen.findByRole("dialog", { name: "Open Launch?" });
+    await within(prompt).findByText(/Opens the workspace/);
+    await userEvent.click(within(prompt).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(calls.filter((c) => c.cmd === "workspaces.open").every((c) => !c.args.confirm)).toBe(true);
+    expect(useUi.getState().context).toBeNull();
+  });
+
+  it("Open workspace waits until the workspace names something to open", async () => {
+    useUi.setState({ workspaceId: "w1", workspaceName: "Morning review" });
+    renderScreen(<WorkspaceSwitcher />, { mock: { "workspaces.list": launching } });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Morning review/ }));
+    const open = await screen.findByRole("button", { name: "Open workspace…" });
+    expect(open).toBeDisabled();
+    expect(open).toHaveAttribute("title", "Choose its spaces or sessions in Edit workspace first");
+    expect(screen.getByText("Opens nothing yet")).toBeInTheDocument();
+  });
+
+  it("Edit workspace saves the context, spaces, setups and screen, and leaves the layout alone", async () => {
+    useUi.setState({ workspaceId: "w3", workspaceName: "Launch" });
+    const { calls } = renderScreen(<WorkspaceSwitcher />, {
+      mock: {
+        "workspaces.list": launching,
+        "spaces.list": { spaces: [{ id: "s-good", name: "Good", kind: "space", projects: ["/p/good"] }, { id: "s-two", name: "Two", kind: "space", projects: ["/p/two"] }] },
+        "projects.list": { projects: [{ id: "/p/site", name: "site" }] },
+        "setups.list": { setups: [{ id: "review", name: "Review", projectName: "" }, { id: "codex", name: "Codex run", projectName: "" }] },
+        "workspaces.save": (args: Record<string, unknown>) =>
+          args.confirm ? { done: true, ok: true, message: "Saved Launch", workspace: { id: "w3" } } : { preview: { effect: "Saves the workspace “Launch”.", command: "boltctl workspaces.save …", destructive: false } },
+      },
+    });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Launch/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Edit workspace…" }));
+    const sheet = await screen.findByRole("dialog", { name: "Edit workspace: Launch" });
+    expect(await within(sheet).findByRole("checkbox", { name: "Good" })).toBeChecked();
+    await userEvent.click(within(sheet).getByRole("checkbox", { name: "Two" }));
+    await userEvent.click(await within(sheet).findByRole("checkbox", { name: /Codex run/ }));
+    await userEvent.selectOptions(within(sheet).getByRole("combobox", { name: "Project for Codex run" }), "/p/site");
+    await userEvent.selectOptions(within(sheet).getByRole("combobox", { name: "Context" }), "");
+    await userEvent.clear(within(sheet).getByRole("textbox", { name: "Screen to show" }));
+    await userEvent.type(within(sheet).getByRole("textbox", { name: "Screen to show" }), "/sessions");
+    await userEvent.click(within(sheet).getByRole("button", { name: "Save workspace" }));
+    await waitFor(() => expect(calls.filter((c) => c.cmd === "workspaces.save" && c.args.confirm)).toHaveLength(1));
+    const save = calls.find((c) => c.cmd === "workspaces.save" && c.args.confirm)!;
+    expect(save.args).toEqual({
+      id: "w3",
+      name: "Launch",
+      context: null,
+      spaces: ["s-good", "s-two"],
+      setups: [{ setup: "review", project: null }, { setup: "codex", project: "/p/site" }],
+      screen: "/sessions",
+      confirm: true,
+    });
+    expect("layout" in save.args).toBe(false);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Edit workspace/ })).not.toBeInTheDocument());
+  });
+
+  it("a space the list no longer has is shown, so it can be unticked", async () => {
+    useUi.setState({ workspaceId: "w3", workspaceName: "Launch" });
+    renderScreen(<WorkspaceSwitcher />, { mock: { "workspaces.list": launching, "spaces.list": { spaces: [] }, "setups.list": { setups: [] } } });
+    await userEvent.click(screen.getByRole("button", { name: /Workspace: Launch/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Edit workspace…" }));
+    const sheet = await screen.findByRole("dialog", { name: "Edit workspace: Launch" });
+    expect(await within(sheet).findByText(/s-good · no longer a space/)).toBeInTheDocument();
+    expect(within(sheet).getByText(/review · no longer a saved setup/)).toBeInTheDocument();
+  });
+
+  it("the palette offers Edit workspace and, when it opens something, Open workspace", async () => {
+    useUi.setState({ workspaceId: "w3", workspaceName: "Launch" });
+    renderScreen(
+      <>
+        <Command>
+          <CommandList>
+            <WorkspacePaletteActions onPicked={() => undefined} />
+          </CommandList>
+        </Command>
+        <WorkspaceSwitcher />
+      </>,
+      { mock: { "workspaces.list": launching, "workspaces.open": openMock } },
+    );
+    expect(await screen.findByText("Edit workspace…")).toBeInTheDocument();
+    await userEvent.click(await screen.findByText("Open workspace…"));
+    expect(await screen.findByRole("dialog", { name: "Open Launch?" })).toBeInTheDocument();
   });
 });

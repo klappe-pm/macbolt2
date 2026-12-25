@@ -17,12 +17,13 @@ import * as overview from "./overview";
 import * as views from "./views";
 import * as agents from "./agents";
 import * as deps from "./deps";
+import * as updates from "./updates";
 import * as reports from "./reports";
 
 /** Every domain. Owned by the foundation. Each exports `routes` and may export `datasets`. */
 const DOMAINS: { routes: RouteObject[]; datasets?: Dataset[] }[] = [
   overview, planning, views, spaces, projects, sessions, agents, running, changes,
-  config, usage, designsystem, deps, connections, library, reports,
+  config, usage, designsystem, deps, updates, connections, library, reports,
 ];
 
 /** Every screen, gathered from the domains. */

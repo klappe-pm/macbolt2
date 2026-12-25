@@ -22,7 +22,7 @@ const SUGGESTED_ROOTS: &[&str] = &["~/Developer", "~/Projects", "~/Code", "~/Git
 /// Keys this screen shows and edits. Everything else in the file is listed read-only.
 const KNOWN_KEYS: &[&str] = &[
     "repoRoots", "scanDepth", "shortcut", "sound", "alphabetize", "reportsFolder", "monthlyBudgetUsd", "terminalApp", "editorApp",
-    "agentRuntimeConfig", "stratarcRoot", "modelPricesDir", "sharedComponentsRoot", "designSystemRoot",
+    "agentRuntimeConfig", "stratarcRoot", "modelPricesDir", "sharedComponentsRoot", "designSystemRoot", "componentUpdatesPublish",
 ];
 
 /// Settings that name a folder MacBolt reads: the key and what the folder holds. `folder_in_use` says what
@@ -327,6 +327,7 @@ fn stored_view(dir: &Path, apps: &Apps, repos: &[PathBuf]) -> Value {
         "shortcut": text("shortcut"),
         "sound": map.get("sound").and_then(|v| v.as_bool()).unwrap_or(true),
         "alphabetize": map.get("alphabetize").and_then(|v| v.as_bool()).unwrap_or(true),
+        "componentUpdatesPublish": map.get("componentUpdatesPublish").and_then(|v| v.as_bool()).unwrap_or(false),
         "reportsFolder": map.get("reportsFolder").and_then(|v| v.as_str()).unwrap_or("docs/reports"),
         "monthlyBudgetUsd": map.get("monthlyBudgetUsd").and_then(|v| v.as_f64()).filter(|n| *n > 0.0),
         "terminalApp": chosen_terminal,
@@ -589,6 +590,8 @@ fn apply_patch(existing: Option<Map<String, Value>>, patch: &Map<String, Value>,
                 Some(json!(s))
             }
             "sound" | "alphabetize" => Some(json!(value.as_bool().ok_or_else(|| anyhow!("{key} must be on or off."))?)),
+            // Off is the default, so off is stored as no key at all.
+            "componentUpdatesPublish" => value.as_bool().ok_or_else(|| anyhow!("{key} must be on or off."))?.then(|| json!(true)),
             "reportsFolder" => {
                 let s = value.as_str().map(str::trim).ok_or_else(|| anyhow!("The reports folder must be text."))?;
                 let inside = !s.is_empty() && s.len() <= 200 && !s.starts_with('/') && !s.starts_with('~') && !s.chars().any(|c| c.is_control()) && Path::new(s).components().all(|c| matches!(c, std::path::Component::Normal(_)));
@@ -693,7 +696,10 @@ fn save_in(dir: &Path, patch: &Map<String, Value>, args: &Value, apps: &Apps, ef
 
 pub fn save(args: &Value) -> Result<Value> {
     let patch: Map<String, Value> = arg(args, "patch")?;
-    save_in(&util::data_dir(), &patch, args, &installed_apps(), None, false)
+    // Publishing lets the automatic component update runs push branches and open pull requests: asked first.
+    let publishing = patch.get("componentUpdatesPublish") == Some(&json!(true));
+    let effect = publishing.then(|| "Lets the automatic component update runs push each prepared branch whose checks passed (a project with no check scripts counts as passed) and open its pull request. Auto-merge is still turned on only for a patch or minor release on a branch with required checks; majors wait for you.".to_string());
+    save_in(&util::data_dir(), &patch, args, &installed_apps(), effect, publishing)
 }
 
 /// The roots in the file, else the fallback.
@@ -1354,5 +1360,15 @@ mod tests {
         let v = tool(&json!({ "tool": "git", "dryRun": true })).unwrap();
         assert_eq!(v["preview"]["destructive"], false);
         assert!(v["preview"]["command"].as_str().unwrap().contains("-R"));
+    }
+
+    #[test]
+    fn publishing_component_updates_is_off_unless_set_and_stored_only_when_on() {
+        let (on, changes) = apply_patch(None, &patch(json!({ "componentUpdatesPublish": true })), &apps()).unwrap();
+        assert_eq!(on["componentUpdatesPublish"], true);
+        assert_eq!(changes, vec!["componentUpdatesPublish = true".to_string()]);
+        let (off, _) = apply_patch(Some(on), &patch(json!({ "componentUpdatesPublish": false })), &apps()).unwrap();
+        assert!(!off.contains_key("componentUpdatesPublish"));
+        assert!(apply_patch(None, &patch(json!({ "componentUpdatesPublish": "yes" })), &apps()).is_err());
     }
 }

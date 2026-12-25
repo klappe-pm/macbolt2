@@ -93,7 +93,9 @@ export function DepsProjectScreen() {
   const pushes: ActionDef[] = [];
   if (d.pushAll) pushes.push(coreAction(d.pushAll, d.projectName));
   if (ds?.push) pushes.push(coreAction(ds.push, d.projectName));
-  const notes = [...new Set(d.rows.filter((r) => !r.push && r.pushNote && !isCurrent(r.state)).map((r) => r.pushNote!))];
+  if (d.pushShared) pushes.push(coreAction(d.pushShared, d.projectName));
+  // A row with a push can still carry a note (a major shared component waits for approval), so every note is listed.
+  const notes = [...new Set(d.rows.filter((r) => r.pushNote && !isCurrent(r.state)).map((r) => r.pushNote!))];
 
   const fields: FieldRow[] = [
     {
@@ -126,7 +128,7 @@ export function DepsProjectScreen() {
 
       <Section title="Push updates" actions={pushes}>
         <p className="max-w-[75ch] px-4 py-2 text-mute">
-          A push runs the owning command (Sync for source-tree components, Upgrade for the design system); MacBolt shows what it will change and asks before it runs.
+          A push runs the owning command (Sync for source-tree components, Upgrade for the design system, Update shared components for shared ones, which prepares and tests a branch beside the project); MacBolt shows what it will change and asks before it runs.
         </p>
         {!pushes.length ? (
           <p className="px-4 pb-2">

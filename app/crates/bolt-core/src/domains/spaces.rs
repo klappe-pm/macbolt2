@@ -355,6 +355,21 @@ fn find_space(env: &Env, store: &Store, id: &str) -> Result<Loaded> {
     bail!("There is no space with the id {id}")
 }
 
+/// For other domains (workspaces): the name of each space id `spaces.launch` would find now, or `None` for an
+/// id it would refuse. Reads the saved spaces and the project list only: no processes, Desktops or apps.
+pub(crate) fn space_names(ids: &[String]) -> Result<Vec<(String, Option<String>)>> {
+    let env = Env { dir: util::data_dir(), repos: util::find_repos(), apps: vec![], settings: Value::Null, live: false };
+    let store = env.load_for_change()?;
+    Ok(ids
+        .iter()
+        .map(|id| {
+            let saved = store.spaces.iter().find(|s| &s.id == id).map(|s| s.name.clone());
+            let default = id.strip_prefix("project:").filter(|p| env.knows(p)).map(name_of);
+            (id.clone(), saved.or(default))
+        })
+        .collect())
+}
+
 // ---------- Resolving items into steps ----------
 
 enum Act {

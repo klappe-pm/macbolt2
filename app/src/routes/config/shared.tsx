@@ -72,6 +72,7 @@ const TABS: { to: string; label: string; kind: string }[] = [
   { to: "/config/runtimes", label: "Runtimes", kind: "runtimes" },
   { to: "/config/models", label: "Models", kind: "models" },
   { to: "/config/plugins", label: "Plugins", kind: "plugins" },
+  { to: "/config/store", label: "Store", kind: "store" },
 ];
 
 /** The Configuration tabs, with how many options each holds once the summary has loaded. */

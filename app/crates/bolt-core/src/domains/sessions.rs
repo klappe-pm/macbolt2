@@ -312,6 +312,12 @@ pub fn titles() -> HashMap<String, String> {
     index::load_saved(&Roots::real()).sessions.into_iter().filter(|s| !s.summary.title.is_empty()).map(|s| (s.summary.id, redact(&s.summary.title))).collect()
 }
 
+/// Every saved setup's id and name, as `setups.json` holds them. Other domains (workspaces) use it to check
+/// the setups they name. A setups file that cannot be read is an error, not an empty list.
+pub fn setup_names() -> Result<Vec<(String, String)>> {
+    Ok(setups::read_all(&Roots::real().data)?.into_iter().map(|s| (s.id, s.name)).collect())
+}
+
 // ---------- sessions ----------
 
 /// The most days a range may reach back: a hundred years, so a crafted address cannot overflow the clock.
