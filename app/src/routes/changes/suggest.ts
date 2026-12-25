@@ -134,7 +134,7 @@ export function suggestPull(p: PullRow, group: PullGroup): { action: ActionDef; 
   // The button names its method: squash, the same as the core does when none is named.
   if (readyToMerge(p))
     return {
-      action: { label: "Squash and merge", kind: "change", cmd: "pulls.merge", args: { id: p.id, method: "squash" }, tone: "primary", project, refresh: BOTH },
+      action: { label: "Squash and merge", kind: "change", cmd: "pulls.merge", args: { id: p.id, method: "squash", head: p.headOid }, tone: "primary", project, refresh: BOTH },
       tone: "act",
     };
   if (p.checks.state === "pending") return { action: { label: "Watch checks", kind: "nav", to }, tone: "none" };

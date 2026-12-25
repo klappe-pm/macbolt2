@@ -176,7 +176,7 @@ fn pulls(src: &Sources, out: &mut Vec<Notice>) {
             (2, "warn", "Changes were requested".to_string(), nav("See review", &to))
         } else if ready_to_merge(p) {
             let why = if st(p, "review") == "approved" { "Approved, checks pass" } else { "Checks pass, nothing blocks it" };
-            (2, "act", format!("{why}: ready to merge"), change("Merge", "pulls.merge", json!({ "id": id, "method": "merge" }), st(p, "project"), "primary"))
+            (2, "act", format!("{why}: ready to merge"), change("Merge", "pulls.merge", json!({ "id": id, "method": "merge", "head": st(p, "headOid") }), st(p, "project"), "primary"))
         } else {
             continue;
         };
@@ -648,7 +648,7 @@ mod tests {
     fn pull(id: &str, checks: &str, mergeable: &str, merge_state: &str, review: Value) -> Value {
         json!({
             "id": id, "repoName": "calc", "number": 7, "title": "Add the parser", "state": "open", "draft": false,
-            "checks": { "state": checks, "fail": 2 }, "review": review, "mergeable": mergeable, "mergeState": merge_state,
+            "checks": { "state": checks, "fail": 2 }, "review": review, "mergeable": mergeable, "mergeState": merge_state, "headOid": "0123456789abcdef0123456789abcdef01234567",
             "branch": "parser", "base": "main", "updatedAt": "2026-03-10T10:00:00Z", "project": "/p/calc", "projectName": "calc", "author": "grace"
         })
     }
@@ -692,6 +692,7 @@ mod tests {
         assert_eq!(failing["detail"], "2 checks failing on parser");
         let ready = find(&items, "pull:me/calc#2");
         assert_eq!(ready["action"]["cmd"], "pulls.merge");
+        assert_eq!(ready["action"]["args"]["head"], "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(ready["action"]["kind"], "change");
         assert_eq!(find(&items, "pull:me/calc#4")["action"]["label"], "See conflicts");
         let review = find(&items, "review:you/lib#9");

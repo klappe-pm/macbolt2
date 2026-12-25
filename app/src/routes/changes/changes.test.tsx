@@ -76,6 +76,7 @@ const pull = (over: Partial<PullRow>): PullRow => ({
   createdAt: "2026-12-23T09:00:00Z",
   mergedAt: null,
   branch: "feat/filters",
+  headOid: "0123456789abcdef0123456789abcdef01234567",
   base: "main",
   additions: 212,
   deletions: 40,
@@ -534,7 +535,7 @@ describe("pull requests", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Squash and merge Add the saved filters" }));
     expect(await screen.findByText("gh pr merge 12 -R example-owner/alpha --squash")).toBeInTheDocument();
     expect(calls.filter((c) => c.cmd === "pulls.merge" && c.args.confirm).length).toBe(0);
-    expect(calls.find((c) => c.cmd === "pulls.merge")!.args).toMatchObject({ id: "example-owner/alpha#12", method: "squash" });
+    expect(calls.find((c) => c.cmd === "pulls.merge")!.args).toMatchObject({ id: "example-owner/alpha#12", method: "squash", head: "0123456789abcdef0123456789abcdef01234567" });
     // Left open, the dialog would keep the same action busy on the next screen.
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByText("gh pr merge 12 -R example-owner/alpha --squash")).not.toBeInTheDocument());

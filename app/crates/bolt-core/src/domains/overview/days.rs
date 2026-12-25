@@ -288,7 +288,7 @@ impl<'a> Ctx<'a> {
             return (change(&format!("Push {}", plural(ahead, "commit")), "repos.push", json!({ "id": project }), project, "primary"), "act");
         }
         if let Some(p) = pull.filter(|p| ready_to_merge(p)) {
-            return (change(&format!("Merge #{}", num(p, "number")), "pulls.merge", json!({ "id": st(p, "id"), "method": "merge" }), project, "primary"), "act");
+            return (change(&format!("Merge #{}", num(p, "number")), "pulls.merge", json!({ "id": st(p, "id"), "method": "merge", "head": st(p, "headOid") }), project, "primary"), "act");
         }
         let changed = num(repo, "changed");
         if let Some(s) = session {

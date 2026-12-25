@@ -265,6 +265,8 @@ fn row(slug: &str, v: &Value, checks: Checks, comments: u64, locals: &Clones) ->
         "createdAt": text(&v["createdAt"]),
         "mergedAt": text(&v["mergedAt"]),
         "branch": text(&v["headRefName"]),
+        // The commit these facts are about. A merge sends it back, so only what was shown can be merged.
+        "headOid": text(&v["headRefOid"]),
         "base": text(&v["baseRefName"]),
         "additions": v["additions"].as_u64(),
         "deletions": v["deletions"].as_u64(),
@@ -311,7 +313,7 @@ pub(super) fn parse_search(body: &str, locals: &Clones) -> Result<Found> {
     })
 }
 
-const SEARCH_QUERY: &str = "query($q:String!,$n:Int!,$open:Boolean!){viewer{login} search(query:$q,type:ISSUE,first:$n){issueCount nodes{... on PullRequest{number title state isDraft updatedAt createdAt mergedAt headRefName baseRefName additions deletions changedFiles reviewDecision mergeable @include(if:$open) mergeStateStatus @include(if:$open) autoMergeRequest @include(if:$open){mergeMethod} author{login} repository{nameWithOwner} comments{totalCount} commits(last:1){nodes{commit{statusCheckRollup{contexts{checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}}}}}";
+const SEARCH_QUERY: &str = "query($q:String!,$n:Int!,$open:Boolean!){viewer{login} search(query:$q,type:ISSUE,first:$n){issueCount nodes{... on PullRequest{number title state isDraft updatedAt createdAt mergedAt headRefName headRefOid baseRefName additions deletions changedFiles reviewDecision mergeable @include(if:$open) mergeStateStatus @include(if:$open) autoMergeRequest @include(if:$open){mergeMethod} author{login} repository{nameWithOwner} comments{totalCount} commits(last:1){nodes{commit{statusCheckRollup{contexts{checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}}}}}";
 
 fn search(query: &str, open: bool, locals: &Clones) -> Result<std::result::Result<Found, (String, String)>> {
     let q = format!("q={query}");
@@ -552,7 +554,7 @@ pub(super) fn open_for(repo: &Path) -> Value {
         return json!({ "available": false, "reason": "This repository is not on GitHub", "fix": null, "pulls": [] });
     };
     // The same facts the main list has: without mergeStateStatus a blocked or behind pull request would look ready.
-    let fields = "number,title,state,isDraft,updatedAt,createdAt,headRefName,baseRefName,additions,deletions,changedFiles,reviewDecision,reviewRequests,mergeable,mergeStateStatus,autoMergeRequest,comments,author,statusCheckRollup";
+    let fields = "number,title,state,isDraft,updatedAt,createdAt,headRefName,headRefOid,baseRefName,additions,deletions,changedFiles,reviewDecision,reviewRequests,mergeable,mergeStateStatus,autoMergeRequest,comments,author,statusCheckRollup";
     let dirs = git::git_dirs(repo);
     let branch = dirs.as_ref().and_then(head_branch);
     let head_file = dirs.as_ref().map(|d| d.own.join("HEAD"));
@@ -765,6 +767,14 @@ pub(super) fn get(args: &Value) -> Result<Value> {
 // Changes
 // ---------------------------------------------------------------------------------------------
 
+/// A full commit id: SHA-1 or SHA-256.
+fn is_commit_id(text: &str) -> bool {
+    [40, 64].contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Merges the commit the person was shown (`head`), never whatever the branch holds by then: a list can be
+/// minutes old, and anyone who can push to the branch could add to it after it was read. GitHub refuses the
+/// merge when the head has moved.
 pub(super) fn merge(args: &Value) -> Result<Value> {
     let (slug, number) = id_of(args)?;
     let method = util::arg_opt::<String>(args, "method").unwrap_or_else(|| "squash".into());
@@ -774,11 +784,15 @@ pub(super) fn merge(args: &Value) -> Result<Value> {
         "rebase" => ("--rebase", "its commits rebased onto the base branch"),
         other => return Err(anyhow!("{other} is not a way to merge. Use merge, squash or rebase.")),
     };
+    let head = util::arg_opt::<String>(args, "head").unwrap_or_default();
+    if !is_commit_id(&head) {
+        return Err(anyhow!("MacBolt does not know which commit of #{number} you were shown, so it does not merge it. Refresh the page and try again."));
+    }
     require_gh()?;
-    let steps = [Step::new("gh", &["pr", "merge", &number.to_string(), "-R", &slug, flag])];
+    let steps = [Step::new("gh", &["pr", "merge", &number.to_string(), "-R", &slug, flag, "--match-head-commit", &head])];
     change(
         args,
-        &format!("Merges pull request #{number} of {slug} into its base branch with {how}. This publishes the change for everyone and cannot be undone from here."),
+        &format!("Merges pull request #{number} of {slug} into its base branch with {how}, only if its newest commit is still {}. This publishes the change for everyone and cannot be undone from here.", &head[..8]),
         &steps,
         None,
         true,
@@ -1273,7 +1287,7 @@ mod tests {
     #[test]
     fn a_repository_list_reads_the_merge_state_comments_and_the_branch_that_is_out() {
         let body = json!([
-            { "number": 4, "title": "Fix", "state": "OPEN", "isDraft": false, "headRefName": "feat/x", "baseRefName": "main",
+            { "number": 4, "title": "Fix", "state": "OPEN", "isDraft": false, "headRefName": "feat/x", "headRefOid": "0123456789abcdef0123456789abcdef01234567", "baseRefName": "main",
               "reviewDecision": "APPROVED", "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "autoMergeRequest": { "mergeMethod": "SQUASH" },
               "comments": [ { "body": "a" }, { "body": "b" } ], "author": { "login": "someone" }, "statusCheckRollup": [],
               "reviewRequests": [ { "__typename": "User", "login": "me" } ] },
@@ -1287,6 +1301,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["mergeState"], "blocked");
         assert_eq!(rows[0]["autoMerge"], "squash");
+        assert_eq!(rows[0]["headOid"], "0123456789abcdef0123456789abcdef01234567");
+        assert!(SEARCH_QUERY.contains(" headRefOid ") && VIEW_FIELDS.contains(",headRefOid,"));
         assert_eq!(rows[0]["comments"], 2);
         assert_eq!(rows[0]["checkedOut"], true);
         assert_eq!(rows[0]["project"], "/code/demo");
@@ -1493,18 +1509,24 @@ mod tests {
     #[test]
     fn merging_asks_first_and_every_change_is_previewed_exactly() {
         let id = "example-owner/demo#12";
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        // Without the commit that was shown there is nothing safe to merge.
+        for bad in [json!(null), json!(""), json!("01234567"), json!("--admin"), json!(format!("{} --admin", &head[..32]))] {
+            let err = merge(&json!({ "id": id, "method": "squash", "head": bad, "confirm": false })).unwrap_err().to_string();
+            assert!(err.contains("which commit"), "{err}");
+        }
         if !util::has_tool("gh") {
-            assert!(merge(&json!({ "id": id, "method": "squash" })).is_err());
+            assert!(merge(&json!({ "id": id, "method": "squash", "head": head })).is_err());
             return;
         }
-        let v = merge(&json!({ "id": id, "method": "squash" })).unwrap();
-        assert_eq!(v["preview"]["command"], "gh pr merge 12 -R example-owner/demo --squash");
+        let v = merge(&json!({ "id": id, "method": "squash", "head": head })).unwrap();
+        assert_eq!(v["preview"]["command"], format!("gh pr merge 12 -R example-owner/demo --squash --match-head-commit {head}"));
         assert_eq!(v["preview"]["destructive"], true);
         assert!(v.get("done").is_none());
-        let v = merge(&json!({ "id": id, "method": "rebase", "confirm": false })).unwrap();
-        assert_eq!(v["preview"]["command"], "gh pr merge 12 -R example-owner/demo --rebase");
-        let v = merge(&json!({ "id": id })).unwrap();
-        assert_eq!(v["preview"]["command"], "gh pr merge 12 -R example-owner/demo --squash");
+        let v = merge(&json!({ "id": id, "method": "rebase", "head": head, "confirm": false })).unwrap();
+        assert_eq!(v["preview"]["command"], format!("gh pr merge 12 -R example-owner/demo --rebase --match-head-commit {head}"));
+        let v = merge(&json!({ "id": id, "head": head })).unwrap();
+        assert_eq!(v["preview"]["command"], format!("gh pr merge 12 -R example-owner/demo --squash --match-head-commit {head}"));
 
         let r = ready(&json!({ "id": id })).unwrap();
         assert_eq!(r["preview"]["command"], "gh pr ready 12 -R example-owner/demo");
@@ -1525,8 +1547,8 @@ mod tests {
         assert_eq!(s["preview"]["destructive"], false);
         assert!(s["preview"]["command"].as_str().unwrap().ends_with("gh auth login"));
 
-        assert!(merge(&json!({ "id": id, "method": "force" })).is_err());
-        assert!(merge(&json!({ "id": "example-owner/demo#12 --admin", "method": "squash" })).is_err());
+        assert!(merge(&json!({ "id": id, "method": "force", "head": head })).is_err());
+        assert!(merge(&json!({ "id": "example-owner/demo#12 --admin", "method": "squash", "head": head })).is_err());
         assert!(ready(&json!({ "id": "nope" })).is_err());
         assert!(checkout(&json!({ "id": "../x#1" })).is_err());
     }

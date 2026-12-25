@@ -192,6 +192,8 @@ export interface PullRow {
   updatedAt: string | null;
   createdAt: string | null;
   mergedAt: string | null;
+  /** The full id of its newest commit when it was read. A merge sends it back, so only that commit can be merged. */
+  headOid?: string | null;
   branch: string | null;
   base: string | null;
   additions: number | null;

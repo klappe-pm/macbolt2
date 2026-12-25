@@ -115,7 +115,7 @@ export function PullDetail() {
   const closedReason = open ? undefined : `This pull request is ${p.state}`;
   const mergeReason = closedReason ?? (p.draft ? "Mark it ready first" : p.mergeable === "conflicting" ? `It conflicts with ${p.base}` : undefined);
   const merge = (label: string, method: string, primary: boolean): ActionDef => ({
-    label, kind: "change", cmd: "pulls.merge", args: { id, method }, project, refresh: BOTH, tone: primary ? "primary" : "plain", disabled: !!mergeReason, reason: mergeReason,
+    label, kind: "change", cmd: "pulls.merge", args: { id, method, head: p.headOid }, project, refresh: BOTH, tone: primary ? "primary" : "plain", disabled: !!mergeReason, reason: mergeReason,
   });
   const ready: ActionDef = { label: "Mark ready", kind: "change", cmd: "pulls.ready", args: { id }, project, refresh: ["pulls"] };
   const checkout: ActionDef = {
