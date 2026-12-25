@@ -60,6 +60,11 @@ record="$HOME/Library/Application Support/MacBolt/install.json"
 mkdir -p -- "${record:h}"
 j() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; print -rn -- "$s"; }
 src="${MACBOLT_SOURCE:-${PWD:h}}"  # MACBOLT_SOURCE: where the code really lives, when building from a copy of it
-print -r -- "{\"source\": \"$(j "$src")\", \"commit\": \"$(git -C "$src" rev-parse HEAD 2>/dev/null || true)\", \"branch\": \"$(git -C "$src" rev-parse --abbrev-ref HEAD 2>/dev/null || true)\", \"version\": \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dest/Contents/Info.plist")\", \"installedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > "$record"
+# The app folder as built, uncommitted changes included, as a git tree id: committing those changes later gives
+# the same tree, so the update check does not call this build older. A throwaway index leaves the real one alone.
+idx=$(mktemp -t macbolt-index); rm -f -- "$idx"
+tree=$( { GIT_INDEX_FILE=$idx git -C "$src" read-tree HEAD && GIT_INDEX_FILE=$idx git -C "$src" add -A -- app && GIT_INDEX_FILE=$idx git -C "$src" write-tree --prefix=app/; } 2>/dev/null || true)
+rm -f -- "$idx"
+print -r -- "{\"source\": \"$(j "$src")\", \"commit\": \"$(git -C "$src" rev-parse HEAD 2>/dev/null || true)\", \"tree\": \"$tree\", \"branch\": \"$(git -C "$src" rev-parse --abbrev-ref HEAD 2>/dev/null || true)\", \"version\": \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$dest/Contents/Info.plist")\", \"installedAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > "$record"
 print "Installed $dest"
 [[ -n "${MACBOLT_NO_OPEN:-}" ]] || open "$dest"

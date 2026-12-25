@@ -370,6 +370,10 @@ struct Installed {
     branch: String,
     #[serde(default, rename = "installedAt")]
     installed_at: String,
+    /// The git tree of the `app` folder as it was built, uncommitted changes included. A build made from
+    /// changes that were committed afterwards has the same tree as the new commit, so it is not "older".
+    #[serde(default)]
+    tree: String,
 }
 
 fn installed() -> Option<Installed> {
@@ -432,7 +436,9 @@ fn update_in(args: &Value, installed: Option<Installed>) -> Result<Value> {
     let dirty = !text(&["status", "--porcelain", "--ignore-submodules=dirty", "--", "app"]).is_empty();
     let installed_commit_present = !i.commit.is_empty() && git(&["cat-file", "-e", &format!("{}^{{commit}}", i.commit)], 5).map(|o| o.ok).unwrap_or(false);
     // Code newer than the installed app, counting what is already checked out and not yet installed.
-    let local_newer = if installed_commit_present && head != i.commit { text(&["rev-list", "--count", &format!("{}..HEAD", i.commit)]).parse().unwrap_or(0u64) } else { 0 };
+    // The app folder at HEAD is exactly what was built: commits since then changed nothing in the app.
+    let same_tree = !i.tree.is_empty() && text(&["rev-parse", "HEAD:app"]) == i.tree;
+    let local_newer = if installed_commit_present && head != i.commit && !same_tree { text(&["rev-list", "--count", &format!("{}..HEAD", i.commit)]).parse().unwrap_or(0u64) } else { 0 };
     let state = if behind > 0 { "behind" } else if local_newer > 0 { "built-from-older" } else { "current" };
     Ok(json!({
         "known": true,
@@ -927,7 +933,7 @@ mod tests {
     #[test]
     fn the_update_check_sees_what_the_remote_has_and_what_is_installed() {
         let (_dir, mine, commit) = checkout_behind_its_remote();
-        let record = Installed { source: mine.to_string_lossy().to_string(), commit: commit.clone(), branch: "main".into(), installed_at: "2026-12-24T10:00:00Z".into() };
+        let record = Installed { source: mine.to_string_lossy().to_string(), commit: commit.clone(), branch: "main".into(), installed_at: "2026-12-24T10:00:00Z".into(), tree: String::new() };
         let out = update_in(&json!({}), Some(record.clone())).unwrap();
         assert_eq!(out["known"], true);
         assert_eq!(out["fetched"], true, "{out}");
@@ -939,14 +945,21 @@ mod tests {
         // Pulled but not installed yet: the code on disk is newer than the app.
         let o = util::run("git", &["pull", "-q"], Some(&mine), 20).unwrap();
         assert!(o.ok, "{}", o.stderr);
-        let out = update_in(&json!({ "fetch": false }), Some(record)).unwrap();
+        let out = update_in(&json!({ "fetch": false }), Some(record.clone())).unwrap();
         assert_eq!(out["behind"], 0);
         assert_eq!(out["localNewer"], 1);
         assert_eq!(out["state"], "built-from-older");
 
+        // Built from changes that were committed afterwards (here: the new commit touched nothing in app/):
+        // the app folder is the one that was built, so there is nothing newer to install.
+        let tree = util::run("git", &["rev-parse", "HEAD:app"], Some(&mine), 10).unwrap().stdout.trim().to_string();
+        let out = update_in(&json!({ "fetch": false }), Some(Installed { tree, ..record })).unwrap();
+        assert_eq!(out["localNewer"], 0);
+        assert_eq!(out["state"], "current");
+
         // Not installed by the script, or the checkout is gone: said plainly, never an error.
         assert_eq!(update_in(&json!({}), None).unwrap()["known"], false);
-        let gone = Installed { source: "/nowhere/at/all".into(), commit: String::new(), branch: String::new(), installed_at: String::new() };
+        let gone = Installed { source: "/nowhere/at/all".into(), commit: String::new(), branch: String::new(), installed_at: String::new(), tree: String::new() };
         let out = update_in(&json!({}), Some(gone)).unwrap();
         assert_eq!(out["known"], false);
         assert!(out["reason"].as_str().unwrap().contains("no longer a macbolt checkout"));
