@@ -15,6 +15,7 @@ Security fixes from a review of the app against SECURITY.md.
 - MacBolt 2: a pull request is merged only at the commit you were shown. Commits pushed after that stop the merge.
 - MacBolt 2: its data folder is owner-only from the first run, also on a Mac that never had MacBolt 1.
 - MacBolt 2: it asks once per project before it runs the project's own `ds` program. Before, a project folder copied from someone else could run its code as soon as MacBolt listed it.
+- The uninstaller also removes MacBolt 2: the app, its background update job and its Claude Code hook. It asks before deleting settings, and again before deleting saved DNS keys.
 
 ### MacBolt 2
 

@@ -18,6 +18,8 @@ scripts/install.sh --rollback     # put back the version the last install replac
 scripts/install.sh --uninstall    # remove the app; your data stays
 ```
 
+`--uninstall` removes only the app. `../scripts/uninstall.sh` also removes the background update job, the Claude Code hook and MacBolt 1.x, and asks before deleting settings and saved DNS keys.
+
 An install takes two to three minutes. It stops before touching the installed app if a test fails.
 
 The app is signed for this Mac only. To give it to someone else it must be signed with an Apple Developer ID and notarized, which needs an Apple developer account. Because the signature changes with every build, macOS may ask again for permissions you already gave.

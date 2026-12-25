@@ -120,7 +120,7 @@ To update, run the same command again. Your settings are kept.
 curl -fsSL https://macbolt.dev/uninstall.sh | bash
 ```
 
-Or from a checkout, `./scripts/uninstall.sh`. It quits MacBolt, removes the app, its Dock tile, its preferences and the permissions macOS granted it, and asks before deleting your commands and settings. `--all` deletes them without asking; `--keep-settings` keeps them. Only items with MacBolt's bundle identifier are removed.
+Or from a checkout, `./scripts/uninstall.sh`. It quits MacBolt, removes the app, its Dock tile, its preferences and the permissions macOS granted it. MacBolt 2 is removed too, with its background update job and its hook in `~/.claude/settings.json` (a copy of that file is saved first). In a terminal it asks before deleting your commands and settings, and asks again before deleting DNS keys saved in the Keychain. `--all` deletes both without asking; `--keep-settings` keeps both. Through `curl | bash` it cannot ask, so it keeps them unless you add `-s -- --all`. Only items with MacBolt's own identifiers are removed.
 
 ## Quick Start
 
