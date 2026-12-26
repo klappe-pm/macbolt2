@@ -10,6 +10,8 @@ When a source is slow, the overview shows its last answer and says so at the top
 
 Press **⌘K** to find anything by name: screens, projects, sessions, prompts, commands, pull requests, plan items, to-dos, spaces, setups, repositories and their checked-out branches, running servers (by port too), containers, background jobs, skills, rules, hooks, agents, accounts, domains, views and workspaces. When there are more matches than it shows, it says so; type more to narrow them. **Actions** in the same list saves, edits, opens, renames, duplicates or deletes the current workspace, saves a new one, makes a new view, opens the Inspector, changes the look, and opens the **Hooks** tab on Agents to install the hook. Press **⌘\\** to fold the sidebar.
 
+The arrows in the header, **⌘[** and **⌘]**, or the side buttons of a mouse go **Back** and **Forward** through the screens and filters you opened. They do nothing while MacBolt is asking you something. In a text editor, **⌘[** and **⌘]** indent the line instead.
+
 ## The window
 
 Closing the window hides it; MacBolt keeps running, so the next look is instant. Click the Dock icon to bring it back, or press the shortcut from **Settings → Shortcut** (a combination such as `option+space`; it hides the window again when it is already in front). **⌘Q** quits. **⌘+** and **⌘-** make the text bigger or smaller. The window opens where you left it, at the same size.

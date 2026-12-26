@@ -209,7 +209,7 @@ One spacing step is 3.25px on screen: Tailwind's `0.25rem` step at the 13px base
 
 ### Header
 
-A dark band, `h-11`, about 36px high. It drags the window. From the left: room for the window buttons, the bolt icon (goes to Today), the sidebar button, the context filter. From the right: the bell with its count, the light or dark button, and Find (Command-K).
+A dark band, `h-11`, about 36px high. It drags the window. From the left: room for the window buttons, the bolt icon (goes to Today), the sidebar button, Back and Forward (dimmed when there is nowhere to go; hidden on a narrow window), the context filter. From the right: the bell with its count, the light or dark button, and Find (Command-K).
 
 The context filter is outlined when nothing is set. It turns solid green when a space or project is set. The context decides where launches run and which rows tables show.
 

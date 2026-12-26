@@ -27,6 +27,7 @@ MacBolt 2 is a new app in `app/`, built with Tauri, with a Rust core and a comma
 
 #### Added
 
+- Back and Forward: arrows in the header, ⌘[ and ⌘], and the side buttons of a mouse.
 - Screens for the day's work, projects and pull requests, sessions, running servers and jobs, agent configuration and drift, usage and costs, the design system, accounts and domains, planning, and spaces. Counts lead to their rows, rows to their record, and a record to the file it came from.
 - Views: pages you put together from panels. A panel shows any list MacBolt reads as a table, a count, bars by day, a share or a short list. Panels can be dragged, resized and filtered. A view can be exported as a dated Markdown report. Four starter views ship with it.
 - Workspaces: save how the window is arranged (context, sidebar, panel sizes, columns and the open screen) and switch between arrangements from the header. Before a switch, MacBolt offers to save any unsaved changes.
