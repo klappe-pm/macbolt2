@@ -259,15 +259,14 @@ The source is plain Swift and SwiftUI with no packages: `Core.swift` and `Discov
 
 ## Security
 
-MacBolt runs entirely on your Mac and makes no network requests. It collects nothing. See [SECURITY.md](SECURITY.md) for the full list and report a vulnerability through [GitHub security advisories](https://github.com/klappe-pm/macbolt/security/advisories/new). The [Privacy Policy](https://macbolt.dev/privacy) has the details; in short:
+MacBolt 2 uses the network. It reads GitHub, Vercel, Supabase and DNS through the sign-in each tool already has, and calls a DNS provider's API only when you have saved a key. It has no telemetry, analytics or crash reports. See [SECURITY.md](SECURITY.md) for the details, and report a vulnerability privately through [GitHub security advisories](https://github.com/klappe-pm/macbolt/security/advisories/new). In short:
 
-- Commands run in a terminal you can see, never hidden in the background.
-- Values you type into blanks are quoted for the shell, and the tests prove it with hostile input.
-- Run scripts are written with owner-only permissions and delete themselves once started.
-- Reports are saved only inside the project, never through a link.
-- Stopping anything asks first. Only your own launch agents can be started or stopped; system jobs are read-only.
-- A double-tap shortcut such as `==` compares each key with its character and drops it. A combination such as ⌥Space is registered with macOS and needs no permission.
-- Remote URLs with a user name or password in them are never shown or opened.
+- While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute, without a terminal window and without a click.
+- Reading a project does not run its code. A design system project's own `ds` program runs only after you choose Allow ds, and you can take that back.
+- Anything marked as able to delete, overwrite or publish shows the exact command and waits for you. Other changes run on the click, and Activity lists what was sent.
+- DNS provider keys are saved in your macOS Keychain and handed to `curl` through standard input, so they do not show in the process list.
+- The Claude Code hook is optional. Its files stay on this Mac, readable only by you, and are deleted after 30 days.
+- Automatic component updates are off until you turn them on.
 
 ## License
 
