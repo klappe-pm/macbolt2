@@ -30,6 +30,7 @@ import { useUi, type WorkContext } from "@/lib/store";
 import { NAV, ALL_ITEMS, SUB_SCREENS, type NavItem } from "./nav";
 import { WorkspacePaletteActions, WorkspacePaletteGroup, WorkspaceSwitcher, useSwitchTo, workspaceIdOf } from "./workspaces";
 import { Inspector } from "./inspector";
+import { BackForward } from "./back-forward";
 import { START as START_AGENT } from "@/routes/agents/start";
 import { SidebarResizeHandle } from "./sidebar-resize";
 import { ActionButton, ScreenBoundary, Tag, type Tone } from "@/components/bolt/primitives";
@@ -970,6 +971,7 @@ export function Shell() {
             <PanelLeftClose className="size-4" aria-hidden />
           )}
         </button>
+        <BackForward />
         <ContextFilter />
         <ContextOnlyToggle />
         <WorkspaceSwitcher />
