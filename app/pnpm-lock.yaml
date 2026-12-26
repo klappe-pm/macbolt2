@@ -1583,7 +1583,7 @@ packages:
     hasBin: true
 
   '@shared-components/viz@file:vendor/shared-components-viz-0.1.0.tgz':
-    resolution: {integrity: sha512-M+otkxvx2AqiOnm+qZmKjRBT97skXTyO4zRXRy+n+1sEF7CfEjEo79n8byTrTWTWqHFk4W2ntbI28hJ68wNBrw==, tarball: file:vendor/shared-components-viz-0.1.0.tgz}
+    resolution: {integrity: sha512-n+uWGRxuCi6/LH1Bw4qcn0eXRwu9aIsoqqV+7p7NeBoNeNwgTAfb3a5y0p7KN4fVAg8gKYTrjFsNX1FnTCm9kA==, tarball: file:vendor/shared-components-viz-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.12'}
     hasBin: true
