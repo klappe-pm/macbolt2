@@ -2,7 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity, AppWindow, Bell, Blocks, Bot, Boxes, CalendarDays, Clock, Cloud, Database, FileText, FolderGit2, GitBranch,
   GitPullRequest, Globe, History, KeyRound, LayoutDashboard, LayoutList, ListChecks, MessageSquareText, Network, Play, Puzzle,
-  RefreshCw, Settings, SlidersHorizontal, Sun, Target, TerminalSquare, TriangleAlert, Wallet, Wrench,
+  RefreshCw, Settings, SlidersHorizontal, Sun, Target, TerminalSquare, TriangleAlert, Wallet, Waypoints, Wrench,
 } from "lucide-react";
 
 export interface NavItem {
@@ -27,6 +27,7 @@ export const NAV: NavGroup[] = [
       { to: "/today", label: "Today", icon: Sun },
       { to: "/yesterday", label: "Yesterday", icon: History, sub: true },
       { to: "/plan", label: "Plan", icon: Target, sub: true },
+      { to: "/beads", label: "Beads", icon: Waypoints, sub: true },
       { to: "/todos", label: "To-dos", icon: ListChecks, sub: true, count: "todos" },
       { to: "/calendar", label: "Calendar", icon: CalendarDays, sub: true },
       { to: "/inbox", label: "Needs you", icon: Bell, count: "inbox" },

@@ -2,7 +2,7 @@
 
 ## Start the day
 
-Open **Today**. It shows, in this order: what is waiting for you, where you stopped in each project, what you can start, and what is running. Each row has the next action beside its name. **Yesterday**, **Plan**, **To-dos** and **Calendar** are the tabs next to it.
+Open **Today**. It shows, in this order: what is waiting for you, where you stopped in each project, what you can start, and what is running. Each row has the next action beside its name. **Yesterday**, **Plan**, **To-dos** and **Calendar** are the tabs next to it. **Beads** draws a project's `bd` work queue with the plans and documents each item belongs to; pick an item to see what it waits on.
 
 **Needs you**, also behind the bell, collects every waiting session, failing check, unpushed branch, drifted file and due item. Only rows that ask something of you count toward the bell; a repository that is merely behind its remote or a domain that renews by itself sits under **Later**. **Dismiss** puts a row aside for good and **Snooze a day** until tomorrow; the **Dismissed** tab lists both, with **Bring back** on each. A dismissal is tied to one state of one thing, so dismissing "behind" never hides a conflict in the same repository later.
 

@@ -55,6 +55,8 @@
   },
   "devDependencies": {
     "@klappe/design-system": "file:vendor/klappe-design-system-0.1.12.tgz",
+    "@shared-components/beads-visualizer": "file:vendor/shared-components-beads-visualizer-0.1.0.tgz",
+    "@shared-components/viz": "file:vendor/shared-components-viz-0.1.0.tgz",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2",
     "@testing-library/jest-dom": "^8.0.0",
