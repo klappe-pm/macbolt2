@@ -35,6 +35,14 @@ const CACHE_SECS: u64 = 300;
 const MAX_SOURCE_FILES: usize = 4000;
 const MAX_SOURCE_BYTES: u64 = 400_000;
 
+/// The shared-components checkout and the command line of one of its components, for a domain that asks that
+/// component. The first is `None` with no checkout, the second when the checkout does not have the component.
+pub(crate) fn shared_component(name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let repo = control::checkout();
+    let cli = repo.as_deref().and_then(|r| control::command_of(r, name));
+    (repo, cli)
+}
+
 pub fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value>> {
     match cmd {
         "ds.status" => Some(status(args)),

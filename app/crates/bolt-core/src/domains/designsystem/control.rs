@@ -27,9 +27,14 @@ pub(super) fn checkout() -> Option<PathBuf> {
     util::find_repos().into_iter().find(|r| !is_worktree(r) && name_of(r) == "shared-components")
 }
 
-/// The command line inside `component-control/`: the `bin` of its package.json.
+/// The command line inside `component-control/`.
 fn cli_of(repo: &Path) -> Option<PathBuf> {
-    let folder = repo.join("component-control");
+    command_of(repo, "component-control")
+}
+
+/// The command line of one component of the checkout: the `bin` of its package.json, when it stays inside its folder.
+pub(super) fn command_of(repo: &Path, component: &str) -> Option<PathBuf> {
+    let folder = repo.join(component);
     let pkg = util::read_json::<Value>(&folder.join("package.json")).ok()?;
     let bin = match pkg.get("bin")? {
         Value::String(s) => s.clone(),

@@ -6,10 +6,13 @@
 //!
 //! Lists are capped so they answer quickly: 25 files per plans or tasks folder, 40 code comments per project.
 //! `plan.list {allFiles: true}` and `todos.list {allCode: true}` lift the caps (still bounded) for the rows a count named.
+//! - `beads.*` shows a project's `bd` work queue tied to its plans, through the beads-visualizer component of the
+//!   shared-components checkout. It only reads.
 //! - `calendar.*` gathers every dated thing: due dates, launchd schedules, milestones, dated releases.
 //!
 //! Every item carries its file and line. Changes go through `util::guard` and edit one line only.
 
+mod beads;
 mod calendar;
 mod parse;
 mod plan;
@@ -30,6 +33,9 @@ pub fn dispatch(cmd: &str, args: &Value) -> Option<anyhow::Result<Value>> {
         "todos.complete" => Some(todos::complete(args)),
         "todos.refresh" => Some(todos::refresh(args)),
         "todos.open" => Some(todos::open(args)),
+        "beads.list" => Some(beads::list(args)),
+        "beads.graph" => Some(beads::graph(args)),
+        "beads.open" => Some(beads::open(args)),
         "calendar.list" => Some(calendar::list(args)),
         "calendar.milestones" => Some(calendar::milestones_cmd(args)),
         "calendar.open" => Some(calendar::open(args)),
@@ -74,6 +80,23 @@ mod tests {
 
     fn run(cmd: &str, args: Value) -> Value {
         dispatch(cmd, &args).expect("a planning command").expect("no error")
+    }
+
+    #[test]
+    fn beads_lists_projects_with_a_queue_and_refuses_other_folders() {
+        with_project(&[(".beads/metadata.json", "{}")], |project| {
+            let v = run("beads.list", json!({}));
+            assert_eq!(v["projects"][0]["projectName"], "demo");
+            assert_eq!(v["projects"].as_array().unwrap().len(), 1);
+            // No shared-components checkout among the projects: a state with a way out, not a failure.
+            let v = run("beads.graph", json!({ "project": project }));
+            assert_eq!(v["available"], false);
+            assert!(v["fix"].as_str().unwrap().contains("shared-components"), "{v}");
+            for bad in [project.join(".beads"), project.parent().unwrap().to_path_buf(), "/".into()] {
+                assert!(dispatch("beads.graph", &json!({ "project": bad })).unwrap().is_err(), "{}", bad.display());
+            }
+        });
+        with_project(&[("PLAN.md", "x")], |_| assert!(run("beads.list", json!({}))["projects"].as_array().unwrap().is_empty()));
     }
 
     /// Like `with_project`, but MacBolt is pointed at the projects through a link, and the project is a real git repository.

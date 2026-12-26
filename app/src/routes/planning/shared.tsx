@@ -5,11 +5,12 @@ import type { Tone } from "@/components/bolt";
 import { cn } from "@/lib/utils";
 import type { Commit, History, LineChange, PlanItem, PlanStatus, Todo } from "./types";
 
-/** The five views of the working day. Yesterday and Today belong to the overview screens. */
+/** The six views of the working day. Yesterday and Today belong to the overview screens. */
 export const DAY_TABS: TabDef[] = [
   { to: "/yesterday", label: "Yesterday" },
   { to: "/today", label: "Today" },
   { to: "/plan", label: "Plan" },
+  { to: "/beads", label: "Beads" },
   { to: "/todos", label: "To-dos" },
   { to: "/calendar", label: "Calendar" },
 ];

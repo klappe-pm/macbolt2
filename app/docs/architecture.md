@@ -444,3 +444,9 @@ The agent's script reads `componentUpdatesPublish` from settings.json at each ru
 ### Sidebar additions
 
 Views under Work, Agents and Dependencies under Agent runtime, and Reports under Library. The six groups are unchanged. `overview.counts` gains `views`, `agents` and `reports`. The palette also finds views and workspaces; picking a workspace switches to it. Its Actions group has the workspace actions, New view, Open the Inspector, Toggle theme, and Install the hook, which opens the Hooks tab on Agents. When the search found more than it sent, the palette says "Showing N of TOTAL".
+
+## Beads
+
+`beads.list` names the projects with a `.beads` folder. `beads.graph {project}` runs `node beads-visualizer/src/cli.mjs graph` from the shared-components checkout (found as for the design system) and takes only an answer marked `beads-graph/1`. That command calls `bd` with `--readonly`. `beads.open {project, path}` opens a file inside the project in the editor.
+
+The screen in `src/components/beads/` and the parts `empty`, `field`, `native-select`, `toggle` and `toggle-group` in `src/components/ui/` are copies from shared-components: `design-system-manager/components/`. Change them there first, then copy. The drawing and the graph's helpers are the two `shared-components-*.tgz` packages in `vendor/`. They are private packages with no open licence, so review them before this repository is made public.
