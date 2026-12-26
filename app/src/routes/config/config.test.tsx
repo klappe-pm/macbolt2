@@ -537,6 +537,65 @@ describe("drift", () => {
     expect(screen.getByRole("button", { name: "Show all 2" })).toBeInTheDocument();
   });
 
+  // What `stratarc drift` adds, in the shape the core gives it.
+  const stratarc = { state: "ok", reason: "", fix: "", version: "0.7.0", checkedAt: "2026-12-24T09:59:00Z", refreshing: false, found: 2, waived: [] };
+  const deadLink = item({
+    id: "stratarc|89cac9f5d8045687", kind: "lv-dead-reference", kindLabel: "lv-dead-reference", name: "AGENTS.md", state: "finding", scope: "jobbing", scopeName: "Jobbing", project: "/p/jobbing", managed: false,
+    differs: "AGENTS.md names docs/nope.md, which does not exist", detail: "AGENTS.md names docs/nope.md, which does not exist", source: null, sourceRel: null, loaded: "/p/jobbing/AGENTS.md",
+    suggested: { label: "Review", to: "/drift/stratarc%7C89cac9f5d8045687", tone: "plain" }, resolutions: [],
+    rules: ["lv-dead-reference"], severity: "warn", hint: "fix the path or remove the reference", path: "AGENTS.md", meaning: "a link or path in an instruction file that does not resolve",
+  });
+  const both = { ...drifted, rules: ["cp-stale"], severity: "error" as const, hint: "run stratarc sync" };
+  const withFindings = {
+    ...list, items: [both, stray, deadLink], counts: { total: 3, drifted: 1, missing: 0, unmanaged: 1, findings: 1 }, stratarc,
+    summary: [...list.summary, { id: "lv-dead-reference|finding", kind: "lv-dead-reference", kindLabel: "lv-dead-reference", state: "finding", count: 1 }],
+    byScope: [...list.byScope, { scope: "jobbing", scopeName: "Jobbing", project: "/p/jobbing", drifted: 0, missing: 0, unmanaged: 0, findings: 1, total: 1 }],
+  };
+
+  it("shows what Stratarc found with its rule, project, path and hint, and an item both found once", async () => {
+    renderScreen(<DriftScreen />, { mock: { "drift.list": withFindings }, path: "/drift", route: "/drift" });
+    expect(await screen.findByText("1 drifted, 0 missing, 1 unmanaged, 1 finding")).toBeInTheDocument();
+    const row = screen.getByRole("link", { name: "AGENTS.md" }).closest("tr")!;
+    for (const text of ["Finding", "Jobbing", "fix the path or remove the reference", "AGENTS.md names docs/nope.md, which does not exist"]) expect(within(row).getByText(text)).toBeInTheDocument();
+    expect(within(row).getAllByText("lv-dead-reference").length).toBeGreaterThan(0);
+    const one = screen.getAllByRole("link", { name: "handoff" });
+    expect(one).toHaveLength(1);
+    expect(within(one[0].closest("tr")!).getByText("cp-stale")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("narrows to what only Stratarc found, where the bell's count leads", async () => {
+    renderScreen(<DriftScreen />, { mock: { "drift.list": withFindings }, path: "/drift?state=finding", route: "/drift" });
+    expect(await screen.findByRole("link", { name: "AGENTS.md" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "handoff" })).not.toBeInTheDocument();
+  });
+
+  it.each(["missing", "old", "failed", "checking"] as const)("says so when Stratarc's answer is %s, and never that nothing has drifted", async (state) => {
+    const report = { ...stratarc, state, reason: `Stratarc is ${state}.`, fix: "Do this.", found: 0 };
+    const first = renderScreen(<DriftScreen />, { mock: { "drift.list": { ...list, stratarc: report } }, path: "/drift", route: "/drift" });
+    expect((await screen.findByText(`Stratarc is ${state}.`)).closest("[role=status]")).toHaveTextContent("Do this.");
+    first.unmount();
+    renderScreen(<DriftScreen />, { mock: { "drift.list": { ...list, items: [], summary: [], byScope: [], counts: { total: 0, drifted: 0, missing: 0, unmanaged: 0, findings: 0 }, tier: "ok", stratarc: report } }, path: "/drift", route: "/drift" });
+    expect(await screen.findByText("Do this.")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing has drifted")).not.toBeInTheDocument();
+  });
+
+  it("lists what is waived, with the reason and the last day", async () => {
+    const waived = [{ id: "4ccac62568c36e67", rule: "dc-plan-stale", project: "", path: "PLAN.md", message: "not revised for 40 days", reason: "On hold until spring", expires: "2027-03-01" }];
+    renderScreen(<DriftScreen />, { mock: { "drift.list": { ...withFindings, stratarc: { ...stratarc, waived } } }, path: "/drift", route: "/drift" });
+    const row = (await screen.findByText("On hold until spring")).closest("tr")!;
+    for (const text of ["PLAN.md", "dc-plan-stale", "Source", "2027-03-01"]) expect(within(row).getByText(text)).toBeInTheDocument();
+  });
+
+  it("opens a finding with what its rule means and what to do, and offers no button that settles it", async () => {
+    const detail = { ...deadLink, available: true, left: null, right: null, language: "text", note: null, files: [], history: { total: 0, first: null, last: null, byDay: [], recent: [] }, optionTo: null };
+    renderScreen(<DriftDetailScreen />, { mock: { "drift.get": detail }, path: "/drift/stratarc%7C89cac9f5d8045687", route: "/drift/:id" });
+    expect(await screen.findByText("a link or path in an instruction file that does not resolve")).toBeInTheDocument();
+    expect(screen.getByText("fix the path or remove the reference")).toBeInTheDocument();
+    expect(screen.queryByText("Loaded and source")).not.toBeInTheDocument();
+    for (const name of ["Sync from source", "Save to source", "Adopt into source"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  });
+
   it("names where every fact about a drift item was read", async () => {
     const detail = { ...drifted, available: true, left: "a\n", right: "b\n", language: "markdown", note: null, files: [], history, optionTo: null, firstSeenFile: "~/Library/Application Support/MacBolt/drift-first-seen.json" };
     renderScreen(<DriftDetailScreen />, { mock: { "drift.get": detail }, path: "/drift/skills%7Chandoff%7Cglobal", route: "/drift/:id" });

@@ -27,3 +27,51 @@ jobs:
           git checkout -q FETCH_HEAD
           git log -1 --format='Testing %H'
       - run: ./tests/run.sh
+
+  # MacBolt 2, in app/. The page is tested on Linux, which is quicker to start; the Rust core drives this
+  # Mac's own tools, so its tests need one.
+  app-page:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          REF: ${{ github.ref }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$REPO"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Testing %H'
+      - name: Install
+        working-directory: app
+        run: |
+          npm install --global pnpm@10.28.0
+          pnpm install --frozen-lockfile
+      - name: Test
+        working-directory: app
+        run: pnpm test
+      - name: Check types and build
+        working-directory: app
+        run: pnpm build
+
+  app-core:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          REF: ${{ github.ref }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$REPO"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" fetch -q --depth 1 origin "$REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Testing %H'
+      - name: Test
+        working-directory: app
+        run: cargo test --locked -p bolt-core

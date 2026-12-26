@@ -27,6 +27,7 @@ MacBolt 2 is a new app in `app/`, built with Tauri, with a Rust core and a comma
 
 #### Added
 
+- Drift also shows what `stratarc drift` finds, such as dead links, conflicting instructions and stale plans, each with its rule, file and what to do. An item both find is one row. When Stratarc is missing, too old or could not finish, the screen says so instead of showing less drift than there may be. The tiers are read from `drift.json` when the source has one.
 - Back and Forward: arrows in the header, ⌘[ and ⌘], and the side buttons of a mouse.
 - Screens for the day's work, projects and pull requests, sessions, running servers and jobs, agent configuration and drift, usage and costs, the design system, accounts and domains, planning, and spaces. Counts lead to their rows, rows to their record, and a record to the file it came from.
 - Views: pages you put together from panels. A panel shows any list MacBolt reads as a table, a count, bars by day, a share or a short list. Panels can be dragged, resized and filtered. A view can be exported as a dated Markdown report. Four starter views ship with it.

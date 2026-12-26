@@ -8,6 +8,7 @@ mod agentfiles;
 mod create;
 mod detail;
 mod drift;
+mod drift_report;
 pub(crate) mod files;
 mod hooks;
 mod inventory;
@@ -78,6 +79,15 @@ fn with_empty(cmd: &str, mut v: Value) -> Value {
 }
 
 fn run(ctx: &Ctx, cmd: &str, args: &Value) -> Result<Value> {
+    let out = answer(ctx, cmd, args);
+    // A confirmed change may settle or make a finding, also one that failed part way.
+    if args.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false) {
+        drift_report::changed();
+    }
+    out
+}
+
+fn answer(ctx: &Ctx, cmd: &str, args: &Value) -> Result<Value> {
     match cmd {
         "config.summary" => summary(ctx),
         "config.inventory" => {

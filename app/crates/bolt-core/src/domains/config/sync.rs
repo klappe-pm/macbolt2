@@ -40,7 +40,7 @@ impl Engine {
         let path = format!("PYTHONPATH={}", source.display());
         Some(Engine {
             program: "/usr/bin/env".into(),
-            prefix: vec![path.clone(), python.to_string(), "-m".into(), "stratarc".into()],
+            prefix: vec![path.clone(), "PYTHONDONTWRITEBYTECODE=1".into(), python.to_string(), "-m".into(), "stratarc".into()],
             display: format!("{} {python} -m stratarc", util::shell_quote(&path)),
         })
     }
@@ -57,7 +57,13 @@ impl Engine {
         format!("{} --root {} {}", self.display, util::shell_quote(&ctx.root.to_string_lossy()), rest.join(" "))
     }
 
-    fn run(&self, ctx: &Ctx, rest: &[&str], timeout: u64) -> Result<util::Output> {
+    /// A made-up engine for the tests.
+    #[cfg(test)]
+    pub(super) fn at(program: &Path) -> Engine {
+        Engine { program: program.to_string_lossy().to_string(), prefix: vec![], display: "stratarc".into() }
+    }
+
+    pub(super) fn run(&self, ctx: &Ctx, rest: &[&str], timeout: u64) -> Result<util::Output> {
         let args = self.args(ctx, rest);
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         util::run(&self.program, &refs, Some(&ctx.root), timeout)

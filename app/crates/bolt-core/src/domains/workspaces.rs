@@ -644,7 +644,7 @@ mod tests {
     use super::*;
 
     /// A temporary data folder and no dry run, so a confirmed write lands in it and nowhere else.
-    fn fixture() -> (tempfile::TempDir, Env, std::sync::MutexGuard<'static, ()>) {
+    fn fixture() -> (tempfile::TempDir, Env, crate::util::TestLock) {
         let guard = util::test_lock();
         std::env::remove_var("BOLT_DRY_RUN");
         let data = tempfile::tempdir().unwrap();
@@ -1037,7 +1037,7 @@ mod tests_support {
     pub(super) use super::tests::{context, fake_env, put, Calls};
     use super::*;
 
-    pub(super) fn setup() -> (tempfile::TempDir, Env, Calls, std::sync::MutexGuard<'static, ()>) {
+    pub(super) fn setup() -> (tempfile::TempDir, Env, Calls, crate::util::TestLock) {
         let guard = util::test_lock();
         std::env::remove_var("BOLT_DRY_RUN");
         let data = tempfile::tempdir().unwrap();
