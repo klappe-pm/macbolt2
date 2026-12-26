@@ -1,5 +1,7 @@
 # Using MacBolt 2
 
+Setting it up on a new Mac (the hook, the background update check, the configuration store): [setup.md](setup.md).
+
 ## Start the day
 
 Open **Today**. It shows, in this order: what is waiting for you, where you stopped in each project, what you can start, and what is running. Each row has the next action beside its name. **Yesterday**, **Plan**, **To-dos** and **Calendar** are the tabs next to it. **Beads** draws a project's `bd` work queue with the plans and documents each item belongs to; pick an item to see what it waits on.
