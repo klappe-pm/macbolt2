@@ -27,10 +27,10 @@
   <div class="wrap">
     <p class="kicker">Privacy Policy</p>
     <h1>We collect nothing.</h1>
-    <p class="updated">Effective December 8, 2026</p>
-    <p class="summary">The MacBolt app runs on your Mac and never sends anything anywhere. This website uses no cookies, no analytics and no trackers. The only personal information we ever receive is what you choose to send us by email.</p>
+    <p class="updated">Effective December 25, 2026</p>
+    <p class="summary">The MacBolt app runs on your Mac and never sends anything anywhere. <a href="#macbolt-2">MacBolt 2</a>, the newer app, contacts services you already use, such as GitHub and Vercel, with your own sign-ins, and sends us nothing. This website uses no cookies, no analytics and no trackers. The only personal information we ever receive is what you choose to send us by email.</p>
 
-    <p>This policy covers the MacBolt app, the installer and uninstaller scripts, and this website at macbolt.dev. “We” means lappe.ai, which makes and publishes MacBolt, and the MacBolt project.</p>
+    <p>This policy covers the MacBolt app, MacBolt 2, the installer and uninstaller scripts, and this website at macbolt.dev. “We” means lappe.ai, which makes and publishes MacBolt, and the MacBolt project.</p>
 
     <h2>The MacBolt app</h2>
     <p>MacBolt runs entirely on your Mac, as you. It makes no network requests of its own and contains no analytics, crash reporting, telemetry, advertising or update checks.</p>
@@ -43,6 +43,17 @@
     <p>It stores your settings, commands and workspaces in <code>~/Library/Application Support/MacBolt</code>, readable only by your account. Commands you run may save reports inside your own projects. None of this leaves your Mac unless you share it.</p>
     <p>If you turn on the <code>==</code> shortcut, MacBolt checks each key you type in other apps against that one character and discards it. It never records, stores or sends keystrokes. A key combination such as ⌥Space is handled by macOS, which tells MacBolt only when that combination is pressed.</p>
     <p>When MacBolt opens a web page for you, such as a project's GitHub page or a local server, your browser loads it under that site's own policy.</p>
+
+    <h2 id="macbolt-2">MacBolt 2</h2>
+    <p>MacBolt 2 is the newer app in the MacBolt source code, and it is not the app the install command installs. Unlike MacBolt, it uses the network. It still has no analytics, crash reporting, telemetry or advertising, and it sends nothing to us.</p>
+    <ul>
+      <li>It reads pull requests and issues through <code>gh</code>, projects and domains through <code>vercel</code> and <code>supabase</code>, and DNS through <code>dig</code>, each with the sign-in that tool already has. GitHub, Vercel and Supabase receive those requests under their own policies.</li>
+      <li>For Porkbun, GoDaddy, Cloudflare and Namecheap it calls their own APIs, and only when you have saved a key. Those keys are kept in your macOS Keychain.</li>
+      <li>While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute, which contacts GitHub, Vercel and any DNS provider you saved a key for without a click. To see whether newer code exists it runs <code>git fetch</code> in the checkout it was built from.</li>
+      <li>Buttons such as Fetch, Pull and Publish contact whatever their command names.</li>
+      <li>If you install its optional Claude Code hook, it writes each hook event, prompts and tool output included, to MacBolt's folder on your Mac. Those files are readable only by you, never leave your Mac, and are deleted after 30 days.</li>
+      <li>If you turn on automatic component updates, a background job fetches your projects every 30 minutes, also when MacBolt 2 is closed, and, only if you also turn on publishing, pushes and opens pull requests on your behalf.</li>
+    </ul>
 
     <h2>Installing and uninstalling</h2>
     <p>The install command downloads the MacBolt source code from GitHub, so GitHub receives the request under the <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>. The scripts send nothing else. The uninstaller removes MacBolt's files, preferences and permissions from your Mac.</p>
