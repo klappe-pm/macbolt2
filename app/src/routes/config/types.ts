@@ -1,6 +1,7 @@
 /** Shapes of the JSON the config and drift commands answer with. */
 
-export type State = "in sync" | "drifted" | "missing" | "unmanaged" | "off" | "not checked";
+/** `finding` is something only `stratarc drift` found: a dead link, a stale plan. */
+export type State = "in sync" | "drifted" | "missing" | "unmanaged" | "off" | "not checked" | "finding";
 
 export interface Unavailable {
   available: boolean;
@@ -393,6 +394,27 @@ export interface DriftItem {
   managed: boolean;
   suggested: Suggested;
   resolutions: Resolution[];
+  /** The Stratarc rules that found it, when Stratarc did. */
+  rules?: string[];
+  severity?: "error" | "warn" | "info";
+  /** What Stratarc says to do about it. */
+  hint?: string;
+  /** For a finding: the file it is about, in the project or the source, and what its rule means. */
+  path?: string;
+  meaning?: string | null;
+}
+
+/** What `stratarc drift` answered. Every state but `ok` means its findings are not in the list. */
+export interface StratarcReport {
+  state: "ok" | "checking" | "missing" | "old" | "failed";
+  reason: string;
+  fix: string;
+  version: string;
+  checkedAt: string;
+  /** A newer check is running. */
+  refreshing: boolean;
+  found: number;
+  waived: { id: string; rule: string; project: string; path: string; message: string; reason: string; expires: string }[];
 }
 
 export interface DriftList extends Unavailable {
@@ -400,10 +422,13 @@ export interface DriftList extends Unavailable {
   tier: "ok" | "warn" | "decide" | "block";
   policy: { tier: string; minItems: number; minAgeDays: number }[];
   policySource: string;
+  /** The same file, from the source root. */
+  policyRel?: string;
   items: DriftItem[];
-  counts: { total: number; drifted: number; missing: number; unmanaged: number };
+  counts: { total: number; drifted: number; missing: number; unmanaged: number; findings?: number };
+  stratarc?: StratarcReport;
   summary: { id: string; kind: string; kindLabel: string; state: State; count: number }[];
-  byScope: { scope: string; scopeName: string; project?: string | null; drifted: number; missing: number; unmanaged: number; total: number }[];
+  byScope: { scope: string; scopeName: string; project?: string | null; drifted: number; missing: number; unmanaged: number; findings?: number; total: number }[];
   engineAvailable: boolean;
   /** Where MacBolt remembers when it first saw each item. */
   firstSeenFile?: string;

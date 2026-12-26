@@ -4,6 +4,7 @@
 
 use super::agentfiles;
 use super::detail;
+use super::drift_report::{self, Report, FINDING, PREFIX};
 use super::files::{self, Ctx, Scope};
 use super::inventory::{self, Opt, DRIFTED, MISSING, UNMANAGED};
 use super::matrix::{self, MATRIX_FILE};
@@ -208,17 +209,29 @@ pub fn items(ctx: &Ctx) -> Result<Vec<Item>> {
     Ok(all)
 }
 
-/// Keeps the day each item was first seen, dropping items that are gone. Returns id to first-seen time.
 /// Where MacBolt remembers when it first saw each item.
 pub fn first_seen_file() -> std::path::PathBuf {
     util::data_dir().join("config-drift-first-seen.json")
 }
 
-pub fn first_seen(ids: &[String], now: chrono::DateTime<chrono::Utc>) -> BTreeMap<String, String> {
+/// Each id with the time it was first seen, dropping those that are gone. While Stratarc has no answer its
+/// findings are not gone, only unknown, so `keep_findings` leaves their times as they are.
+fn seen_next(old: &BTreeMap<String, String>, ids: &[String], stamp: &str, keep_findings: bool) -> BTreeMap<String, String> {
+    let mut next: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), old.get(id).cloned().unwrap_or_else(|| stamp.to_string()))).collect();
+    if keep_findings {
+        for (id, at) in old.iter().filter(|(id, _)| id.starts_with(PREFIX)) {
+            next.entry(id.clone()).or_insert_with(|| at.clone());
+        }
+    }
+    next
+}
+
+/// Keeps the day each item was first seen. Returns id to first-seen time.
+pub fn first_seen(ids: &[String], now: chrono::DateTime<chrono::Utc>, keep_findings: bool) -> BTreeMap<String, String> {
     let file = first_seen_file();
     let old: BTreeMap<String, String> = util::read_json(&file).unwrap_or_default();
     let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let next: BTreeMap<String, String> = ids.iter().map(|id| (id.clone(), old.get(id).cloned().unwrap_or_else(|| stamp.clone()))).collect();
+    let next = seen_next(&old, ids, &stamp, keep_findings);
     if next != old {
         if let Ok(bytes) = serde_json::to_vec_pretty(&next) {
             let _ = util::write_private(&file, &bytes);
@@ -287,48 +300,91 @@ fn item_json(ctx: &Ctx, item: &Item, since: &str, now: chrono::DateTime<chrono::
 }
 
 fn policy(ctx: &Ctx) -> Policy {
-    util::read_json::<Value>(&ctx.rel("workbench/control-plane/drift-policy.json")).map(|v| parse_policy(&v)).unwrap_or_default()
+    util::read_json::<Value>(&ctx.rel(&drift_report::definition_rel(ctx))).map(|v| parse_policy(&v)).unwrap_or_default()
+}
+
+/// The rows of the list: MacBolt's own items, each with the rules Stratarc found it by, then what only
+/// Stratarc found.
+struct Listing {
+    items: Vec<Item>,
+    rows: Vec<Value>,
+}
+
+/// A note from Stratarc is on the list and never moves up a tier: it says what could be tidied, not that
+/// something is wrong.
+fn is_note(row: &Value) -> bool {
+    row["state"] == FINDING && row["severity"] == "info"
+}
+
+fn listing(ctx: &Ctx, report: &Report, now: chrono::DateTime<chrono::Utc>, policy: &Policy) -> Result<Listing> {
+    let items = items(ctx)?;
+    let scopes = files::scopes(ctx, &ctx.snapshot()?);
+    let (covered, rest) = drift_report::merge(ctx, &items, &scopes, report);
+    let ids: Vec<String> = items.iter().map(|i| i.id.clone()).chain(rest.iter().map(|f| format!("{PREFIX}{}", f.id))).collect();
+    let seen = first_seen(&ids, now, !report.ok() || report.outdated);
+    let since = |id: &str| seen.get(id).map(|s| s.as_str()).unwrap_or("");
+    let refused = sync::refusal(ctx);
+    let mut rows: Vec<Value> = Vec::with_capacity(ids.len());
+    for (item, found) in items.iter().zip(&covered) {
+        let mut row = item_json(ctx, item, since(&item.id), now, policy, refused.as_deref());
+        if let Some(first) = found.first() {
+            let mut rules: Vec<&str> = found.iter().map(|f| f.rule.as_str()).collect();
+            rules.sort();
+            rules.dedup();
+            row["rules"] = json!(rules);
+            row["severity"] = json!(first.severity);
+            row["hint"] = json!(first.hint);
+        }
+        rows.push(row);
+    }
+    for f in rest {
+        let since = since(&format!("{PREFIX}{}", f.id));
+        let age = age_days(since, now);
+        let tier = if f.severity == "info" { "warn" } else { item_tier(age, policy) };
+        rows.push(drift_report::row(ctx, &scopes, f, since, age, tier, report));
+    }
+    Ok(Listing { items, rows })
 }
 
 /// `drift.list {}`
 pub fn list(ctx: &Ctx) -> Result<Value> {
-    let all = items(ctx)?;
     let now = chrono::Utc::now();
-    let seen = first_seen(&all.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), now);
     let policy = policy(ctx);
-    let refused = sync::refusal(ctx);
-    let rows: Vec<Value> = all.iter().map(|i| item_json(ctx, i, seen.get(&i.id).map(|s| s.as_str()).unwrap_or(""), now, &policy, refused.as_deref())).collect();
-    let ages: Vec<f64> = rows.iter().map(|r| r["ageDays"].as_f64().unwrap_or(0.0)).collect();
-    let n = |s: &str| all.iter().filter(|i| i.state == s).count();
-    let mut summary: BTreeMap<(String, &str), usize> = BTreeMap::new();
-    for i in &all {
-        *summary.entry((i.kind.clone(), i.state)).or_default() += 1;
-    }
-    let mut by_scope: BTreeMap<String, (String, usize, usize, usize)> = BTreeMap::new();
-    let mut scope_paths: BTreeMap<String, String> = BTreeMap::new();
-    for i in &all {
-        if let Some(p) = &i.project {
-            scope_paths.entry(i.scope.clone()).or_insert_with(|| p.to_string_lossy().to_string());
+    let report = drift_report::latest(ctx);
+    let Listing { rows, .. } = listing(ctx, &report, now, &policy)?;
+    let ages: Vec<f64> = rows.iter().filter(|r| !is_note(r)).map(|r| r["ageDays"].as_f64().unwrap_or(0.0)).collect();
+    let text = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+    let n = |s: &str| rows.iter().filter(|r| r["state"] == s).count();
+    let mut summary: BTreeMap<(String, String), (String, usize)> = BTreeMap::new();
+    let mut by_scope: BTreeMap<String, (String, Option<String>, [usize; 4])> = BTreeMap::new();
+    for r in &rows {
+        summary.entry((text(r, "kind"), text(r, "state"))).or_insert_with(|| (text(r, "kindLabel"), 0)).1 += 1;
+        let e = by_scope.entry(text(r, "scope")).or_insert_with(|| (text(r, "scopeName"), None, [0; 4]));
+        if e.1.is_none() {
+            e.1 = r["project"].as_str().map(str::to_string);
         }
-        let e = by_scope.entry(i.scope.clone()).or_insert((i.scope_name.clone(), 0, 0, 0));
-        match i.state {
-            DRIFTED => e.1 += 1,
-            MISSING => e.2 += 1,
-            _ => e.3 += 1,
-        }
+        e.2[match r["state"].as_str() {
+            Some(DRIFTED) => 0,
+            Some(MISSING) => 1,
+            Some(FINDING) => 3,
+            _ => 2,
+        }] += 1;
     }
+    let definition = drift_report::definition_rel(ctx);
     Ok(json!({
         "available": true,
         "generatedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "tier": overall_tier(&ages, &policy),
         "policy": policy.tiers.iter().map(|t| json!({ "tier": t.0, "minItems": t.1, "minAgeDays": t.2 })).collect::<Vec<_>>(),
-        "policySource": ctx.show(&ctx.rel("workbench/control-plane/drift-policy.json")),
+        "policySource": ctx.show(&ctx.rel(&definition)),
+        "policyRel": definition,
+        "counts": { "total": rows.len(), "drifted": n(DRIFTED), "missing": n(MISSING), "unmanaged": n(UNMANAGED), "findings": n(FINDING) },
+        "summary": summary.iter().map(|((kind, state), (label, count))| json!({ "id": format!("{kind}|{state}"), "kind": kind, "kindLabel": label, "state": state, "count": count })).collect::<Vec<_>>(),
+        "byScope": by_scope.iter().map(|(id, (name, project, [d, m, u, f]))| json!({ "scope": id, "scopeName": name, "project": project, "drifted": d, "missing": m, "unmanaged": u, "findings": f, "total": d + m + u + f })).collect::<Vec<_>>(),
         "items": rows,
-        "counts": { "total": all.len(), "drifted": n(DRIFTED), "missing": n(MISSING), "unmanaged": n(UNMANAGED) },
-        "summary": summary.iter().map(|((kind, state), count)| json!({ "id": format!("{kind}|{state}"), "kind": kind, "kindLabel": inventory::kind_label(kind), "state": state, "count": count })).collect::<Vec<_>>(),
-        "byScope": by_scope.iter().map(|(id, (name, d, m, u))| json!({ "scope": id, "scopeName": name, "project": scope_paths.get(id), "drifted": d, "missing": m, "unmanaged": u, "total": d + m + u })).collect::<Vec<_>>(),
         "firstSeenFile": util::tilde(&first_seen_file()),
         "engineAvailable": sync::Engine::find(ctx).is_some(),
+        "stratarc": report.to_json(),
     }))
 }
 
@@ -343,8 +399,14 @@ fn opt_of(ctx: &Ctx, item: &Item) -> Result<(Vec<Scope>, Opt)> {
 /// `drift.get {id}`: the item with both sides for a side by side view.
 pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
-    let all = items(ctx)?;
-    let Some(item) = all.iter().find(|i| i.id == id).cloned() else {
+    let now = chrono::Utc::now();
+    let report = drift_report::latest(ctx);
+    let Listing { items: all, rows } = listing(ctx, &report, now, &policy(ctx))?;
+    let Some(row) = rows.into_iter().find(|r| r["id"] == id.as_str()) else {
+        if id.starts_with(PREFIX) && !report.ok() {
+            // Not settled: nobody has looked.
+            return Ok(json!({ "available": false, "id": id, "reason": report.reason, "fix": report.fix, "resolutions": [], "stratarc": report.to_json() }));
+        }
         // Settled (or never drifting): a state, so a screen that just settled it shows that instead of the old record.
         return Ok(json!({
             "available": false,
@@ -355,10 +417,16 @@ pub fn get(ctx: &Ctx, args: &Value) -> Result<Value> {
             "resolutions": [],
         }));
     };
-    let now = chrono::Utc::now();
-    let seen = first_seen(&all.iter().map(|i| i.id.clone()).collect::<Vec<_>>(), now);
-    let refused = sync::refusal(ctx);
-    let mut out = item_json(ctx, &item, seen.get(&id).map(|s| s.as_str()).unwrap_or(""), now, &policy(ctx), refused.as_deref());
+    let mut out = row;
+    let Some(item) = all.into_iter().find(|i| i.id == id) else {
+        let o = out.as_object_mut().unwrap();
+        for (k, v) in [("available", json!(true)), ("left", Value::Null), ("right", Value::Null), ("language", json!("text")), ("note", Value::Null), ("files", json!([])), ("history", files::history_json(&[])), ("optionTo", Value::Null)] {
+            o.insert(k.into(), v);
+        }
+        o.insert("firstSeenFile".into(), json!(util::tilde(&first_seen_file())));
+        o.insert("stratarc".into(), report.to_json());
+        return Ok(out);
+    };
     let (mut left, mut right, mut note) = (None, None, None);
     let mut file_rows: Vec<Value> = Vec::new();
     let mut language = files::language_of(item.source.as_deref().unwrap_or(".md"));
@@ -613,6 +681,9 @@ fn adopt(ctx: &Ctx, item: &Item, args: &Value) -> Result<Value> {
 pub fn resolve(ctx: &Ctx, args: &Value) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let how: String = util::arg(args, "how")?;
+    if id.starts_with(PREFIX) {
+        bail!("Only Stratarc found this one, so it is settled by hand: its record says what to do.");
+    }
     let item = find_item(ctx, &id)?;
     if !item.resolutions.contains(&how.as_str()) {
         bail!("{} cannot be settled that way. Choose one of: {}.", item.name, if item.resolutions.is_empty() { "none (settle it by hand)".to_string() } else { item.resolutions.join(", ") });
@@ -677,6 +748,15 @@ mod tests {
         assert_eq!(v["plugins"][0]["name"], "p");
         assert_eq!(v["mcp_servers"].as_array().unwrap().len(), 2);
         assert!(insert_component(text, "nope", &json!({})).is_err());
+    }
+
+    #[test]
+    fn a_finding_keeps_its_first_day_while_stratarc_has_no_answer() {
+        let old: BTreeMap<String, String> = [("rules|a|global", "d1"), ("stratarc|1", "d2")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let next = seen_next(&old, &["rules|b|global".into()], "now", true);
+        assert_eq!(next.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("rules|b|global", "now"), ("stratarc|1", "d2")]);
+        assert_eq!(seen_next(&old, &["stratarc|1".into()], "now", false).len(), 1);
+        assert!(seen_next(&old, &[], "now", false).is_empty());
     }
 
     #[test]

@@ -35,7 +35,7 @@ type Entry = (u64, Arc<Value>);
 
 static MEM: Lazy<Mutex<HashMap<String, Entry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static IN_FLIGHT: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
-static ONE_SHOT: Lazy<bool> = Lazy::new(|| std::env::current_exe().ok().and_then(|p| p.file_stem().map(|n| n == "boltctl")).unwrap_or(false));
+static ONE_SHOT: Lazy<bool> = Lazy::new(util::one_shot);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

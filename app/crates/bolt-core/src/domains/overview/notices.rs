@@ -318,6 +318,7 @@ fn drift(src: &Sources, out: &mut Vec<Notice>) {
                 nav("Review sync", "/config/sync"),
             ),
             "drifted" => (format!("{} differ from their source", count("file")), "Edited here or in the source since the last sync.".to_string(), nav("See what differs", "/drift?state=drifted")),
+            "finding" => (format!("{} from Stratarc", count("finding")), "Dead links, conflicting instructions, stale plans and the like. Each says what to do.".to_string(), nav("Review", "/drift?state=finding")),
             "unmanaged" => (format!("{} loaded here but not in the source", count("option")), "Adopt them into the source or leave them local.".to_string(), nav("Review", "/drift?state=unmanaged")),
             _ => continue,
         };
@@ -814,6 +815,19 @@ mod tests {
         assert_eq!(find(&items, "drift-sum:unmanaged")["to"], "/drift?state=unmanaged");
         assert_eq!(find(&items, "drift-sum:unmanaged")["action"]["to"], "/drift?state=unmanaged");
         assert_eq!(sum["to"], "/drift?state=missing");
+    }
+
+    #[test]
+    fn what_only_stratarc_found_is_counted_once() {
+        let item = |id: &str, tier: &str| json!({ "id": id, "tier": tier, "state": "finding", "kindLabel": "lv-dead-reference", "name": "AGENTS.md", "scopeName": "Alpha", "detail": "docs/x.md does not exist", "suggested": { "label": "Review", "to": "/drift/x" } });
+        let src = Sources::of(vec![("drift", json!({ "items": [item("stratarc|1", "block"), item("stratarc|2", "warn"), item("stratarc|3", "warn")] }))]);
+        let items = build(&src, now());
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0]["id"], "drift:stratarc|1");
+        assert_eq!(items[0]["title"], "lv-dead-reference AGENTS.md (Alpha)");
+        assert_eq!(items[0]["action"]["kind"], "nav");
+        let sum = find(&items, "drift-sum:finding");
+        assert_eq!((sum["title"].as_str(), sum["to"].as_str()), (Some("2 more findings from Stratarc"), Some("/drift?state=finding")));
     }
 
     #[test]

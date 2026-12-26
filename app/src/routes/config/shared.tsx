@@ -11,6 +11,7 @@ export function stateTone(state: State | string | undefined): Tone {
     case "drifted":
     case "missing":
     case "unmanaged":
+    case "finding":
       return "warn";
     case "in sync":
       return "go";
@@ -26,6 +27,7 @@ const STATE_WORD: Record<string, string> = {
   unmanaged: "Unmanaged",
   off: "Off",
   "not checked": "Not checked",
+  finding: "Finding",
 };
 
 export const stateWord = (state: string | undefined) => (state ? (STATE_WORD[state] ?? state) : "");

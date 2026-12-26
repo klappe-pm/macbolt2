@@ -264,6 +264,12 @@ pub fn stop_running() {
     RUNNING.stop();
 }
 
+/// True in `boltctl`, which ends after one answer: nothing goes on in the background there.
+pub fn one_shot() -> bool {
+    static ONE_SHOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONE_SHOT.get_or_init(|| std::env::current_exe().ok().and_then(|p| p.file_stem().map(|n| n == "boltctl")).unwrap_or(false))
+}
+
 /// True when the tool is installed.
 pub fn has_tool(name: &str) -> bool {
     which(name).is_some()
@@ -450,7 +456,11 @@ pub fn guard(args: &Value, preview: &Preview) -> Option<Value> {
     if !confirmed {
         return Some(json!({ "preview": preview }));
     }
-    if std::env::var("BOLT_DRY_RUN").map(|v| v == "1").unwrap_or(false) {
+    let dry = std::env::var("BOLT_DRY_RUN").map(|v| v == "1").unwrap_or(false);
+    // Another test's dry run is not this one's: the variable is shared by every test in the process.
+    #[cfg(test)]
+    let dry = dry && HOLDS_TEST_LOCK.get();
+    if dry {
         return Some(json!({ "dryRun": true, "preview": preview }));
     }
     None
@@ -942,9 +952,26 @@ fn is_home(home: &Path, dir: &Path) -> bool {
 /// Tests that set `BOLT_DATA_DIR` or `BOLT_DRY_RUN` hold this for as long as they rely on it:
 /// environment variables are shared by every test in the process.
 #[cfg(test)]
-pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub fn test_lock() -> TestLock {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDS_TEST_LOCK.set(true);
+    TestLock(held)
+}
+
+#[cfg(test)]
+pub struct TestLock(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestLock {
+    fn drop(&mut self) {
+        HOLDS_TEST_LOCK.set(false);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOLDS_TEST_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -957,6 +984,18 @@ mod tests {
         let p = Preview { effect: "Stops it.".into(), command: "kill 1".into(), cwd: None, destructive: true };
         let v = guard(&json!({}), &p).unwrap();
         assert_eq!(v["preview"]["command"], "kill 1");
+    }
+
+    #[test]
+    fn a_dry_run_counts_only_for_the_test_that_holds_the_lock() {
+        let p = Preview { effect: "Stops it.".into(), command: "kill 1".into(), cwd: None, destructive: true };
+        let _lock = test_lock();
+        std::env::set_var("BOLT_DRY_RUN", "1");
+        let here = guard(&json!({ "confirm": true }), &p);
+        let other = std::thread::spawn(move || guard(&json!({ "confirm": true }), &p)).join().unwrap();
+        std::env::remove_var("BOLT_DRY_RUN");
+        assert_eq!(here.unwrap()["dryRun"], true);
+        assert!(other.is_none());
     }
 
     #[test]
