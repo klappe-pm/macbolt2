@@ -182,14 +182,14 @@ export function ActionProvider({ children }: { children: ReactNode }) {
         try {
           let result = await call<ActionResult>(action.cmd, args);
           if (result?.preview && !result.done) {
-            const preview = result.preview;
+            const { preview, expect } = result;
             if (preview.destructive) {
               const ok = await new Promise<boolean>((resolve) => {
                 setConfirms((q) => [...q, { item: { action, preview }, resolve }]);
               });
               if (!ok) return;
             }
-            result = await call<ActionResult>(action.cmd, { ...args, confirm: true });
+            result = await call<ActionResult>(action.cmd, { ...args, confirm: true, ...(expect === undefined ? {} : { expect }) });
           }
           if (result?.dryRun) {
             toast.message("Preview only: nothing was changed", { description: result.preview?.command });

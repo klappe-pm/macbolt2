@@ -10,6 +10,7 @@ import { when } from "../when";
 import { DayCommits } from "./releases";
 import {
   allowAction,
+  disallowAction,
   AdoptedTag, CheckState, Ruled, Swatch, adoptAction, checkAction, openDesignAction, openFileAction, partTo, projectTo, releaseTo, suggestedAction, syncAction, upgradeAction,
 } from "./shared";
 import type { ComponentToken, DesignFile, Finding, PartUsage, ProjectDetail, Reference, Vendored } from "./types";
@@ -77,7 +78,7 @@ function pageActions(p: ProjectDetail): ActionDef[] {
   const sync = !blocked ? syncAction(p, p.check === "stale") : { ...syncAction(p), disabled: true, reason: blocked };
   const check = !blocked ? checkAction(p) : { ...checkAction(p), disabled: true, reason: blocked };
   const open = p.designFile ? openDesignAction(p) : { ...openDesignAction(p), disabled: true, reason: "This project has no DESIGN.md." };
-  return [...(p.checkResult?.needsOk ? [allowAction(p)] : []), sync, check, upgrade, open];
+  return [...(p.checkResult?.needsOk ? [allowAction(p)] : []), sync, check, upgrade, open, ...(p.dsAllowed ? [disallowAction(p)] : [])];
 }
 
 /** Shell for all four views of one project: loads it, shows the honest state, then the view. */
@@ -151,7 +152,7 @@ function NotAdopted({ p }: { p: ProjectDetail }) {
       title={p.projectName}
       sub={p.isSystem ? "This is the design system itself. Its releases are what other projects vendor." : "This project does not use the design system yet."}
       crumbs={[{ to: "/components", label: "Design system" }]}
-      actions={[{ label: "Open project", kind: "nav", to: `/projects/${fmt.enc(p.project)}` }]}
+      actions={[{ label: "Open project", kind: "nav", to: `/projects/${fmt.enc(p.project)}` }, ...(p.dsAllowed ? [disallowAction(p)] : [])]}
     >
       <Section title="State">
         <FieldTable rows={rows} />

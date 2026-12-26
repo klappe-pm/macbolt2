@@ -216,6 +216,8 @@ export interface ProjectDetail extends ProjectRow {
   /** When the record was computed, and whether it came from the five-minute cache. */
   readAt?: string;
   cached?: boolean;
+  /** MacBolt may run this project's own ds (Allow ds was chosen). */
+  dsAllowed?: boolean;
   worktree: boolean;
   path: string;
   system: SystemInfo | null;

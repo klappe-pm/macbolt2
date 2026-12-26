@@ -474,7 +474,8 @@ fn is_allowed(data: &Path, repo: &Path) -> bool {
 
 /// `ds.allow {id, on?}`: lets MacBolt run this project's `ds` from now on, or with `on: false` takes that back.
 fn allow(args: &Value) -> Result<Value> {
-    let loc = adopted_loc(args)?;
+    // Taking it back works for any project, also one that has stopped using the design system.
+    let loc = if args["on"] == false { locate(&known_repo(args)?) } else { adopted_loc(args)? };
     let v = allow_in(&util::data_dir(), &loc, args)?;
     if v.get("done").is_some() {
         clear_cache();
@@ -1178,6 +1179,7 @@ fn get(args: &Value) -> Result<Value> {
     out.insert("designFile".into(), json!(if loc.design_file.is_file() { Some(util::tilde(&loc.design_file)) } else { None }));
     out.insert("designModified".into(), json!(modified(&loc.design_file)));
     out.insert("otherRoots".into(), json!(loc.other_roots.iter().map(|r| util::tilde(r)).collect::<Vec<_>>()));
+    out.insert("dsAllowed".into(), json!(is_allowed(&util::data_dir(), &repo)));
     out.insert("tool".into(), json!(loc.ds_bin().map(|b| util::tilde(&b))));
     out.insert(
         "references".into(),

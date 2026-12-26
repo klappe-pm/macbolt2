@@ -19,6 +19,11 @@ export function allowAction(p: Pick<ProjectRow, "project">): ActionDef {
   return { label: "Allow ds", kind: "change", cmd: "ds.allow", args: { id: p.project }, project: p.project, tone: "primary" };
 }
 
+/** Takes Allow ds back: MacBolt stops running this project's ds until it is allowed again. */
+export function disallowAction(p: Pick<ProjectRow, "project">): ActionDef {
+  return { label: "Stop allowing ds", kind: "change", cmd: "ds.allow", args: { id: p.project, on: false }, project: p.project, tone: "plain" };
+}
+
 export function upgradeAction(p: Pick<ProjectRow, "project">, version: string, primary = true): ActionDef {
   return {
     label: `Upgrade to ${version}`,

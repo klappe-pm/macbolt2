@@ -1568,6 +1568,34 @@ fn stop_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     Ok(util::done(&message, Some(&out)))
 }
 
+/// What each step that would start now runs, one text per step. The preview answers with this list as `expect`, and
+/// confirming compares it: a step is named by its item, its exact command and whether it is one that asks first.
+fn starts(steps: &[Step], live: &[Option<&Proc>]) -> Vec<String> {
+    steps
+        .iter()
+        .zip(live)
+        .filter(|(x, up)| x.ready && up.is_none())
+        .map(|(x, _)| json!([x.id, x.command, is_risky(x)]).to_string())
+        .collect()
+}
+
+fn is_risky(x: &Step) -> bool {
+    matches!(&x.act, Act::Terminal { dir, command: Some(c), .. } if super::projects::command_is_risky(dir, c))
+}
+
+/// Refuses a confirmed launch that would start anything its preview did not say it would. Starting less is fine:
+/// a server that came up in between is left alone, which is what happens when two spaces share one.
+fn check_expected(args: &Value, now: &[String], name: &str) -> Result<()> {
+    let expect = match args.get("expect") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(v) => v.as_array().ok_or_else(|| anyhow!("expect must be the list the preview gave"))?,
+    };
+    if args["confirm"] == true && now.iter().any(|n| !expect.iter().any(|e| e.as_str() == Some(n.as_str()))) {
+        bail!("What opening {name} does has changed since its preview, so nothing was started. Open it again to see what it does now.");
+    }
+    Ok(())
+}
+
 fn launch_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     let id: String = util::arg(args, "id")?;
     let only: Option<Vec<String>> = util::arg_opt(args, "only");
@@ -1628,7 +1656,9 @@ fn launch_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     let ready = steps.iter().filter(|x| x.ready).count() - up;
     let skipped = steps.len() - ready - up;
     // A space runs scripts too, so the same scripts that ask on a project's screen ask here.
-    let risky = steps.iter().any(|x| x.ready && matches!(&x.act, Act::Terminal { dir, command: Some(c), .. } if super::projects::command_is_risky(dir, c)));
+    let risky = steps.iter().any(|x| x.ready && is_risky(x));
+    let expect = starts(&steps, &live);
+    check_expected(args, &expect, &s.name)?;
     let preview = Preview {
         effect: format!(
             "{}Opens {ready} thing{} for {}{} in {}.{}",
@@ -1650,6 +1680,7 @@ fn launch_with(env: &Env, args: &Value, running: &[Proc]) -> Result<Value> {
     };
     if let Some(mut v) = util::guard(args, &preview) {
         v["steps"] = serde_json::to_value(&steps)?;
+        v["expect"] = json!(expect);
         return Ok(v);
     }
 
@@ -1898,6 +1929,53 @@ mod tests {
         let out = launch(&f.env, &json!({ "id": "s-launch-week" })).unwrap();
         assert_eq!(out["preview"]["destructive"], true, "{out}");
         assert!(out["preview"]["effect"].as_str().unwrap().contains("read them first"));
+    }
+
+    #[test]
+    fn a_confirmed_launch_starts_nothing_its_preview_did_not_show() {
+        // Dry run throughout: an accepted confirm answers `dryRun`, so no window ever opens.
+        let _lock = util::test_lock();
+        std::env::set_var("BOLT_DRY_RUN", "1");
+        let f = fixture();
+        let save = |raw: Space| {
+            let mut store = f.env.load().unwrap();
+            let space = clean(&f.env, &store, raw).unwrap();
+            put(&mut store, space);
+            f.env.write(&store).unwrap();
+        };
+        save(custom(&f));
+        let ask = |expect: &Value| launch(&f.env, &json!({ "id": "s-launch-week", "confirm": true, "expect": expect }));
+        let shown = launch(&f.env, &json!({ "id": "s-launch-week" })).unwrap()["expect"].clone();
+        assert_eq!(shown.as_array().unwrap().len(), 2);
+        let same = ask(&shown);
+        // One step fewer is still only what was shown; one step more is not.
+        let more = ask(&json!([shown[0]]));
+        let odd = ask(&json!("anything"));
+        // The same command, whose script now deletes something.
+        std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"rm -rf data","build":"tsc"}}"#).unwrap();
+        let riskier = ask(&shown);
+        std::fs::write(Path::new(&f.project).join("package.json"), r#"{"scripts":{"dev":"vite","build":"tsc"}}"#).unwrap();
+        // The same item, pointed at another address.
+        let mut moved = custom(&f);
+        moved.id = "s-launch-week".into();
+        for i in moved.items.iter_mut().filter(|i| i.kind == "url") {
+            i.target = "https://example.test/other".into();
+        }
+        save(moved);
+        let moved = ask(&shown);
+        let mut fewer = custom(&f);
+        fewer.id = "s-launch-week".into();
+        fewer.items.truncate(1);
+        save(fewer);
+        let less = ask(&shown);
+        std::env::remove_var("BOLT_DRY_RUN");
+        assert_eq!(same.unwrap()["dryRun"], true);
+        assert_eq!(less.unwrap()["dryRun"], true);
+        for refused in [more, riskier, moved] {
+            let err = refused.unwrap_err().to_string();
+            assert!(err.contains("changed since its preview"), "{err}");
+        }
+        assert!(odd.unwrap_err().to_string().contains("expect must be"));
     }
 
     #[test]
