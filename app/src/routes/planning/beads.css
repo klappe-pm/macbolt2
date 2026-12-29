@@ -1,0 +1,57 @@
+/*
+ * MacBolt's look for the shared drawings on the Beads screen. Loaded after viz.css, which invites a design
+ * system to set its --viz-* names. The drawing code itself is the shared package and is not changed here.
+ */
+
+/* Series colours are MacBolt's chart colours, in DESIGN.md's order; past the fifth, grey. None is a state colour. */
+html:root {
+  --viz-series-1: var(--chart-1);
+  --viz-series-2: var(--chart-2);
+  --viz-series-3: var(--chart-3);
+  --viz-series-4: var(--chart-4);
+  --viz-series-5: var(--chart-5);
+  --viz-series-6: var(--ds-role-on-surface-variant);
+  --viz-series-7: var(--ds-role-on-surface-variant);
+  --viz-series-8: var(--ds-role-on-surface-variant);
+  --viz-axis: var(--ds-role-on-surface-variant);
+  --viz-radius: 0;
+}
+
+/* A drawing is a ruled section, not a card: no box, and its title is a section title over a heavy rule. */
+html:root .viz:not(.viz-bare) {
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: inherit;
+}
+html:root .viz:not(.viz-bare) .viz-title {
+  padding-bottom: 0.25rem;
+  border-bottom: 2px solid var(--ds-role-outline);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+/* A box says its group with its whole border, never with a stripe down one side. */
+html:root .viz-node {
+  border-radius: calc(var(--radius) * 0.8);
+}
+html:root .viz-node[data-tone] {
+  border: 1.5px solid var(--viz-swatch);
+}
+
+/* The shared screen's own controls, at MacBolt's density: the height, corners and rule of the Project picker above them. */
+.beads-screen :is([data-slot="native-select"], [data-slot="input"]) {
+  height: 1.75rem;
+  border-color: color-mix(in oklab, var(--ds-role-outline) 40%, transparent);
+  border-radius: calc(var(--radius) * 0.6);
+  font-size: inherit;
+}
+.beads-screen :is([data-slot="native-select"], [data-slot="input"]):focus-visible {
+  border-color: var(--ds-role-primary);
+}
+.beads-screen [data-slot="field-label"] {
+  font-size: 0.75rem;
+  color: var(--ds-role-on-surface-variant);
+}

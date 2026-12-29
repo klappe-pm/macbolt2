@@ -449,4 +449,10 @@ Views under Work, Agents and Dependencies under Agent runtime, and Reports under
 
 `beads.list` names the projects with a `.beads` folder. `beads.graph {project}` runs `node beads-visualizer/src/cli.mjs graph` from the shared-components checkout (found as for the design system) and takes only an answer marked `beads-graph/1`. That command calls `bd` with `--readonly`. `beads.open {project, path}` opens a file inside the project in the editor.
 
+MacBolt fits the shared screen to `DESIGN.md` from its own files, without changing the copies:
+
+- `routes/planning/beads.css`, loaded after the package's `viz.css`, sets the `--viz-*` names: no card frame, a section title over a heavy rule, a box's group as its whole border, MacBolt's chart colours, and the controls at MacBolt's density.
+- `labelCase="sentence"` asks the screen for its own words in sentence case. A bead's title, a label or a name is never changed.
+- `renderList` hands the list to `routes/planning/beads-list.tsx`: one `Section` per group and one `DataTable` (id `beads:list`) per section. A click on a row opens the item's details.
+
 The screen in `src/components/beads/` and the parts `empty`, `field`, `native-select`, `toggle` and `toggle-group` in `src/components/ui/` are copies from shared-components: `design-system-manager/components/`. Change them there first, then copy. The drawing and the graph's helpers are the two `shared-components-*.tgz` packages in `vendor/`. They are private packages with no open licence, so review them before this repository is made public.
