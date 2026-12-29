@@ -5,6 +5,7 @@ import type { BeadsGraph } from "@/components/beads/model";
 import { Empty, Go, Loading, Page, Problem, useCall, useRunAction, type ActionDef } from "@/components/bolt";
 import { DAY_TABS, SELECT_CLASS, projectTo, useInContext } from "./shared";
 import "@shared-components/viz/viz.css";
+import "./beads.css";
 
 interface BeadsList {
   projects: { project: string; projectName: string }[];
