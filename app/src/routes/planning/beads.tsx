@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { BeadsVisualizer } from "@/components/beads/beads-visualizer";
 import type { BeadsGraph } from "@/components/beads/model";
 import { Empty, Go, Loading, Page, Problem, useCall, useRunAction, type ActionDef } from "@/components/bolt";
+import { BeadsTable } from "./beads-list";
 import { DAY_TABS, SELECT_CLASS, projectTo, useInContext } from "./shared";
 import "@shared-components/viz/viz.css";
 import "./beads.css";
@@ -26,8 +27,8 @@ function Queue({ project }: { project: string }) {
   if (!q.data.available || !q.data.graph) return <Empty title={q.data.reason ?? "The work queue could not be read"} body={q.data.fix} />;
   const openFile = (path: string) => run({ label: "Open file", kind: "launch", cmd: "beads.open", args: { project, path }, project } satisfies ActionDef);
   return (
-    <div className="p-4">
-      <BeadsVisualizer embedded graph={q.data.graph} onOpenFile={openFile} />
+    <div className="beads-screen p-4">
+      <BeadsVisualizer embedded labelCase="sentence" graph={q.data.graph} onOpenFile={openFile} renderList={(list) => <BeadsTable {...list} />} />
     </div>
   );
 }

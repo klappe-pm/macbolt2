@@ -30,11 +30,14 @@ describe("Beads", () => {
     const { calls } = show({ "beads.list": { projects: [one, two] }, "beads.graph": { available: true, graph } });
     await userEvent.click(await screen.findByRole("radio", { name: "List" }));
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Email a receipt" }));
+    // The list is MacBolt's own ruled table, and the screen's words are in sentence case.
+    expect(screen.getByText("0 in progress · 1 ready to start · 1 waiting · 0 done")).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader", { name: /Source/ }).length).toBeGreaterThan(0);
+    await userEvent.click(screen.getByRole("row", { name: /Email a receipt/ }));
     const details = await screen.findByRole("dialog");
     expect(within(details).getByText("at-2")).toBeInTheDocument();
     await userEvent.click(within(details).getAllByRole("button", { name: "Take the first payment" })[0]);
-    expect(await within(details).findByRole("button", { name: /Back To Email a receipt/ })).toBeInTheDocument();
+    expect(await within(details).findByRole("button", { name: /Back to Email a receipt/ })).toBeInTheDocument();
     // The document it names is an item of its own, and its panel opens the file.
     await userEvent.click(within(details).getAllByRole("button", { name: "Build plan" })[0]);
     await userEvent.click(await within(details).findByRole("button", { name: "docs/PLAN.md" }));

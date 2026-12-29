@@ -40,3 +40,18 @@ html:root .viz-node {
 html:root .viz-node[data-tone] {
   border: 1.5px solid var(--viz-swatch);
 }
+
+/* The shared screen's own controls, at MacBolt's density: the height, corners and rule of the Project picker above them. */
+.beads-screen :is([data-slot="native-select"], [data-slot="input"]) {
+  height: 1.75rem;
+  border-color: color-mix(in oklab, var(--ds-role-outline) 40%, transparent);
+  border-radius: calc(var(--radius) * 0.6);
+  font-size: inherit;
+}
+.beads-screen :is([data-slot="native-select"], [data-slot="input"]):focus-visible {
+  border-color: var(--ds-role-primary);
+}
+.beads-screen [data-slot="field-label"] {
+  font-size: 0.75rem;
+  color: var(--ds-role-on-surface-variant);
+}

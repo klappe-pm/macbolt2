@@ -9,6 +9,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 
 import { Name, Quiet, StateBadge } from "./list"
 import { aroundOf, fileUrl, forDrawing, indexOf, kindName, priorityName, tiesOf, type BeadsGraph, type GraphNode } from "./model"
+import { useWords } from "./words"
 
 const FIRST = 6
 
@@ -18,8 +19,9 @@ function Part({ title, children }: { title: string; children: React.ReactNode })
 
 function TieGroup({ words, nodes, onOpen }: { words: string; nodes: GraphNode[]; onOpen: (id: string) => void }) {
   const [all, setAll] = React.useState(false)
+  const { say, name } = useWords()
   return (
-    <Part title={words}>
+    <Part title={name(words)}>
       <ul className="flex flex-col gap-2">
         {(all ? nodes : nodes.slice(0, FIRST)).map((node) => (
           <li key={node.id} className="flex items-start justify-between gap-3 text-sm">
@@ -28,7 +30,7 @@ function TieGroup({ words, nodes, onOpen }: { words: string; nodes: GraphNode[];
           </li>
         ))}
       </ul>
-      {nodes.length > FIRST && !all ? <Button variant="outline" size="sm" className="w-fit" onClick={() => setAll(true)}>Show All {nodes.length}</Button> : null}
+      {nodes.length > FIRST && !all ? <Button variant="outline" size="sm" className="w-fit" onClick={() => setAll(true)}>{say(`Show All ${nodes.length}`)}</Button> : null}
     </Part>
   )
 }
@@ -36,10 +38,12 @@ function TieGroup({ words, nodes, onOpen }: { words: string; nodes: GraphNode[];
 const day = (at: string | null) => (at && !Number.isNaN(Date.parse(at)) ? new Date(at).toLocaleDateString(undefined, { dateStyle: "medium" }) : null)
 
 function Facts({ graph, node }: { graph: BeadsGraph; node: GraphNode }) {
+  const { say, name: inWords } = useWords()
+  const level = indexOf(graph).levels.get(node.level)?.name
   const facts: [string, string | null | undefined][] = [
-    ["Level", indexOf(graph).levels.get(node.level)?.name],
-    ["Kind", kindName(node)],
-    ["Priority", node.kind === "bead" ? priorityName(node.priority) : null],
+    ["Level", level ? inWords(level) : level],
+    ["Kind", inWords(kindName(node))],
+    ["Priority", node.kind === "bead" ? inWords(priorityName(node.priority)) : null],
     ["Who Has It", node.assignee],
     ["Labels", node.labels.join(", ")],
     ["Made", day(node.createdAt)],
@@ -48,7 +52,7 @@ function Facts({ graph, node }: { graph: BeadsGraph; node: GraphNode }) {
   ]
   return (
     <dl className="grid grid-cols-[minmax(6rem,auto)_minmax(0,1fr)] gap-x-6 gap-y-1.5 text-sm">
-      {facts.filter(([, value]) => value).map(([name, value]) => <React.Fragment key={name}><dt className="text-muted-foreground">{name}</dt><dd className="wrap-anywhere">{value}</dd></React.Fragment>)}
+      {facts.filter(([, value]) => value).map(([name, value]) => <React.Fragment key={name}><dt className="text-muted-foreground">{say(name)}</dt><dd className="wrap-anywhere">{value}</dd></React.Fragment>)}
     </dl>
   )
 }
@@ -81,7 +85,11 @@ function Links({ graph, node, onOpenFile }: { graph: BeadsGraph; node: GraphNode
 
 function Body({ graph, node, onOpen, onOpenFile }: { graph: BeadsGraph; node: GraphNode; onOpen: (id: string) => void; onOpenFile?: (path: string) => void }) {
   const around = React.useMemo(() => aroundOf(graph, node.id), [graph, node.id])
-  const drawing = React.useMemo(() => forDrawing(graph, around), [graph, around])
+  const { say, name: inWords } = useWords()
+  const drawing = React.useMemo(() => {
+    const drawn = forDrawing(graph, around)
+    return { nodes: drawn.nodes.map((one) => ({ ...one, detail: one.detail ? inWords(one.detail) : one.detail, group: one.group ? inWords(one.group) : one.group })), links: drawn.links.map((link) => ({ ...link, label: link.label ? inWords(link.label) : link.label })) }
+  }, [graph, around, inWords])
   const ties = Map.groupBy(tiesOf(graph, node.id), (tie) => tie.words)
   const texts: [string, string | null][] = [["What It Is", node.description], ["Done When", node.acceptance], ["Notes", node.notes], ["How It Ended", node.closeReason]]
   return (
@@ -89,13 +97,13 @@ function Body({ graph, node, onOpen, onOpenFile }: { graph: BeadsGraph; node: Gr
       <Facts graph={graph} node={node} />
       {around.links.length ? (
         <div className="flex flex-col gap-2">
-          <DependencyGraph bare table={false} title="What It Is Tied To" nodes={drawing.nodes} links={drawing.links} onPick={(id) => id !== node.id && onOpen(id)} />
+          <DependencyGraph bare table={false} title={say("What It Is Tied To")} nodes={drawing.nodes} links={drawing.links} onPick={(id) => id !== node.id && onOpen(id)} />
           {around.hidden ? <Quiet>{around.hidden} more did not fit. They are in the lists below.</Quiet> : null}
         </div>
       ) : <Quiet>Nothing is tied to this yet.</Quiet>}
       {[...ties].map(([words, found]) => <TieGroup key={`${node.id} ${words}`} words={words} nodes={found.map((tie) => tie.node)} onOpen={onOpen} />)}
       <Links graph={graph} node={node} onOpenFile={onOpenFile} />
-      {texts.map(([title, text]) => (text ? <Part key={title} title={title}><p className="text-sm whitespace-pre-wrap wrap-anywhere">{text}</p></Part> : null))}
+      {texts.map(([title, text]) => (text ? <Part key={title} title={say(title)}><p className="text-sm whitespace-pre-wrap wrap-anywhere">{text}</p></Part> : null))}
     </div>
   )
 }
@@ -114,6 +122,7 @@ export function Details({ graph, trail, onOpen, onBack, onClose, onOpenFile }: {
   const before = indexOf(graph).nodes.get(trail.at(-2) ?? "")
   const title = React.useRef<HTMLHeadingElement>(null)
   const id = node?.id
+  const { say } = useWords()
   // Another item in the same panel: start at its top, where a reader and the keyboard expect to be.
   React.useEffect(() => { if (id) title.current?.focus() }, [id])
   return (
@@ -122,7 +131,7 @@ export function Details({ graph, trail, onOpen, onBack, onClose, onOpenFile }: {
         {node ? (
           <>
             <SheetHeader className="gap-2 pr-12">
-              {before ? <Button variant="ghost" size="sm" className="h-auto w-fit max-w-full justify-start py-1 whitespace-normal text-left" onClick={onBack}><ArrowLeftIcon />Back To {before.title}</Button> : null}
+              {before ? <Button variant="ghost" size="sm" className="h-auto w-fit max-w-full justify-start py-1 whitespace-normal text-left" onClick={onBack}><ArrowLeftIcon />{say("Back To")} {before.title}</Button> : null}
               <SheetTitle ref={title} tabIndex={-1} className="text-lg leading-snug text-balance outline-none wrap-anywhere">{node.title}</SheetTitle>
               <div className="flex flex-wrap items-center gap-2">
                 {node.kind === "bead" ? <StateBadge state={node.state} /> : null}
