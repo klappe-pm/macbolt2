@@ -429,7 +429,7 @@ const settings: SettingsData = {
     { key: "designSystemRoot", what: "Design system", value: "~/ds", inUse: "~/ds", exists: false, inEffect: false },
   ],
   mac: { appVersion: "2.0.0", coreVersion: "0.1.0", macos: "26.1", home: "/Users/me", dataDir: "~/Library/Application Support/MacBolt" },
-  docs: [{ which: "repository", label: "Source code", target: "https://github.com/klappe-pm/macbolt" }],
+  docs: [{ which: "repository", label: "Source code", target: "https://github.com/klappe-pm/macbolt2" }],
 };
 
 const toolList: ToolList = {
@@ -610,7 +610,7 @@ describe("settings", () => {
 
   it("opens a link only through the core's fixed list, with no context asked", async () => {
     const { calls } = renderScreen(<SettingsScreen />, { mock: { "settings.get": settings, "settings.openDoc": { done: true, ok: true } } });
-    const row = (await screen.findByText("https://github.com/klappe-pm/macbolt")).closest("tr")!;
+    const row = (await screen.findByText("https://github.com/klappe-pm/macbolt2")).closest("tr")!;
     await userEvent.click(within(row).getByRole("button", { name: "Open" }));
     await waitFor(() => expect(calls.find((c) => c.cmd === "settings.openDoc")?.args.which).toBe("repository"));
     expect(screen.queryByText("Which context should this run in?")).not.toBeInTheDocument();

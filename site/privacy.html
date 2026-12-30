@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy Policy · MacBolt</title>
-<meta name="description" content="MacBolt collects nothing: the app runs on your Mac and sends nothing, and this website uses no cookies or analytics.">
+<meta name="description" content="MacBolt collects nothing: the app sends us nothing, and this website uses no cookies or analytics.">
 <link rel="canonical" href="https://macbolt.dev/privacy">
 <link rel="icon" type="image/svg+xml" href="/assets/icon.svg">
 <link rel="apple-touch-icon" href="/assets/touch-icon.png">
@@ -18,7 +18,7 @@
     <a class="brand" href="/#top"><img src="/assets/icon.svg" alt="" width="36" height="36">MacBolt</a>
     <a class="toplink" href="/#what">What It Does</a>
     <a class="toplink" href="/#uses">Use Cases</a>
-    <a class="toplink" href="https://github.com/klappe-pm/macbolt">GitHub</a>
+    <a class="toplink" href="https://github.com/klappe-pm/macbolt2">GitHub</a>
     <button class="button small install-cta" type="button" data-copy-text="curl -fsSL https://macbolt.dev/install.sh | bash" title="curl -fsSL https://macbolt.dev/install.sh | bash"><span class="label">Copy Install Command</span><span class="short">Install</span></button>
   </div>
 </nav>
@@ -27,13 +27,24 @@
   <div class="wrap">
     <p class="kicker">Privacy Policy</p>
     <h1>We collect nothing.</h1>
-    <p class="updated">Effective December 25, 2026</p>
-    <p class="summary">The MacBolt app runs on your Mac and never sends anything anywhere. <a href="#macbolt-2">MacBolt 2</a>, the newer app, contacts services you already use, such as GitHub and Vercel, with your own sign-ins, and sends us nothing. This website uses no cookies, no analytics and no trackers. The only personal information we ever receive is what you choose to send us by email.</p>
+    <p class="updated">Effective December 30, 2026</p>
+    <p class="summary">MacBolt 2 runs on your Mac and sends us nothing. It contacts services you already use, such as GitHub and Vercel, with your own sign-ins. This website uses no cookies, no analytics and no trackers. The only personal information we ever receive is what you choose to send us by email.</p>
 
-    <p>This policy covers the MacBolt app, MacBolt 2, the installer and uninstaller scripts, and this website at macbolt.dev. “We” means lappe.ai, which makes and publishes MacBolt, and the MacBolt project.</p>
+    <p>This policy covers MacBolt 2, the earlier MacBolt 1, the installer and uninstaller scripts, and this website at macbolt.dev. “We” means lappe.ai, which makes and publishes MacBolt, and the MacBolt project.</p>
 
-    <h2>The MacBolt app</h2>
-    <p>MacBolt runs entirely on your Mac, as you. It makes no network requests of its own and contains no analytics, crash reporting, telemetry, advertising or update checks.</p>
+    <h2 id="macbolt-2">MacBolt 2</h2>
+    <p>This is the app the install command installs. It has no analytics, crash reporting, telemetry or advertising, and it sends nothing to us. It reads the project folders you choose, what is running on your Mac, and the session files Claude Code and Codex keep there. It stores its settings and history in <code>~/Library/Application Support/MacBolt</code>. It does use the network:</p>
+    <ul>
+      <li>It reads pull requests and issues through <code>gh</code>, projects and domains through <code>vercel</code> and <code>supabase</code>, and DNS through <code>dig</code>, each with the sign-in that tool already has. GitHub, Vercel and Supabase receive those requests under their own policies.</li>
+      <li>For Porkbun, GoDaddy, Cloudflare and Namecheap it calls their own APIs, and only when you have saved a key. Those keys are kept in your macOS Keychain.</li>
+      <li>While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute, which contacts GitHub, Vercel and any DNS provider you saved a key for without a click. To see whether newer code exists it runs <code>git fetch</code> in the checkout it was built from.</li>
+      <li>Buttons such as Fetch, Pull and Publish contact whatever their command names.</li>
+      <li>If you install its optional Claude Code hook, it writes each hook event, prompts and tool output included, to MacBolt's folder on your Mac. Those files are readable only by you, never leave your Mac, and are deleted after 30 days.</li>
+      <li>If you turn on automatic component updates, a background job fetches your projects every 30 minutes, also when MacBolt 2 is closed, and, only if you also turn on publishing, pushes and opens pull requests on your behalf.</li>
+    </ul>
+
+    <h2>MacBolt 1</h2>
+    <p>MacBolt 1 is the earlier app, installed from a checkout of the source. It runs entirely on your Mac, as you. It makes no network requests of its own and contains no analytics, crash reporting, telemetry, advertising or update checks.</p>
     <p>To do its job it reads, on your Mac only:</p>
     <ul>
       <li>the folders you choose, to find git projects, their branches and their scripts;</li>
@@ -44,19 +55,8 @@
     <p>If you turn on the <code>==</code> shortcut, MacBolt checks each key you type in other apps against that one character and discards it. It never records, stores or sends keystrokes. A key combination such as ⌥Space is handled by macOS, which tells MacBolt only when that combination is pressed.</p>
     <p>When MacBolt opens a web page for you, such as a project's GitHub page or a local server, your browser loads it under that site's own policy.</p>
 
-    <h2 id="macbolt-2">MacBolt 2</h2>
-    <p>MacBolt 2 is the newer app in the MacBolt source code, and it is not the app the install command installs. Unlike MacBolt, it uses the network. It still has no analytics, crash reporting, telemetry or advertising, and it sends nothing to us.</p>
-    <ul>
-      <li>It reads pull requests and issues through <code>gh</code>, projects and domains through <code>vercel</code> and <code>supabase</code>, and DNS through <code>dig</code>, each with the sign-in that tool already has. GitHub, Vercel and Supabase receive those requests under their own policies.</li>
-      <li>For Porkbun, GoDaddy, Cloudflare and Namecheap it calls their own APIs, and only when you have saved a key. Those keys are kept in your macOS Keychain.</li>
-      <li>While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute, which contacts GitHub, Vercel and any DNS provider you saved a key for without a click. To see whether newer code exists it runs <code>git fetch</code> in the checkout it was built from.</li>
-      <li>Buttons such as Fetch, Pull and Publish contact whatever their command names.</li>
-      <li>If you install its optional Claude Code hook, it writes each hook event, prompts and tool output included, to MacBolt's folder on your Mac. Those files are readable only by you, never leave your Mac, and are deleted after 30 days.</li>
-      <li>If you turn on automatic component updates, a background job fetches your projects every 30 minutes, also when MacBolt 2 is closed, and, only if you also turn on publishing, pushes and opens pull requests on your behalf.</li>
-    </ul>
-
     <h2>Installing and uninstalling</h2>
-    <p>The install command downloads the MacBolt source code from GitHub, so GitHub receives the request under the <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>. The scripts send nothing else. The uninstaller removes MacBolt's files, preferences and permissions from your Mac.</p>
+    <p>The install command downloads the MacBolt source code from GitHub, so GitHub receives the request under the <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>. Building it downloads the libraries it uses from the npm and crates.io registries, which receive those requests under their own policies. The scripts send nothing else. The uninstaller removes MacBolt's files, preferences and permissions from your Mac.</p>
 
     <h2>This website</h2>
     <p>macbolt.dev is a static site. It sets no cookies and runs no analytics, advertising or third-party scripts. Its fonts and images are served from this domain, so no other company is contacted when you visit.</p>
@@ -101,9 +101,9 @@
     </nav>
     <nav class="footer-col" aria-label="Project">
       <h2>Project</h2>
-      <a href="https://github.com/klappe-pm/macbolt">Source Code</a>
-      <a href="https://github.com/klappe-pm/macbolt/issues">Report an Issue</a>
-      <a href="https://github.com/klappe-pm/macbolt/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/klappe-pm/macbolt2">Source Code</a>
+      <a href="https://github.com/klappe-pm/macbolt2/issues">Report an Issue</a>
+      <a href="https://github.com/klappe-pm/macbolt2/blob/main/CHANGELOG.md">Changelog</a>
       <a href="mailto:hello@macbolt.dev">Say Hello</a>
     </nav>
     <nav class="footer-col" aria-label="Policies">

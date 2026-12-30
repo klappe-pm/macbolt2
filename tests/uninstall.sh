@@ -38,6 +38,7 @@ setup() {
   app "$home/Apps/MacBolt.app" com.someone.else
   app "$data/previous-app/MacBolt 2.app" dev.macbolt.operator
   touch "$home/keys/dns.a.token" "$home/keys/dns.b.token" "$data/settings.json" "$data/component-updates/auto-run.sh" "$data/component-updates/last-run.json"
+  mkdir -p "$data/source/app/scripts"; touch "$data/source/app/scripts/install.sh"
   touch "$home/Library/LaunchAgents/dev.macbolt.component-updates.plist" "$home/Library/LaunchAgents/com.me.other.plist"
   /usr/bin/python3 - "$claude" "$data/hooks/macbolt-hook.sh" <<'PY'
 import json, shlex, sys
@@ -67,6 +68,7 @@ run --keep-settings || { cat "$work/out"; fail "--keep-settings did not finish";
 [ "$(cat "$home/launchctl.log")" = "bootout gui/$(id -u)/dev.macbolt.component-updates" ] || fail "the job was not stopped"
 [ ! -e "$data/component-updates/auto-run.sh" ] && [ -e "$data/component-updates/last-run.json" ] || fail "wrong job files removed"
 [ ! -e "$home/Library/Caches/dev.macbolt.operator" ] && [ ! -e "$data/previous-app" ] || fail "cache or earlier version left"
+[ ! -e "$data/source" ] || fail "the web installer's source is still there"
 [ -e "$data/settings.json" ] && [ -d "$home/Library/WebKit/dev.macbolt.operator" ] || fail "settings were not kept"
 [ "$(find "$home/keys" -type f | wc -l | tr -d ' ')" = 2 ] || fail "keys were not kept"
 /usr/bin/python3 - "$claude" <<'PY' || fail "wrong hooks removed"

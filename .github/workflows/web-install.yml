@@ -1,0 +1,62 @@
+name: web install
+
+# Runs the command from macbolt.dev on a clean Mac: install, open, update, uninstall.
+on:
+  push:
+    branches: [main]
+    paths: &paths [site/install.sh, site/uninstall.sh, app/scripts/install.sh, app/package.json, app/pnpm-lock.yaml, app/Cargo.lock, app/src-tauri/**, .github/workflows/web-install.yml]
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web-install:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      MACBOLT_REF: ${{ github.head_ref || github.ref_name }}
+      MACBOLT_NO_OPEN: "1"
+    steps:
+      # Plain git, because actions/checkout cannot fetch SHA-256 repositories yet. While the repository is
+      # private, the job's read-only token goes along as a header, through the environment only.
+      - name: Check out
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth##* }"
+          { echo "GIT_CONFIG_COUNT=1"; echo "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader"; echo "GIT_CONFIG_VALUE_0=$auth"; } >> "$GITHUB_ENV"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="$auth"
+          git clone -q --depth 1 --branch "$MACBOLT_REF" "$REPO" .
+          git log -1 --format='Testing %H'
+      - name: Tools the page asks for
+        run: |
+          command -v pnpm || brew install pnpm
+          pnpm --version; node --version; cargo --version; git --version
+      - name: Install
+        run: time bash < site/install.sh
+      - name: Check what was installed
+        run: |
+          app="/Applications/MacBolt 2.app"; data="$HOME/Library/Application Support/MacBolt"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = dev.macbolt.operator
+          codesign --verify --deep --strict "$app"
+          test -z "$(ls -d "$data"/.download.* 2>/dev/null)"
+          du -sh "$data/source"
+          open "$app"; sleep 15
+          pgrep -f "^$app/Contents/MacOS/" || { echo "It did not stay open"; exit 1; }
+          cd "$data/source/app"
+          cargo build -q --locked -p bolt-core --bin boltctl
+          target/debug/boltctl settings.update '{"refresh":true}' | tee /tmp/update.json
+          python3 -c 'import json; u = json.load(open("/tmp/update.json")); assert u["known"] and u["fetched"] and u["state"] == "current", u'
+      - name: Run it again to update
+        run: time bash < site/install.sh
+      - name: Uninstall
+        run: |
+          osascript -e 'tell application id "dev.macbolt.operator" to quit' || true
+          bash < site/uninstall.sh
+          test ! -e "/Applications/MacBolt 2.app"
+          test ! -e "$HOME/Library/Application Support/MacBolt/source"

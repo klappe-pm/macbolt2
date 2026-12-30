@@ -173,6 +173,8 @@ done
 rm -rf "${config:?}/run" "${config:?}/wallpapers" "$HOME/Library/Caches/$v2"
 previous="$config/previous-app/MacBolt 2.app"
 if [ -d "$previous" ] && is_bolt "$previous"; then rm -rf "$previous"; rmdir "$config/previous-app" 2>/dev/null || true; fi
+# The source the web installer keeps, with everything built from it.
+if [ -f "$config/source/app/scripts/install.sh" ]; then rm -rf "$config/source" && echo "Removed the MacBolt source."; fi
 
 # Your commands and settings, with MacBolt 2's window state and action history.
 data=()

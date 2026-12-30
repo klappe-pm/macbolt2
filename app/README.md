@@ -41,3 +41,5 @@ BOLT_DRY_RUN=1 target/debug/boltctl projects.list
 ```
 
 Some faults only exist in the packaged app, because the content policy, the signature and macOS permissions only apply there. After changing `src-tauri/`, install it and look at the window.
+
+The website's screenshots show made-up projects. `scripts/screens/demo.py` fills an empty folder with them; start `pnpm dev` with that folder as `HOME`, then run `scripts/screens/shoot.mjs`. Never publish screenshots of your own Mac.
