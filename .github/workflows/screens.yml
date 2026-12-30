@@ -1,0 +1,24 @@
+name: screens
+on:
+  push:
+    branches: [claude/site-look]
+permissions:
+  contents: write
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -c "$auth" clone -q --depth 1 --branch "$GITHUB_REF_NAME" "$REPO" .
+          (cd site && python3 -m http.server 4555 --bind 127.0.0.1 >/dev/null 2>&1 &) ; sleep 2
+          export CHROME=$(command -v google-chrome) FULL=1 WAIT=2500; B=http://127.0.0.1:4555
+          SIZE=1280x900 timeout 100 node tmpshots/shoot.mjs shots/site $B/404.html $B/index.html $B/security.html
+          SIZE=390x800 timeout 60 node tmpshots/shoot.mjs shots/phone $B/404.html $B/index.html
+          git config user.name github-actions; git config user.email github-actions@users.noreply.github.com
+          git add shots && git commit -qm "Temporary: site pictures"
+          git -c "$auth" push -q origin "HEAD:$GITHUB_REF_NAME"
