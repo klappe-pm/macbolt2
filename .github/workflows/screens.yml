@@ -24,6 +24,11 @@ jobs:
           (cd ~/Code/storefront && PORT=3000 node server.mjs >/dev/null 2>&1 & ) ; (cd ~/Code/recipes-api && python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 & )
           cd app; for c in overview.today projects.list sessions.list running.list; do echo "== $c"; target/debug/boltctl $c | head -c 1500; done || true
           (pnpm dev > /tmp/vite.log 2>&1 &) ; sleep 10; cat /tmp/vite.log
-          node scripts/screens/shoot.mjs "$GITHUB_WORKSPACE/shots" today inbox projects sessions running repos usage plan spaces settings
+          node scripts/screens/shoot.mjs "$GITHUB_WORKSPACE/shots" today inbox projects sessions running repos usage plan spaces settings || true
+          pkill -f remote-debugging-port || true
+          (cd ../site && python3 -m http.server 4555 --bind 127.0.0.1 >/dev/null 2>&1 & ) ; sleep 1
+          FULL=1 SIZE=1280x900 WAIT=2500 node scripts/screens/shoot.mjs "$GITHUB_WORKSPACE/shots/site" http://127.0.0.1:4555/index.html http://127.0.0.1:4555/security.html
+          FULL=1 SIZE=390x800 WAIT=2500 node scripts/screens/shoot.mjs "$GITHUB_WORKSPACE/shots/phone" http://127.0.0.1:4555/index.html
       - uses: actions/upload-artifact@v4
+        if: always()
         with: { name: shots, path: shots }
