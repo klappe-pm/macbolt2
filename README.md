@@ -24,7 +24,9 @@
 
 MacBolt 2 is one window for everything you build with on your Mac: your projects, your Claude Code and Codex sessions, dev servers, pull requests, usage and costs. It shows what needs you next, and where you stopped.
 
-@@README_SHOT@@
+<p align="center">
+  <img src="site/assets/screens/v2-projects.png" width="860" alt="MacBolt 2's Projects screen: six projects, each with its suggested next step, branch, commits to push, running port and last commit">
+</p>
 
 ## Installation
 
