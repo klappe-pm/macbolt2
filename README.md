@@ -32,7 +32,7 @@ MacBolt 2 is one window for everything you build with on your Mac: your projects
 curl -fsSL https://macbolt.dev/install.sh | bash
 ```
 
-It downloads the source, runs its tests, builds MacBolt 2 and installs it in Applications. Allow a few minutes. [Read the script](site/install.sh) first if you like; it is short.
+It downloads the source, runs its tests, builds MacBolt 2 and installs it in Applications. Allow up to ten minutes the first time. [Read the script](site/install.sh) first if you like; it is short.
 
 | You need | How to get it |
 |---|---|
@@ -40,7 +40,7 @@ It downloads the source, runs its tests, builds MacBolt 2 and installs it in App
 | Command Line Tools | `xcode-select --install` |
 | Rust | `brew install rustup && rustup default stable` |
 | pnpm | `brew install pnpm` |
-| @@DISK@@ of free space | For the source and what is built from it. |
+| About 3 GB of free space | For the source and what is built from it. |
 
 `gh`, `vercel`, `supabase`, Docker, Claude Code and Codex are optional. MacBolt shows what they know, with the sign-in each already has.
 

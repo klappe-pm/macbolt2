@@ -58,7 +58,7 @@ main() {
   trap 'rm -rf "$work"' EXIT
   GIT_TERMINAL_PROMPT=0 git clone --quiet --single-branch --branch "$branch" "$repo" "$work/source"
   mv "$work/source" "$source"
-  echo "Testing and building commit $(git -C "$source" rev-parse --short HEAD). This takes a few minutes."
+  echo "Testing and building commit $(git -C "$source" rev-parse --short HEAD). This can take up to ten minutes."
   zsh "$source/app/scripts/install.sh" </dev/null
 }
 
