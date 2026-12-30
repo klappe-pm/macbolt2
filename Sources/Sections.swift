@@ -577,7 +577,7 @@ struct SettingsView: View {
                             Text("MIT licensed. Runs entirely on this Mac and sends nothing anywhere.").font(.callout).foregroundStyle(.secondary)
                             Spacer()
                             Button("Website") { model.open(URL(string: "https://macbolt.dev")!) }.buttonStyle(.link)
-                            Button("Source Code") { model.open(URL(string: "https://github.com/klappe-pm/macbolt")!) }.buttonStyle(.link)
+                            Button("Source Code") { model.open(URL(string: "https://github.com/klappe-pm/macbolt2")!) }.buttonStyle(.link)
                         }
                         Text("To uninstall, quit MacBolt and run ./scripts/uninstall.sh from the source folder, or drag MacBolt from Applications to the Trash and delete " + tildePath(Paths.dir.path) + ".")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

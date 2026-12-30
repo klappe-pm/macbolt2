@@ -73,8 +73,8 @@ const TOOLS: &[(&str, &str, &str)] = &[
 /// The only things `settings.openDoc` opens: a fixed list, never an address from the page.
 const LINKS: &[(&str, &str, &str)] = &[
     ("site", "Documentation", "https://macbolt.dev"),
-    ("repository", "Source code", "https://github.com/klappe-pm/macbolt"),
-    ("issues", "Report a problem", "https://github.com/klappe-pm/macbolt/issues"),
+    ("repository", "Source code", "https://github.com/klappe-pm/macbolt2"),
+    ("issues", "Report a problem", "https://github.com/klappe-pm/macbolt2/issues"),
     ("privacy", "Privacy", "https://macbolt.dev/privacy"),
     ("security", "Security", "https://macbolt.dev/security"),
 ];
@@ -1184,12 +1184,12 @@ mod tests {
     #[test]
     fn only_listed_things_open() {
         let dir = Path::new("/data");
-        assert_eq!(doc_target("repository", dir).unwrap().1, "https://github.com/klappe-pm/macbolt");
+        assert_eq!(doc_target("repository", dir).unwrap().1, "https://github.com/klappe-pm/macbolt2");
         assert_eq!(doc_target("settingsFile", dir).unwrap().1, "/data/settings.json");
         assert!(doc_target("https://example.com", dir).is_none());
         assert!(doc_target("../../etc/passwd", dir).is_none());
         // A commit opens on the repository only when the hash is hex.
-        assert_eq!(commit_target("9cdabbb1").unwrap().1, "https://github.com/klappe-pm/macbolt/commit/9cdabbb1");
+        assert_eq!(commit_target("9cdabbb1").unwrap().1, "https://github.com/klappe-pm/macbolt2/commit/9cdabbb1");
         assert_eq!(commit_target("9cdabbb1").unwrap().0, "commit 9cdabbb");
         assert!(commit_target("../x").is_none());
         assert!(commit_target("abc").is_none());

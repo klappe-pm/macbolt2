@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/klappe-pm/macbolt/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/klappe-pm/macbolt/test.yml?branch=main&style=flat-square&label=tests&labelColor=162233" alt="Test status"></a>
-  <a href="https://github.com/klappe-pm/macbolt/tags"><img src="https://img.shields.io/github/v/tag/klappe-pm/macbolt?style=flat-square&color=3ddc84&labelColor=162233&label=release" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/klappe-pm/macbolt?style=flat-square&color=5aa9ff&labelColor=162233&label=license" alt="MIT license"></a>
+  <a href="https://github.com/klappe-pm/macbolt2/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/klappe-pm/macbolt2/test.yml?branch=main&style=flat-square&label=tests&labelColor=162233" alt="Test status"></a>
+  <a href="https://github.com/klappe-pm/macbolt2/tags"><img src="https://img.shields.io/github/v/tag/klappe-pm/macbolt2?style=flat-square&color=3ddc84&labelColor=162233&label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/klappe-pm/macbolt2?style=flat-square&color=5aa9ff&labelColor=162233&label=license" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2026-5aa9ff?style=flat-square&labelColor=162233" alt="Platform: macOS 26">
   <img src="https://img.shields.io/badge/dependencies-none-3ddc84?style=flat-square&labelColor=162233" alt="No dependencies">
 </p>
@@ -101,8 +101,8 @@ curl -fsSL https://macbolt.dev/install.sh | bash
 From a checkout:
 
 ```sh
-git clone https://github.com/klappe-pm/macbolt.git
-cd macbolt
+git clone https://github.com/klappe-pm/macbolt2.git
+cd macbolt2
 ./scripts/install.sh
 ```
 
@@ -259,7 +259,7 @@ The source is plain Swift and SwiftUI with no packages: `Core.swift` and `Discov
 
 ## Security
 
-MacBolt 2 uses the network. It reads GitHub, Vercel, Supabase and DNS through the sign-in each tool already has, and calls a DNS provider's API only when you have saved a key. It has no telemetry, analytics or crash reports. See [SECURITY.md](SECURITY.md) for the details, and report a vulnerability privately through [GitHub security advisories](https://github.com/klappe-pm/macbolt/security/advisories/new). In short:
+MacBolt 2 uses the network. It reads GitHub, Vercel, Supabase and DNS through the sign-in each tool already has, and calls a DNS provider's API only when you have saved a key. It has no telemetry, analytics or crash reports. See [SECURITY.md](SECURITY.md) for the details, and report a vulnerability privately through [GitHub security advisories](https://github.com/klappe-pm/macbolt2/security/advisories/new). In short:
 
 - While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute, without a terminal window and without a click.
 - Reading a project does not run its code. A design system project's own `ds` program runs only after you choose Allow ds, and you can take that back.

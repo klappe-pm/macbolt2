@@ -6,15 +6,15 @@ This page says where to get help with MacBolt and where to file what. MacBolt is
 
 - Match your symptom against [Troubleshooting](README.md#troubleshooting) in the README.
 - Check the [changelog](CHANGELOG.md) for what has shipped.
-- Search the existing [issues](https://github.com/klappe-pm/macbolt/issues), open and closed.
+- Search the existing [issues](https://github.com/klappe-pm/macbolt2/issues), open and closed.
 
 ## Where to File
 
 | What you have | Where it goes |
 |---|---|
-| A bug: MacBolt did something other than what the README says | A [new issue](https://github.com/klappe-pm/macbolt/issues/new) with the steps you took, what you expected, what happened and your macOS version |
-| A question about using MacBolt | A [new issue](https://github.com/klappe-pm/macbolt/issues/new) with what you are trying to do and what you tried |
-| A request for a feature | A [new issue](https://github.com/klappe-pm/macbolt/issues/new) describing the need before any code; see [CONTRIBUTING.md](CONTRIBUTING.md) |
+| A bug: MacBolt did something other than what the README says | A [new issue](https://github.com/klappe-pm/macbolt2/issues/new) with the steps you took, what you expected, what happened and your macOS version |
+| A question about using MacBolt | A [new issue](https://github.com/klappe-pm/macbolt2/issues/new) with what you are trying to do and what you tried |
+| A request for a feature | A [new issue](https://github.com/klappe-pm/macbolt2/issues/new) describing the need before any code; see [CONTRIBUTING.md](CONTRIBUTING.md) |
 | A suspected security vulnerability | A private report as described in [SECURITY.md](SECURITY.md); never a public issue |
 | Anything that is not a bug, a question about the code or a security report | Email [hello@macbolt.dev](mailto:hello@macbolt.dev) |
 

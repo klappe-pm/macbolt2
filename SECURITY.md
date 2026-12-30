@@ -4,7 +4,7 @@ This policy is also published at [macbolt.dev/security](https://macbolt.dev/secu
 
 ## Reporting a problem
 
-Please report a suspected vulnerability privately, through GitHub security advisories: open this repository's **Security** tab and choose **Report a vulnerability**, or go to <https://github.com/klappe-pm/macbolt/security/advisories/new>. Do not open a public issue for it. Include your macOS version, the steps that show the problem and, if it involves your configuration, the relevant part with anything private removed.
+Please report a suspected vulnerability privately, through GitHub security advisories: open this repository's **Security** tab and choose **Report a vulnerability**, or go to <https://github.com/klappe-pm/macbolt2/security/advisories/new>. Do not open a public issue for it. Include your macOS version, the steps that show the problem and, if it involves your configuration, the relevant part with anything private removed.
 
 Only the latest release and the `main` branch receive security fixes.
 

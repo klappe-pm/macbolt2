@@ -7,8 +7,8 @@ Thank you for helping improve MacBolt. Issues and pull requests are welcome. Ope
 You need macOS 26 and the Command Line Tools (`xcode-select --install`). There are no packages to fetch.
 
 ```sh
-git clone https://github.com/klappe-pm/macbolt.git
-cd macbolt
+git clone https://github.com/klappe-pm/macbolt2.git
+cd macbolt2
 ./tests/run.sh
 ```
 
