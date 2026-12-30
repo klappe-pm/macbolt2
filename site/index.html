@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MacBolt: everything you build with, one click from the Dock</title>
-<meta name="description" content="MacBolt is a free, open source Mac app for people building with AI. Your projects, their scripts, dev servers, containers, coding agents, background jobs and workspaces, one click from the Dock.">
+<meta name="description" content="MacBolt 2 is a free, open source Mac app for people building with AI. Your projects, coding agents, dev servers, pull requests and costs, in one window.">
 <meta property="og:title" content="MacBolt: everything you build with, one click from the Dock">
-<meta property="og:description" content="Projects, scripts, dev servers, containers, coding agents and background jobs, in one Mac app that lives in your Dock.">
+<meta property="og:description" content="Your projects, coding agents, dev servers, pull requests and costs, in one Mac app.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://macbolt.dev/">
 <meta property="og:image" content="https://macbolt.dev/assets/screens/home-light.png">
@@ -32,9 +32,9 @@
   <div class="speed" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
   <div class="wrap hero-grid">
     <div class="pitch">
-      <p class="kicker">Free and open source · macOS 26</p>
+      <p class="kicker">Free and open source · for the Mac</p>
       <h1>Everything you build with, one click from the Dock.</h1>
-      <p class="lede">Building with AI means scripts everywhere: a dev server here, a database in Docker there, an agent in a third terminal. MacBolt keeps track of all of it. Your projects, what each can run, and everything running right now, in one window that opens from the Dock.</p>
+      <p class="lede">Building with AI means work in many places at once: agents in three terminals, a dev server you forgot, a branch you never pushed. MacBolt 2 shows your projects, your agent sessions and everything running on your Mac in one window, and what needs you next.</p>
       <div class="install-box">
         <code id="install-command">curl -fsSL https://macbolt.dev/install.sh | bash</code>
         <button class="copy" type="button" data-copy="install-command">Copy</button>
@@ -45,7 +45,7 @@
       </p>
     </div>
     <figure class="hero-shot">
-      <img src="assets/screens/home-light.png" width="1100" height="720" alt="MacBolt's Home view: three local servers, two containers, two agents working, four background jobs, and six recent projects, each with an Open Workspace button">
+      @@HERO@@
     </figure>
   </div>
 </header>
@@ -55,38 +55,38 @@
 <section id="what" class="band">
   <div class="wrap">
     <p class="kicker">What It Does</p>
-    <h2>Six places. Nothing to remember.</h2>
-    <p class="lede dark">MacBolt is a window with a sidebar. Each section answers one question you would otherwise answer with a terminal and a search engine.</p>
+    <h2>One window. Nothing to remember.</h2>
+    <p class="lede dark">Each screen answers a question you would otherwise answer with a terminal, a browser tab and your memory. Press <code>⌘K</code> to find anything by name.</p>
     <div class="features">
       <article>
-        <span class="glyph" aria-hidden="true">⌂</span>
-        <h3>Home</h3>
-        <p>What is running and what you touched last. Your six most recent projects, each one click from its workspace. Type to find any project, script or command.</p>
+        <span class="glyph" aria-hidden="true">☀</span>
+        <h3>Today</h3>
+        <p>What is waiting for you, where you stopped in each project, what you can start and what is running. Each row has its next step beside it.</p>
       </article>
       <article>
         <span class="glyph" aria-hidden="true">▤</span>
         <h3>Projects</h3>
-        <p>Every git project in your folders, with the scripts it can run: package.json, Makefile, justfile, Procfile, Compose and shell scripts.</p>
+        <p>Every git project in your folders: what each can run, what is running, its recent work, and what to pull, push or commit.</p>
       </article>
       <article>
         <span class="glyph" aria-hidden="true">›_</span>
-        <h3>Commands</h3>
-        <p>A library of git and dev commands. Blanks like <code>&lt;branch&gt;</code> are asked for. Anything destructive asks before it runs.</p>
+        <h3>Agents</h3>
+        <p>Claude Code and Codex sessions, live and past. See which one is waiting for an answer, search what you asked, and resume where you left off.</p>
       </article>
       <article>
         <span class="glyph" aria-hidden="true">◉</span>
         <h3>Running</h3>
-        <p>Dev servers by port and project, containers, coding agents and how long each has run, and terminal windows. A warning when a server is open to your network.</p>
+        <p>Dev servers by port and project, containers, and the background jobs that macOS starts for you.</p>
       </article>
       <article>
-        <span class="glyph" aria-hidden="true">⚙</span>
-        <h3>Background</h3>
-        <p>The launch agents and daemons macOS starts for you: running, waiting or failing. Start and stop your own.</p>
+        <span class="glyph" aria-hidden="true">⇅</span>
+        <h3>Changes</h3>
+        <p>Your pull requests, the ones waiting for your review, and merged ones. Failing checks show up in Needs you.</p>
       </article>
       <article>
         <span class="glyph" aria-hidden="true">▦</span>
-        <h3>Workspaces</h3>
-        <p>Open a project with its editor, terminal or agent, dev server and pages, on the Desktop you choose. Set it up once, in the app.</p>
+        <h3>Spaces</h3>
+        <p>What opens together for a project: terminals, windows, folders, links and sessions. Start all of it at once, and stop it the same way.</p>
       </article>
     </div>
   </div>
@@ -95,57 +95,49 @@
 <section id="example" class="band tinted">
   <div class="wrap">
     <p class="kicker">Worked Example</p>
-    <h2>One project, start to finish.</h2>
-    <p class="lede dark">You are building a shop front in Next.js with a Postgres database, and you use Claude Code. The project lives in <code>~/Code/storefront</code>. Here is a morning with MacBolt.</p>
+    <h2>A morning, start to finish.</h2>
+    <p class="lede dark">You are building a shop front and you use Claude Code. The project lives in <code>~/Code/storefront</code>.</p>
 
     <ol class="walk">
-      <li>
+      <li class="with-shot">
         <div class="step-text">
           <span class="num">1</span>
-          <h3>Find it</h3>
-          <p>Click the bolt in the Dock. <strong>storefront</strong> is first under Recent projects, because you worked on it last. Click it.</p>
-          <p class="note">Or use your shortcut from any app: <code>==</code>, or one you record in Settings, such as ⌥Space.</p>
+          <h3>See where you stopped</h3>
+          <p>Open <strong>Today</strong>. It lists what is waiting for you first, then where you stopped in each project. <strong>storefront</strong> is there with its branch and the next step.</p>
+          <p class="note">Or press <code>⌘K</code> from any screen and type its name.</p>
         </div>
+        @@SHOT1@@
       </li>
       <li class="with-shot">
         <div class="step-text">
           <span class="num">2</span>
-          <h3>Start the database and the dev server</h3>
-          <p>Projects lists what storefront can run. Click <code>up</code> under Docker Compose, then <code>dev</code> under package.json. Each opens in its own terminal tab, already in the project folder.</p>
-          <p>Seconds later, Running now shows <code>:3000 node</code> and both containers. The project gets a green dot.</p>
+          <h3>Start the dev server</h3>
+          <p>The project's page lists its scripts, from package.json, a Makefile, a justfile, a Procfile or a Compose file. Run <code>dev</code>. It starts in the project's own folder.</p>
+          <p>The server then shows with its port, on the project's page and under Running.</p>
         </div>
-        <figure class="shot"><img src="assets/screens/projects-light.png" width="1100" height="720" loading="lazy" alt="The storefront project: buttons for Open Workspace, Terminal, the editor, Web and Agent; Running now with port 3000, Claude Code and two database containers; and its scripts, with dev marked as a dev server"></figure>
-      </li>
-      <li>
-        <div class="step-text">
-          <span class="num">3</span>
-          <h3>Start the agent</h3>
-          <p>Choose <strong>Agent</strong>, then <strong>Start Claude Code</strong>. It opens in the project folder, and MacBolt lists it under Running, Agents, with the folder it is working in.</p>
-        </div>
+        @@SHOT2@@
       </li>
       <li class="with-shot">
         <div class="step-text">
-          <span class="num">4</span>
-          <h3>Make tomorrow one click</h3>
-          <p>In Workspaces, open storefront and choose: <strong>Desktop 2</strong>; the editor and a terminal; <strong>Start Claude Code</strong> in it; also run <code>dev</code>; and the page <code>http://localhost:3000</code>. Save.</p>
-          <p>Tomorrow, <strong>Open Workspace</strong> switches to Desktop 2 and opens all of it, in that order.</p>
+          <span class="num">3</span>
+          <h3>Pick the session back up</h3>
+          <p><strong>Sessions</strong> keeps every Claude Code and Codex session with its project and its title. Read or search an old one, then choose <strong>Resume</strong> to carry on.</p>
         </div>
-        <figure class="shot"><img src="assets/screens/workspaces-light.png" width="1100" height="720" loading="lazy" alt="Workspaces: a checklist showing Accessibility, four Desktops and the Desktop shortcuts are ready; storefront set to open on Desktop 2 with the editor, a terminal starting Claude Code, the dev script and localhost:3000"></figure>
+        @@SHOT3@@
+      </li>
+      <li>
+        <div class="step-text">
+          <span class="num">4</span>
+          <h3>Commit and push</h3>
+          <p>In <strong>Repositories</strong>, storefront shows what to commit and push. MacBolt shows the exact command before it publishes anything, and a commit of everything leaves out files that look like keys. A pushed branch with no pull request gets <strong>Open pull request</strong>.</p>
+        </div>
       </li>
       <li>
         <div class="step-text">
           <span class="num">5</span>
-          <h3>Commit</h3>
-          <p>Commands, <strong>Stage everything and commit</strong>. MacBolt asks for the message, shows the exact command, and runs it in storefront. What you type is quoted, so a stray <code>$</code> or <code>;</code> stays text.</p>
+          <h3>Make tomorrow one click</h3>
+          <p>In <strong>Spaces</strong>, choose what opens for storefront: a terminal, the dev server, a session, a page. Tomorrow, opening the space starts all of it, in order, and leaves alone what is already running.</p>
         </div>
-      </li>
-      <li class="with-shot">
-        <div class="step-text">
-          <span class="num">6</span>
-          <h3>Wrap up</h3>
-          <p>Running shows everything still going, across every project. The stop button ends the dev server after asking. The orange badge says the Python API on port 8000 can be reached from your Wi-Fi; you meant localhost, so you restart it with <code>--host 127.0.0.1</code>.</p>
-        </div>
-        <figure class="shot"><img src="assets/screens/running-light.png" width="1100" height="720" loading="lazy" alt="Running: three local servers by port and project, one marked open to your network with an explanation; two containers; two agents; three terminal windows"></figure>
       </li>
     </ol>
   </div>
@@ -163,23 +155,23 @@
       </article>
       <article>
         <h3>What is on port 3000?</h3>
-        <p>Running names the program, the project it came from and its folder, and stops it for you after asking.</p>
+        <p>Running names the program and the project it came from, and stops it for you after asking.</p>
       </article>
       <article>
-        <h3>Agents in many folders</h3>
-        <p>See where Claude Code, Codex or Cursor's agent are working right now, and start one in any project from its Agent menu.</p>
+        <h3>Which agent needs me?</h3>
+        <p>A session that asked you something says <strong>Needs an answer</strong>. One that finished says <strong>Your turn</strong>.</p>
+      </article>
+      <article>
+        <h3>What did that cost?</h3>
+        <p>Usage by day, project, model and session. Set a monthly budget and MacBolt tells you when you get close.</p>
+      </article>
+      <article>
+        <h3>The branch you never pushed</h3>
+        <p>Needs you collects unpushed branches, failing checks and waiting sessions. Snooze a row or dismiss it for good.</p>
       </article>
       <article>
         <h3>The job you forgot</h3>
-        <p>An updater, a database or a model server that starts at login. Background shows it, and shows when it keeps failing.</p>
-      </article>
-      <article>
-        <h3>A Desktop per project</h3>
-        <p>Give each project its own Desktop with the same windows every time. Switching projects becomes switching Desktops.</p>
-      </article>
-      <article>
-        <h3>Git without the flags</h3>
-        <p>Pull, branch, stash, rebase and clean up from a list. Read-only commands save their output as a dated report you can hand to an agent.</p>
+        <p>An updater, a database or a model server that starts at login. Background jobs shows it, and shows when it fails.</p>
       </article>
     </div>
   </div>
@@ -190,8 +182,8 @@
     <div>
       <p class="kicker">Make It Yours</p>
       <h2>Add your own commands.</h2>
-      <p class="lede dark">The command library is one JSON file, opened from Settings. Groups hold commands. A blank in angle brackets is asked for. A title starting with ⚠︎ asks before it runs. <code>"report": true</code> saves the output in the project.</p>
-      <p class="lede dark">MacBolt rereads it each time it opens. No restart.</p>
+      <p class="lede dark">MacBolt ships with a library of git and dev commands, kept in one JSON file. Groups hold commands. A blank in angle brackets is asked for. A title starting with ⚠︎ asks before it runs.</p>
+      <p class="lede dark">MacBolt 1 uses the same file, so commands you already have are there.</p>
     </div>
     <pre class="code" aria-label="Example commands.json"><span class="c">// ~/Library/Application Support/MacBolt/commands.json</span>
 [
@@ -203,60 +195,44 @@
       { <span class="k">"title"</span>: <span class="s">"Tag a release"</span>,
         <span class="k">"command"</span>: <span class="s">"git tag &lt;version&gt; &amp;&amp; git push origin &lt;version&gt;"</span> },
       { <span class="k">"title"</span>: <span class="s">"⚠︎ Delete a tag everywhere"</span>,
-        <span class="k">"command"</span>: <span class="s">"git tag -d &lt;tag&gt; &amp;&amp; git push origin :refs/tags/&lt;tag&gt;"</span> },
-      { <span class="k">"title"</span>: <span class="s">"Open pull requests"</span>,
-        <span class="k">"command"</span>: <span class="s">"gh pr list"</span>, <span class="k">"report"</span>: true }
+        <span class="k">"command"</span>: <span class="s">"git tag -d &lt;tag&gt; &amp;&amp; git push origin :refs/tags/&lt;tag&gt;"</span> }
     ]
   }
 ]</pre>
   </div>
 </section>
 
-<section id="setup" class="band">
-  <div class="wrap split reverse">
-    <figure class="shot small-shot"><img src="assets/screens/setup-2-light.png" width="660" height="540" loading="lazy" alt="Setup, step two of five: three code folders found in the home folder, with the number of projects in each and a checkbox to include it"></figure>
-    <div>
-      <p class="kicker">Setup</p>
-      <h2>Ready in a minute.</h2>
-      <ol class="plain">
-        <li><strong>Folders.</strong> MacBolt finds your code folders and counts the projects in each. Tick the ones you use.</li>
-        <li><strong>Apps.</strong> Your terminal and editor, and the coding agents it found.</li>
-        <li><strong>Shortcut.</strong> Optional: type <code>==</code> anywhere to open MacBolt, or pick your own in Settings.</li>
-        <li><strong>Dock.</strong> One click keeps it there.</li>
-      </ol>
-      <p>Run setup again from Settings whenever you like.</p>
-    </div>
-  </div>
-</section>
-
 <section id="install" class="band dark-band">
   <div class="wrap">
     <p class="kicker">Install</p>
-    <h2>Built on your Mac, in about a minute.</h2>
+    <h2>Built on your Mac, from source.</h2>
     <div class="install-grid">
       <div>
         <h3>The quick way</h3>
-        <p>Downloads the source, builds it, installs MacBolt in Applications and pins it to your Dock. <a href="install.sh">Read the Script</a> first if you like; it is short.</p>
+        <p>Downloads the source, runs its tests, builds MacBolt 2 and installs it in Applications. Allow a few minutes. <a href="install.sh">Read the Script</a> first if you like; it is short.</p>
         <div class="install-box on-dark">
           <code id="install-2">curl -fsSL https://macbolt.dev/install.sh | bash</code>
           <button class="copy" type="button" data-copy="install-2">Copy</button>
         </div>
         <h3>From the source</h3>
         <pre class="code on-dark">git clone https://github.com/klappe-pm/macbolt2.git
-cd macbolt2
-./scripts/install.sh</pre>
-        <p class="small">Options: <code>--user</code> installs in ~/Applications, <code>--no-dock</code> skips the Dock, <code>--no-open</code> does not open it. Run it again to update; your settings stay.</p>
+cd macbolt2/app
+scripts/install.sh</pre>
+        <h3>Update</h3>
+        <p>Run the same command again, or choose <strong>Update now</strong> in Settings, Updates. Your settings stay, and the version you had is kept so you can put it back.</p>
       </div>
       <div>
         <h3>You need</h3>
         <ul class="needs">
-          <li><strong>macOS 26.</strong></li>
-          <li><strong>The Command Line Tools.</strong> <code>xcode-select --install</code>. MacBolt is compiled on your Mac, so macOS never quarantines it.</li>
-          <li><strong>No administrator password.</strong></li>
-          <li><strong>Optional:</strong> Docker Desktop and any coding agents. MacBolt shows them when they are there.</li>
+          <li><strong>A Mac with a current macOS.</strong> Each change is tested on macOS 26.</li>
+          <li><strong>The Command Line Tools.</strong> <code>xcode-select --install</code></li>
+          <li><strong>Rust.</strong> <code>brew install rustup &amp;&amp; rustup default stable</code></li>
+          <li><strong>pnpm.</strong> <code>brew install pnpm</code></li>
+          <li><strong>@@DISK@@ of free space</strong> for the source and what is built from it.</li>
+          <li><strong>Optional:</strong> <code>gh</code>, <code>vercel</code>, <code>supabase</code>, Docker, Claude Code and Codex. MacBolt shows what they know, with the sign-in each already has.</li>
         </ul>
         <h3 id="uninstall">Uninstall</h3>
-        <p>Removes the app, its Dock tile, its preferences and the permissions macOS gave it. MacBolt 2 is removed too. This command keeps your commands, settings and saved DNS keys.</p>
+        <p>Removes the app, the source it was built from, its Dock tile, its preferences and the permissions macOS gave it. MacBolt 1 is removed too. This command keeps your commands, settings and saved DNS keys.</p>
         <div class="install-box on-dark">
           <code id="uninstall-command">curl -fsSL https://macbolt.dev/uninstall.sh | bash</code>
           <button class="copy" type="button" data-copy="uninstall-command">Copy</button>
@@ -271,17 +247,17 @@ cd macbolt2
   <div class="wrap split">
     <div>
       <p class="kicker">Security and Privacy</p>
-      <h2>It stays on your Mac.</h2>
-      <p class="lede dark">MacBolt makes no network requests and collects nothing. It is MIT licensed, so you can read every line.</p>
-      <p><a class="button dark" href="https://github.com/klappe-pm/macbolt2/blob/main/SECURITY.md">Read the Security Policy</a></p>
+      <h2>No account. No tracking.</h2>
+      <p class="lede dark">MacBolt has no server of its own and sends us nothing. It does use the network, to read services you already use, such as GitHub and Vercel, with your own sign-ins. The code is open, so you can check.</p>
+      <p><a class="button dark" href="/security">Read the Security Page</a></p>
     </div>
     <ul class="checks">
-      <li>Commands run in a terminal you can see, printed before they run.</li>
-      <li>What you type into a blank is quoted, so it can never become a second command. The tests prove it with hostile input.</li>
-      <li>Stopping anything asks first. System jobs are shown, never changed.</li>
-      <li>The <code>==</code> shortcut compares each key with <code>=</code> and drops it. A key combination you record instead, such as ⌥Space, needs no permission at all.</li>
-      <li>Git remotes with a password or token in them are never shown.</li>
-      <li>The uninstaller removes only what carries MacBolt's identifier.</li>
+      <li>Anything marked as able to delete, overwrite or publish shows the exact command and waits for you.</li>
+      <li>Reading a project does not run its code.</li>
+      <li>DNS provider keys stay in your macOS Keychain.</li>
+      <li>A pull request is merged only at the commit you were shown.</li>
+      <li>The Claude Code hook and automatic component updates are off until you turn them on.</li>
+      <li>No telemetry, analytics or crash reports.</li>
     </ul>
   </div>
 </section>
@@ -293,31 +269,27 @@ cd macbolt2
     <div class="faq">
       <details>
         <summary>Why build it on my Mac instead of downloading an app?</summary>
-        <p>An app you compile yourself is never quarantined and needs no notarizing, and you can read the source you are running. It takes about a minute with the Command Line Tools.</p>
+        <p>An app you compile yourself is not quarantined by macOS, and you can read the source you are running. A download would have to be signed and notarized by Apple first, which MacBolt is not yet.</p>
       </details>
       <details>
-        <summary>Does it need the Accessibility permission?</summary>
-        <p>Only for two optional things: the <code>==</code> shortcut (a key combination such as ⌥Space does not need it), and opening a workspace on a chosen Desktop, which MacBolt does by pressing Control and a number for you. Everything else works without it.</p>
+        <summary>I have MacBolt 1. What happens to it?</summary>
+        <p>Nothing. MacBolt 2 installs beside it and shares its settings and commands, so you can use both.</p>
       </details>
       <details>
-        <summary>Can I use it from the keyboard?</summary>
-        <p>Yes. Open it with your shortcut, type a project or command name on Home, and press Return. <code>⌘K</code> searches from anywhere, <code>⌘1</code> to <code>⌘6</code> switch sections, the arrow keys move through lists and Esc closes it.</p>
-      </details>
-      <details>
-        <summary>Does it have a dark mode?</summary>
-        <p>It follows your Mac's appearance, or you can keep it Light or Dark in Settings or the View menu.</p>
+        <summary>How do I keep it in the Dock?</summary>
+        <p>While it is open, right-click its icon in the Dock and choose Options, then Keep in Dock. Closing the window only hides it, and a click on the icon brings it back. You can also set a shortcut, such as ⌥Space, in Settings.</p>
       </details>
       <details>
         <summary>Which terminals, editors and agents does it work with?</summary>
-        <p>Terminal, iTerm, Ghostty, Warp, kitty and WezTerm. VS Code, Cursor, Windsurf, Zed, Sublime Text, Nova, BBEdit and Xcode. Claude Code, Codex and Cursor's agent out of the box, and any other command line agent you add in settings.json.</p>
+        <p>Terminal, iTerm, Ghostty, Warp, kitty and WezTerm. VS Code, Cursor, Windsurf, Zed, Sublime Text, Nova, BBEdit and Xcode. It reads the sessions of Claude Code and Codex.</p>
       </details>
       <details>
-        <summary>Will it slow my Mac down?</summary>
-        <p>No. It checks what is running when you open it, at most once a minute, and rescans your projects every 15 minutes. Closed, it does nothing.</p>
+        <summary>Does it work in the background?</summary>
+        <p>While it is open, also with its window hidden, it reads your projects, sessions and accounts again about every minute. Quit it with <code>⌘Q</code> and it stops, unless you turned on automatic component updates.</p>
       </details>
       <details>
-        <summary>Can it run commands without opening a terminal?</summary>
-        <p>No, on purpose. Every command runs in a terminal window where you see it and can stop it.</p>
+        <summary>Does it have a dark mode?</summary>
+        <p>Yes: light, dark, or match your Mac.</p>
       </details>
     </div>
   </div>

@@ -4,7 +4,7 @@ This page says where to get help with MacBolt and where to file what. MacBolt is
 
 ## Before You Ask
 
-- Match your symptom against [Troubleshooting](README.md#troubleshooting) in the README.
+- Match your symptom against [When something looks wrong](app/docs/guide.md#when-something-looks-wrong) in the guide, or [Troubleshooting](docs/macbolt-1.md#troubleshooting) for MacBolt 1.
 - Check the [changelog](CHANGELOG.md) for what has shipped.
 - Search the existing [issues](https://github.com/klappe-pm/macbolt2/issues), open and closed.
 

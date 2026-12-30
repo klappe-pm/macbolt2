@@ -34,7 +34,7 @@ for (const theme of ["light", "dark"]) {
   for (const screen of screens) {
     await send("Page.navigate", { url: "about:blank" });
     await send("Page.navigate", { url: `http://localhost:1420/#/${screen}` });
-    await sleep(Number(process.env.WAIT ?? 12000));
+    await sleep(Number(process.env.WAIT ?? 6000));
     const { data } = await send("Page.captureScreenshot", { format: "png" });
     const file = path.join(out, `${screen.replace(/[^a-z0-9]+/gi, "-")}-${theme}.png`);
     writeFileSync(file, Buffer.from(data, "base64"));

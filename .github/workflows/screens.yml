@@ -21,7 +21,7 @@ jobs:
           (cd app && pnpm install --frozen-lockfile && cargo build -q --locked -p bolt-core --bin boltctl)
           python3 app/scripts/screens/demo.py /tmp/sam
           export HOME=/private/tmp/sam; unset GH_TOKEN GITHUB_TOKEN
-          (cd ~/Code/storefront && PORT=3000 node server.mjs & ) ; (cd ~/Code/recipes-api && python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 & )
+          (cd ~/Code/storefront && PORT=3000 node server.mjs >/dev/null 2>&1 & ) ; (cd ~/Code/recipes-api && python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 & )
           cd app; for c in overview.today projects.list sessions.list running.list; do echo "== $c"; target/debug/boltctl $c | head -c 1500; done || true
           (pnpm dev > /tmp/vite.log 2>&1 &) ; sleep 10; cat /tmp/vite.log
           node scripts/screens/shoot.mjs "$GITHUB_WORKSPACE/shots" today inbox projects sessions running repos usage plan spaces settings
