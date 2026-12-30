@@ -2,6 +2,8 @@
 
 Thank you for helping improve MacBolt. Issues and pull requests are welcome. Open an issue to discuss a large change before writing it, so the effort goes where it will be merged. Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+The repository holds two apps. MacBolt 2, the one macbolt.dev installs, is in `app/`; [app/README.md](app/README.md) says how to run and test it. The rest of this page is about MacBolt 1, in `Sources/`, and the scripts both share.
+
 ## Setup
 
 You need macOS 26 and the Command Line Tools (`xcode-select --install`). There are no packages to fetch.

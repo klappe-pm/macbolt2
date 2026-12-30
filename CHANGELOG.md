@@ -21,6 +21,8 @@ Security fixes from a review of the app against SECURITY.md.
 - `SECURITY.md` and the website's security page describe MacBolt 2.
 - The uninstaller also removes MacBolt 2: the app, its background update job and its Claude Code hook. It asks before deleting settings, and again before deleting saved DNS keys.
 
+- `curl -fsSL https://macbolt.dev/install.sh | bash` installs MacBolt 2, and updates it when run again. The source it is built from stays in `~/Library/Application Support/MacBolt/source`, and the uninstaller removes it. MacBolt 1 still installs from a checkout with `./scripts/install.sh`; its guide moved to `docs/macbolt-1.md`.
+
 ### MacBolt 2
 
 MacBolt 2 is a new app in `app/`, built with Tauri, with a Rust core and a command-line twin, `boltctl`. It installs beside MacBolt 1.x and shares its settings. `app/docs/guide.md` says how to use it.
