@@ -55,3 +55,38 @@ html:root .viz-node[data-tone] {
   font-size: 0.75rem;
   color: var(--ds-role-on-surface-variant);
 }
+
+/*
+ * Type: only the sizes DESIGN.md lists. The shared screen and drawing bring four of their own (11.4px notes,
+ * 10.4px toggles, 12px box names, 11px box details); here a name is body size and everything quieter is small.
+ */
+.beads-screen :is(.text-sm:not([data-slot="native-select"], [data-slot="input"]), [data-slot="toggle-group-item"], [data-slot="toggle"]) {
+  font-size: 0.75rem;
+}
+html:root .beads-screen .viz-node {
+  font-size: 1rem;
+}
+html:root .beads-screen .viz-node small {
+  font-size: 0.75rem;
+}
+
+/*
+ * The details sheet opens outside .beads-screen, so it is found through the page that holds the screen.
+ * Its title is the Inspector's, its part headings are section titles, its facts are body text and its path is small.
+ */
+body:has(.beads-screen) [data-slot="sheet-content"] [data-slot="sheet-title"] {
+  font-size: 17px;
+  font-weight: 800;
+}
+body:has(.beads-screen) [data-slot="sheet-content"] .text-sm:not(h3, [data-slot="sheet-description"]) {
+  font-size: 1rem;
+}
+body:has(.beads-screen) [data-slot="sheet-content"] [data-slot="sheet-description"] {
+  font-size: 0.75rem;
+}
+body:has(.beads-screen) [data-slot="sheet-content"] h3 {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
